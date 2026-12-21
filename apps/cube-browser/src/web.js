@@ -126,17 +126,20 @@
     get nextSibling() { return wrap(call(2, id(this), 'nextSibling')); }
     get previousSibling() { const siblings = this.parentNode?.childNodes || []; return siblings[siblings.indexOf(this) - 1] ?? null; }
     get textContent() { return call(2, id(this), 'textContent'); }
-    set textContent(value) { call(3, id(this), 'textContent', value ?? ''); }
+    set textContent(value) { call(3, id(this), 'textContent', value ?? ''); notifyMutation(this, 'characterData'); }
     get isConnected() { return call(2, id(this), 'isConnected'); }
     get ownerDocument() { return this === document ? null : document; }
-    appendChild(child) { call(6, id(this), id(child), 0); return child; }
-    insertBefore(child, before) { call(6, id(this), id(child), before == null ? 0 : id(before)); return child; }
-    removeChild(child) { call(6, id(this), id(child), 'remove'); return child; }
-    replaceChild(child, old) { call(20,id(this),id(child),id(old)); return old; }
+    appendChild(child) { call(6, id(this), id(child), 0); notifyMutation(this, 'childList', {addedNodes:[child]}); return child; }
+    insertBefore(child, before) { call(6, id(this), id(child), before == null ? 0 : id(before)); notifyMutation(this, 'childList', {addedNodes:[child]}); return child; }
+    removeChild(child) { call(6, id(this), id(child), 'remove'); notifyMutation(this, 'childList', {removedNodes:[child]}); return child; }
+    replaceChild(child, old) { call(20,id(this),id(child),id(old)); notifyMutation(this, 'childList', {addedNodes:[child],removedNodes:[old]}); return old; }
     cloneNode(deep=false) { return wrap(call(21,id(this),!!deep)); }
     remove() { this.parentNode?.removeChild(this); }
     append(...children) { for (const child of children) this.appendChild(child instanceof Node ? child : document.createTextNode(String(child))); }
     prepend(...children) { for (const child of children.reverse()) this.insertBefore(child instanceof Node ? child : document.createTextNode(String(child)), this.firstChild); }
+    before(...nodes) { const p=this.parentNode; if(!p)return; for(const n of nodes)p.insertBefore(n instanceof Node?n:document.createTextNode(String(n)),this); }
+    after(...nodes) { const p=this.parentNode; if(!p)return; const ref=this.nextSibling; for(const n of nodes)p.insertBefore(n instanceof Node?n:document.createTextNode(String(n)),ref); }
+    replaceWith(...nodes) { const p=this.parentNode; if(!p)return; this.before(...nodes); p.removeChild(this); }
     replaceChildren(...children) { while (this.firstChild) this.removeChild(this.firstChild); this.append(...children); }
     contains(other) { for (let n = other; n; n = n.parentNode) if (n === this) return true; return false; }
     hasChildNodes() { return this.firstChild !== null; }
@@ -156,8 +159,10 @@
     hasAttribute(name) { return call(4, id(this), 'has', name); }
     setAttribute(name, value) {
       name=String(name);value=String(value);call(4, id(this), 'set', name, value);
+      notifyMutation(this, 'attributes', {attributeName: name.toLowerCase()});
     }
-    removeAttribute(name) { call(4, id(this), 'remove', name); }
+    removeAttribute(name) { call(4, id(this), 'remove', name); notifyMutation(this, 'attributes', {attributeName: String(name).toLowerCase()}); }
+    getAttributeNames() { return call(27, id(this)); }
     toggleAttribute(name, force) { const set = force === undefined ? !this.hasAttribute(name) : !!force; if (set) this.setAttribute(name, ''); else this.removeAttribute(name); return set; }
     querySelector(selector) { return query(this, selector)[0] ?? null; }
     querySelectorAll(selector) { return query(this, selector); }
@@ -210,7 +215,23 @@
     get clientHeight() { return this===document.documentElement?globalThis.innerHeight:this.getBoundingClientRect().height; }
     get scrollHeight() { return this===document.documentElement||this===document.body?call(14,'height'):this.clientHeight; }
     get scrollTop() { return this===document.documentElement?globalThis.scrollY:0; }
+    get scrollWidth() { return this.clientWidth; }
+    get offsetWidth() { return Math.round(this.getBoundingClientRect().width); }
+    get offsetHeight() { return Math.round(this.getBoundingClientRect().height); }
+    get offsetTop() { return Math.round(this.getBoundingClientRect().top + globalThis.scrollY); }
+    get offsetLeft() { return Math.round(this.getBoundingClientRect().left); }
+    get readOnly() { return this.hasAttribute('readonly'); } set readOnly(v) { this.toggleAttribute('readonly', !!v); }
+    get tabIndex() { const v=this.getAttribute('tabindex'); return v===null?-1:(parseInt(v,10)||0); } set tabIndex(v) { this.setAttribute('tabindex', String(Number(v)||0)); }
+    get form() { return this.closest('form'); }
+    get options() { return this.querySelectorAll('option'); }
+    get selectedIndex() { const opts=this.options, val=this.value; return opts.findIndex(o=>(o.getAttribute('value')??o.textContent)===val); }
+    set selectedIndex(i) { const opt=this.options[Number(i)]; if(opt)this.value=opt.getAttribute('value')??opt.textContent; }
     get elements() { return this.querySelectorAll('input,button,textarea,select'); }
+    focus() { call(26, id(this), 'focus'); }
+    blur() { call(26, id(this), 'blur'); }
+    scrollIntoView() {}
+    submit() { this.dispatchEvent(new Event('submit', {bubbles:true, cancelable:true})); }
+    reset() { for(const el of this.elements){if(el.type==='checkbox'||el.type==='radio')el.checked=el.hasAttribute('checked');else el.value=el.getAttribute('value')||'';} }
     click() { this.dispatchEvent(new Event('click',{bubbles:true,cancelable:true})); }
   }
   class HTMLElement extends Element {}
@@ -236,6 +257,8 @@
     get title() { return call(2,id(this),'title'); } set title(v) { call(3,id(this),'title',v); }
     get activeElement() { return wrap(call(2,id(this),'activeElement')) || this.body; }
     get defaultView() { return globalThis; }
+    get cookie() { return call(23,'get'); }
+    set cookie(v) { call(23,'set',String(v)); }
     querySelector(selector) { return query(this,selector)[0] ?? null; }
     querySelectorAll(selector) { return query(this,selector); }
     getElementById(value) { return wrap(call(1,id(this),value,'id')[0] || 0); }
@@ -275,9 +298,10 @@
     computedOwners.set(value,element);return value;
   };
   class Navigator { constructor() { throw new TypeError('Illegal constructor'); } }
+  const navLang = call(14,'language') || 'en-US';
   const navigatorValues = Object.freeze({userAgent:call(14,'userAgent'),appVersion:call(14,'appVersion'),
     appCodeName:'Mozilla',appName:'Netscape',platform:'Linux',product:'Gecko',productSub:'20030107',vendor:'',vendorSub:'',
-    language:'en-US',languages:Object.freeze(['en-US']),maxTouchPoints:0,hardwareConcurrency:1});
+    language:navLang,languages:Object.freeze([navLang]),maxTouchPoints:0,hardwareConcurrency:1});
   for(const [name,value] of Object.entries(navigatorValues))Object.defineProperty(Navigator.prototype,name,{get(){return value;},enumerable:true});
   Object.defineProperty(Navigator.prototype,Symbol.toStringTag,{value:'Navigator'});
   const navigator=Object.create(Navigator.prototype);
@@ -370,6 +394,10 @@
     }
   });
   for(const name of ['addEventListener','removeEventListener','dispatchEvent'])globalThis[name]=EventTarget.prototype[name].bind(globalThis);
+  protectedGlobal('__cubeInlineAttr',(n,code)=>{
+    const target=wrap(n);if(!target)return true;
+    try{const fn=new Function('event',code);const res=fn.call(target,new Event('click',{bubbles:true,cancelable:true}));return res!==false;}catch(e){console.error(e);return true;}
+  });
   protectedGlobal('__cubeDispatch',(n,type,data) => {
     const target=wrap(n);if(!target)return true;const event=new Event(type,{bubbles:!['focus','blur','load','error'].includes(type),cancelable:['click','keydown','beforeinput','submit'].includes(type)});
     event.isTrusted=true;event.key=({enter:'Enter',escape:'Escape',space:' ',left:'ArrowLeft',right:'ArrowRight',up:'ArrowUp',down:'ArrowDown'})[data]||data;event.data=data;return target.dispatchEvent(event);
@@ -383,28 +411,250 @@
   globalThis.cancelAnimationFrame=n=>clearTimeout(n);
   protectedGlobal('__cubeTimer',n=>{const timer=timers.get(n);if(!timer)return;if(!timer.interval)timers.delete(n);timer.callback(...timer.args);});
   globalThis.queueMicrotask=callback=>{if(typeof callback!=='function')throw new TypeError('Expected a function');Promise.resolve().then(callback);};
+  class Headers {
+    constructor(init){this._map=new Map();if(init instanceof Headers){for(const [k,v] of init)this.append(k,v);}else if(Array.isArray(init)){for(const [k,v] of init)this.append(k,v);}else if(init&&typeof init==='object'){for(const [k,v] of Object.entries(init))this.append(k,v);}}
+    _norm(name){return String(name).trim().toLowerCase();}
+    append(name,value){const k=this._norm(name);const prev=this._map.get(k);this._map.set(k,prev===undefined?String(value):prev+', '+String(value));}
+    set(name,value){this._map.set(this._norm(name),String(value));}
+    get(name){return this._map.get(this._norm(name))??null;}
+    has(name){return this._map.has(this._norm(name));}
+    delete(name){this._map.delete(this._norm(name));}
+    forEach(cb,thisArg){for(const [k,v] of this._map)cb.call(thisArg,v,k,this);}
+    entries(){return this._map.entries();}
+    keys(){return this._map.keys();}
+    values(){return this._map.values();}
+    [Symbol.iterator](){return this._map.entries();}
+  }
+  class URLSearchParams {
+    constructor(init=''){
+      this._list=[];
+      if(typeof init==='string'){
+        const s=init.startsWith('?')?init.slice(1):init;
+        if(s)for(const part of s.split('&')){const eq=part.indexOf('=');const k=eq<0?part:part.slice(0,eq),v=eq<0?'':part.slice(eq+1);this._list.push([decodeURIComponent(k.replace(/\+/g,' ')),decodeURIComponent(v.replace(/\+/g,' '))]);}
+      }else if(init instanceof URLSearchParams){for(const [k,v] of init)this._list.push([k,v]);}
+      else if(Array.isArray(init)){for(const [k,v] of init)this._list.push([String(k),String(v)]);}
+      else if(init&&typeof init==='object'){for(const [k,v] of Object.entries(init))this._list.push([String(k),String(v)]);}
+    }
+    append(k,v){this._list.push([String(k),String(v)]);}
+    set(k,v){k=String(k);v=String(v);let set=false;this._list=this._list.filter(([a])=>{if(a!==k)return true;if(!set){set=true;return true;}return false;}).map(([a,b])=>a===k?[a,v]:[a,b]);if(!set)this._list.push([k,v]);}
+    get(k){k=String(k);const found=this._list.find(([a])=>a===k);return found?found[1]:null;}
+    getAll(k){k=String(k);return this._list.filter(([a])=>a===k).map(([,b])=>b);}
+    has(k){k=String(k);return this._list.some(([a])=>a===k);}
+    delete(k){k=String(k);this._list=this._list.filter(([a])=>a!==k);}
+    forEach(cb,thisArg){for(const [k,v] of this._list)cb.call(thisArg,v,k,this);}
+    entries(){return this._list[Symbol.iterator]();}
+    keys(){return this._list.map(([k])=>k)[Symbol.iterator]();}
+    values(){return this._list.map(([,v])=>v)[Symbol.iterator]();}
+    [Symbol.iterator](){return this._list[Symbol.iterator]();}
+    toString(){return this._list.map(([k,v])=>encodeURIComponent(k)+'='+encodeURIComponent(v)).join('&');}
+  }
+  class URL {
+    constructor(input,base){
+      let raw=String(input);
+      if(base!==undefined){const b=String(base);if(!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(raw)){
+        const bm=b.match(/^([a-zA-Z][a-zA-Z0-9+.-]*:\/\/[^/?#]*)(\/[^?#]*)?(\?[^#]*)?(#.*)?$/);
+        if(!bm)throw new TypeError('Invalid base URL');
+        if(raw.startsWith('//'))raw=bm[1].split(':')[0]+':'+raw;
+        else if(raw.startsWith('/'))raw=bm[1]+raw;
+        else if(raw.startsWith('?'))raw=bm[1]+(bm[2]||'/')+raw;
+        else if(raw.startsWith('#'))raw=bm[1]+(bm[2]||'/')+(bm[3]||'')+raw;
+        else {const dir=(bm[2]||'/').replace(/[^/]*$/,'');raw=bm[1]+dir+raw;}
+      }}
+      const m=raw.match(/^([a-zA-Z][a-zA-Z0-9+.-]*:)(?:\/\/([^/?#]*))?([^?#]*)(\?[^#]*)?(#.*)?$/);
+      if(!m)throw new TypeError('Invalid URL');
+      this.protocol=m[1].toLowerCase();
+      const auth=m[2]||'';
+      const at=auth.lastIndexOf('@');const hostport=at>=0?auth.slice(at+1):auth;
+      const col=hostport.lastIndexOf(':');
+      this.hostname=(col>=0?hostport.slice(0,col):hostport).toLowerCase();
+      let port=col>=0?hostport.slice(col+1):'';
+      if((this.protocol==='http:'&&port==='80')||(this.protocol==='https:'&&port==='443'))port='';
+      this.port=port;
+      this.pathname=m[3]||((this.protocol==='http:'||this.protocol==='https:')?'/':'');
+      this.searchParams=new URLSearchParams(m[4]||'');
+      this.hash=m[5]||'';
+    }
+    get host(){return this.port?this.hostname+':'+this.port:this.hostname;}
+    get origin(){return (this.protocol==='http:'||this.protocol==='https:')?this.protocol+'//'+this.host:'null';}
+    get search(){const s=this.searchParams.toString();return s?'?'+s:'';}
+    set search(v){this.searchParams=new URLSearchParams(String(v));}
+    get href(){return this.protocol+(this.hostname?'//'+this.host:'')+this.pathname+this.search+this.hash;}
+    toString(){return this.href;}
+    toJSON(){return this.href;}
+  }
+  class FormData {
+    constructor(form){this._entries=[];if(form instanceof Element){for(const el of form.elements){const n=el.getAttribute('name');if(!n||el.disabled)continue;if((el.type==='checkbox'||el.type==='radio')&&!el.checked)continue;this.append(n,el.value);}}}
+    append(k,v){this._entries.push([String(k),String(v)]);}
+    set(k,v){k=String(k);v=String(v);let done=false;this._entries=this._entries.filter(([a])=>{if(a!==k)return true;if(!done){done=true;return true;}return false;}).map(([a,b])=>a===k?[a,v]:[a,b]);if(!done)this._entries.push([k,v]);}
+    get(k){const f=this._entries.find(([a])=>a===String(k));return f?f[1]:null;}
+    getAll(k){return this._entries.filter(([a])=>a===String(k)).map(([,v])=>v);}
+    has(k){return this._entries.some(([a])=>a===String(k));}
+    delete(k){this._entries=this._entries.filter(([a])=>a!==String(k));}
+    forEach(cb,thisArg){for(const [k,v] of this._entries)cb.call(thisArg,v,k,this);}
+    [Symbol.iterator](){return this._entries[Symbol.iterator]();}
+  }
+  class TextEncoder {
+    get encoding(){return 'utf-8';}
+    encode(str=''){
+      const s=unescape(encodeURIComponent(String(str)));
+      const out=new Uint8Array(s.length);
+      for(let i=0;i<s.length;i++)out[i]=s.charCodeAt(i);
+      return out;
+    }
+  }
+  class TextDecoder {
+    constructor(label='utf-8'){this.encoding=String(label).toLowerCase();}
+    decode(input=new Uint8Array(0)){
+      const bytes=input instanceof Uint8Array?input:new Uint8Array(input.buffer||input);
+      let s='';for(let i=0;i<bytes.length;i++)s+=String.fromCharCode(bytes[i]);
+      try{return decodeURIComponent(escape(s));}catch{return s;}
+    }
+  }
+  const b64chars='ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+  globalThis.btoa=str=>{
+    str=String(str);let out='';
+    for(let i=0;i<str.length;i+=3){
+      const a=str.charCodeAt(i),b=i+1<str.length?str.charCodeAt(i+1):0,c=i+2<str.length?str.charCodeAt(i+2):0;
+      if(a>255||b>255||c>255)throw new DOMException('Invalid character','InvalidCharacterError');
+      const n=(a<<16)|(b<<8)|c;
+      out+=b64chars[(n>>18)&63]+b64chars[(n>>12)&63]+(i+1<str.length?b64chars[(n>>6)&63]:'=')+(i+2<str.length?b64chars[n&63]:'=');
+    }return out;
+  };
+  globalThis.atob=str=>{
+    str=String(str).replace(/[\t\n\f\r ]+/g,'');
+    if(str.length%4===1)throw new DOMException('Invalid base64','InvalidCharacterError');
+    let out='',buf=0,bits=0;
+    for(let i=0;i<str.length;i++){
+      const ch=str[i];if(ch==='=')break;
+      const idx=b64chars.indexOf(ch);if(idx<0)throw new DOMException('Invalid base64','InvalidCharacterError');
+      buf=(buf<<6)|idx;bits+=6;
+      if(bits>=8){bits-=8;out+=String.fromCharCode((buf>>bits)&255);}
+    }return out;
+  };
+  globalThis.structuredClone=value=>JSON.parse(JSON.stringify(value));
+  globalThis.crypto=Object.freeze({
+    getRandomValues(arr){
+      if(!ArrayBuffer.isView(arr))throw new TypeError('Expected TypedArray');
+      const bytes=new Uint8Array(arr.buffer,arr.byteOffset,arr.byteLength);
+      const vals=call(24,bytes.length);
+      for(let i=0;i<bytes.length;i++)bytes[i]=vals[i];
+      return arr;
+    },
+    randomUUID(){
+      const b=new Uint8Array(16);globalThis.crypto.getRandomValues(b);
+      b[6]=(b[6]&0x0f)|0x40;b[8]=(b[8]&0x3f)|0x80;
+      const hex=[...b].map(x=>x.toString(16).padStart(2,'0')).join('');
+      return `${hex.slice(0,8)}-${hex.slice(8,12)}-${hex.slice(12,16)}-${hex.slice(16,20)}-${hex.slice(20)}`;
+    }
+  });
+  const mutationObservers=new Set();
+  function notifyMutation(target,type,extra={}){
+    if(!mutationObservers.size)return;
+    for(const mo of mutationObservers){
+      for(const [node,opts] of mo._targets){
+        const hit=node===target||(opts.subtree&&node.contains(target));
+        if(!hit)continue;
+        if((type==='childList'&&opts.childList)||(type==='attributes'&&opts.attributes)||(type==='characterData'&&opts.characterData)){
+          mo._records.push({type,target,addedNodes:extra.addedNodes||[],removedNodes:extra.removedNodes||[],attributeName:extra.attributeName??null,oldValue:null});
+          if(!mo._scheduled){mo._scheduled=true;queueMicrotask(()=>{mo._scheduled=false;const recs=mo.takeRecords();if(recs.length){try{mo._cb.call(mo,recs,mo);}catch(e){console.error(e);}}});}
+        }
+      }
+    }
+  }
+  class MutationObserver {
+    constructor(cb){if(typeof cb!=='function')throw new TypeError('Expected a callback');this._cb=cb;this._targets=new Map();this._records=[];this._scheduled=false;}
+    observe(target,options={}){if(!(target instanceof Node))throw new TypeError('Expected a Node');this._targets.set(target,{childList:!!options.childList,attributes:!!options.attributes,characterData:!!options.characterData,subtree:!!options.subtree});mutationObservers.add(this);}
+    disconnect(){this._targets.clear();this._records=[];mutationObservers.delete(this);}
+    takeRecords(){const r=this._records;this._records=[];return r;}
+  }
+  class ResizeObserver {
+    constructor(cb){if(typeof cb!=='function')throw new TypeError('Expected a callback');this._cb=cb;this._targets=new Set();}
+    observe(target){if(!(target instanceof Element))throw new TypeError('Expected an Element');this._targets.add(target);queueMicrotask(()=>{if(this._targets.has(target)){const rect=target.getBoundingClientRect();try{this._cb([{target,contentRect:rect}],this);}catch(e){console.error(e);}}});}
+    unobserve(target){this._targets.delete(target);}
+    disconnect(){this._targets.clear();}
+  }
+  class DOMParser {
+    parseFromString(html,mime='text/html'){
+      if(!['text/html','application/xhtml+xml','text/xml','application/xml'].includes(String(mime)))throw new TypeError('Unsupported MIME type');
+      const container=wrap(call(30,String(html)));
+      return {body:container,documentElement:container,querySelector:s=>container.querySelector(s),querySelectorAll:s=>container.querySelectorAll(s),getElementById:i=>container.querySelector('#'+i)};
+    }
+  }
+  const historyState={value:null,length:1};
+  const historyObj={
+    get length(){return historyState.length;},
+    get state(){return historyState.value;},
+    pushState(state,unused,url){if(url!=null&&String(url)!==''){call(28,String(url));}historyState.value=state;historyState.length++;},
+    replaceState(state,unused,url){if(url!=null&&String(url)!==''){call(28,String(url));}historyState.value=state;},
+    back(){},forward(){},go(){}
+  };
+  Object.assign(globalThis,{Headers,URLSearchParams,URL,FormData,TextEncoder,TextDecoder,MutationObserver,ResizeObserver,DOMParser,history:historyObj});
+  globalThis.scrollTo=globalThis.scrollBy=()=>{};
   class Response {
-    constructor(body='',options={}){this._body=String(body);this.status=options.status??200;this.url=options.url||'';this.ok=this.status>=200&&this.status<300;this.bodyUsed=false;}
+    constructor(body='',options={}){this._body=String(body);this.status=options.status??200;this.statusText=this.status>=200&&this.status<300?'OK':'';this.url=options.url||'';this.ok=this.status>=200&&this.status<300;this.bodyUsed=false;this.headers=new Headers(options.headers);}
     text(){if(this.bodyUsed)return Promise.reject(new TypeError('Body already used'));this.bodyUsed=true;return Promise.resolve(this._body);}
     json(){return this.text().then(JSON.parse);}
+    arrayBuffer(){return this.text().then(t=>new TextEncoder().encode(t).buffer);}
+    blob(){return this.text().then(t=>({size:t.length,type:this.headers.get('content-type')||'',text:()=>Promise.resolve(t)}));}
   }
   globalThis.Response=Response;
   globalThis.fetch=(url,options={})=>new Promise((resolve,reject)=>{
     options=options ?? {};const target=String(url),signal=options.signal ?? null;
-    if(String(options.method||'GET').toUpperCase()!=='GET'||options.body!=null||options.headers)throw new TypeError('fetch supports GET without custom headers');
+    const method=String(options.method||'GET').toUpperCase();
+    if(!['GET','POST','PUT','DELETE','PATCH','HEAD'].includes(method))throw new TypeError('Unsupported HTTP method');
     const credentials=options.credentials||'same-origin';if(!['omit','same-origin'].includes(credentials))throw new TypeError('Unsupported credentials mode');
     const signalState=signal===null?null:abortStates.get(signal);
     if(signal!==null&&!signalState)throw new TypeError('Expected an AbortSignal');
     if(signalState?.aborted){reject(signalState.reason);return;}
     if(nextFetch>0xffffffff)throw new RangeError('Fetch identifier limit');
+    let contentType='',extra='',body='';
+    if(options.headers){
+      const h=new Headers(options.headers);
+      const forbidden=new Set(['host','cookie','origin','referer','content-length','connection','transfer-encoding','accept-encoding','user-agent']);
+      for(const [k,v] of h){
+        if(k==='content-type'){contentType=v.slice(0,127);continue;}
+        if(forbidden.has(k)||!/^[a-z0-9-]+$/.test(k)||/[\r\n]/.test(v))continue;
+        if(extra.length+k.length+v.length+4<1024)extra+=k+': '+v+'\r\n';
+      }
+    }
+    if(options.body!=null){
+      if(options.body instanceof URLSearchParams){body=options.body.toString();if(!contentType)contentType='application/x-www-form-urlencoded';}
+      else if(options.body instanceof FormData){const p=new URLSearchParams();for(const [k,v] of options.body)p.append(k,v);body=p.toString();if(!contentType)contentType='application/x-www-form-urlencoded';}
+      else body=String(options.body);
+      if(body.length>16384)throw new RangeError('Fetch body limit exceeded');
+    }
     const n=nextFetch++,request={resolve,reject,cleanup:()=>{}};
     if(signal)request.cleanup=watchAbort(signal,()=>{
       if(!fetches.delete(n))return;request.cleanup();
       try{call(18,n);}finally{reject(signalState.reason);}
     });
     fetches.set(n,request);
-    try{call(10,n,target,credentials);}catch(error){fetches.delete(n);request.cleanup();reject(error);}
+    try{
+      if(method==='GET'&&!body&&!extra&&!contentType)call(10,n,target,credentials);
+      else call(25,n,target,credentials,method,contentType,extra,body);
+    }catch(error){fetches.delete(n);request.cleanup();reject(error);}
   });
+  class XMLHttpRequest extends EventTarget {
+    constructor(){super();this.readyState=0;this.status=0;this.statusText='';this.responseText='';this.response='';this.responseURL='';this._headers=new Headers();this._method='GET';this._url='';this._ctrl=null;this.onreadystatechange=this.onload=this.onerror=this.onabort=null;}
+    open(method,url){this._method=String(method||'GET').toUpperCase();this._url=String(url);this.readyState=1;this.dispatchEvent(new Event('readystatechange'));}
+    setRequestHeader(k,v){this._headers.append(k,v);}
+    getResponseHeader(k){return this._respHeaders?this._respHeaders.get(k):null;}
+    abort(){if(this._ctrl){this._ctrl.abort();this.dispatchEvent(new Event('abort'));}}
+    send(body=null){
+      this._ctrl=new AbortController();
+      fetch(this._url,{method:this._method,headers:this._headers,body:body??undefined,signal:this._ctrl.signal}).then(r=>{
+        this.status=r.status;this.statusText=r.statusText;this.responseURL=r.url;this._respHeaders=r.headers;
+        return r.text();
+      }).then(text=>{
+        this.responseText=this.response=text;this.readyState=4;
+        this.dispatchEvent(new Event('readystatechange'));this.dispatchEvent(new Event('load'));
+      }).catch(()=>{
+        this.readyState=4;this.dispatchEvent(new Event('readystatechange'));this.dispatchEvent(new Event('error'));
+      });
+    }
+  }
+  Object.assign(XMLHttpRequest,{UNSENT:0,OPENED:1,HEADERS_RECEIVED:2,LOADING:3,DONE:4});
+  globalThis.XMLHttpRequest=XMLHttpRequest;
   protectedGlobal('__cubeFetch',(n,status,body,url)=>{const f=fetches.get(n);if(!f)return;fetches.delete(n);f.cleanup();if(!status)f.reject(new TypeError('Fetch blocked or failed'));else f.resolve(new Response(body,{status,url}));});
   class Storage {
     constructor(area,initial){this._area=area;this._data=Object.assign(Object.create(null),initial);}
@@ -418,7 +668,7 @@
   protectedGlobal('__cubeInit',(local,session)=>{protectedGlobal('localStorage',new Storage('local',local));protectedGlobal('sessionStorage',new Storage('session',session));});
   const location=Object.create(null);
   for(const name of ['href','protocol','origin','hostname','host','port','pathname','search','hash'])Object.defineProperty(location,name,{enumerable:true,get(){return call(22)[name];}});
-  for(const name of ['assign','replace','reload'])Object.defineProperty(location,name,{value(){throw new TypeError('Scripted navigation is unsupported');}});
+  for(const name of ['assign','replace','reload'])Object.defineProperty(location,name,{value(u){if(!call(14,'allowNav'))throw new TypeError('Scripted navigation is unsupported');call(29,name==='reload'?call(8):String(u));}});
   Object.defineProperty(location,'toString',{value(){return call(8);}});
   Object.freeze(location);protectedGlobal('location',location);
   Object.defineProperty(globalThis,'origin',{get(){return call(14,'origin');},configurable:false});

@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""cube-editor: a native Whitecube image studio. Apache-2.0."""
+"""Cube Editor: native Linux live image studio. Apache-2.0."""
 from __future__ import annotations
 
 import argparse
@@ -22,16 +22,52 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import engine
 
-import gi
-gi.require_version('Gtk', '4.0')
-gi.require_version('Adw', '1')
-from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango
-
 VERSION = engine.VERSION
 APP_ID = 'org.whitecube.CubeEditor.Standalone' if os.environ.get('CUBE_EDITOR_STANDALONE') == '1' else 'org.whitecube.CubeEditor'
 MIN_ADWAITA = (1, 5)
 COMPRESSIONS = ['zstd', 'xz', 'gzip', 'lz4', 'lzo']
 THEMES = ['system', 'light', 'dark']
+STAGES = [
+    ('source', 'Source', 'media-optical-symbolic'),
+    ('customize', 'Customize', 'applications-system-symbolic'),
+    ('files', 'Files & desktop', 'folder-symbolic'),
+    ('build', 'Build image', 'system-run-symbolic'),
+    ('test', 'Test & release', 'computer-symbolic'),
+    ('activity', 'Activity', 'view-list-symbolic'),
+]
+RECIPES = list(engine.RECIPES)
+
+
+def is_standalone():
+    return os.environ.get('CUBE_EDITOR_STANDALONE') == '1'
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(description='Cube Editor — Linux live image studio')
+    parser.add_argument('project', nargs='?', help='Project directory or cube-editor.json')
+    parser.add_argument('--version', action='version', version=f'cube-editor {VERSION}')
+    parser.add_argument('--screenshot', type=Path, help='Render a preview PNG and exit')
+    parser.add_argument('--page', choices=[stage[0] for stage in STAGES], help='Initial studio page')
+    return parser
+
+
+if __name__ == '__main__' and any(flag in sys.argv[1:] for flag in ('-h', '--help', '--version')):
+    build_parser().parse_args()
+
+try:
+    import gi
+    gi.require_version('Gtk', '4.0')
+    gi.require_version('Adw', '1')
+    from gi.repository import Adw, Gdk, Gio, GLib, Gtk, Pango
+except (ImportError, ValueError) as _gi_error:
+    if __name__ == '__main__':
+        print(
+            'cube-editor: GTK 4 and libadwaita 1.5+ GI bindings are required '
+            f'(install python3-gi, gir1.2-gtk-4.0, gir1.2-adw-1): {_gi_error}',
+            file=sys.stderr,
+        )
+        raise SystemExit(2)
+    raise
 
 
 def preferences_path():
@@ -68,17 +104,6 @@ def check_runtime():
         raise engine.CubeError(
             f'Cube Editor requires libadwaita 1.5 or newer (found {version[0]}.{version[1]}). '
             'Upgrade libadwaita-1-0 and gir1.2-adw-1 before starting the editor.')
-
-
-STAGES = [
-    ('source', 'Source', 'media-optical-symbolic'),
-    ('customize', 'Customize', 'applications-system-symbolic'),
-    ('files', 'Files & desktop', 'folder-symbolic'),
-    ('build', 'Build image', 'system-run-symbolic'),
-    ('test', 'Test & release', 'computer-symbolic'),
-    ('activity', 'Activity', 'view-list-symbolic'),
-]
-RECIPES = list(engine.RECIPES)
 
 
 def label(text='', css=None, wrap=False):
@@ -188,9 +213,11 @@ class CubeArt(Gtk.DrawingArea):
 class EditorWindow(Adw.ApplicationWindow):
     def __init__(self, app, initial=None):
         self.preferences = load_preferences()
-        super().__init__(application=app, title='cube-editor',
+        self.standalone = is_standalone()
+        window_title = 'Cube Editor Studio' if self.standalone else 'cube-editor'
+        super().__init__(application=app, title=window_title,
                          default_width=self.preferences['width'], default_height=self.preferences['height'])
-        self.set_icon_name('cube-editor' if os.environ.get('CUBE_EDITOR_STANDALONE') != '1' else APP_ID)
+        self.set_icon_name('org.whitecube.CubeEditor.Standalone' if self.standalone else 'cube-editor')
         self.set_size_request(720, 600)
         if self.preferences['maximized']:
             self.maximize()
@@ -202,6 +229,7 @@ class EditorWindow(Adw.ApplicationWindow):
         self.hydrating = False
         self.save_timer = None
         self.pulse_timer = None
+        self.syntax_timer = None
         self.last_progress_at = 0.0
         self.vm_watch_timer = None
         self._guest_summary = None
@@ -229,7 +257,8 @@ class EditorWindow(Adw.ApplicationWindow):
         layout = box(spacing=0)
         self.toast_overlay.set_child(layout)
         header = Adw.HeaderBar()
-        title = Adw.WindowTitle(title='cube-editor', subtitle='Whitecube image studio')
+        subtitle = 'Linux live image studio' if self.standalone else 'Whitecube image studio'
+        title = Adw.WindowTitle(title=window_title, subtitle=subtitle)
         header.set_title_widget(title)
         header.pack_start(button('Open project', self.open_project, icon='folder-open-symbolic'))
         commands_button = Gtk.Button(icon_name='system-search-symbolic', tooltip_text='Find a command (Ctrl K)')
@@ -296,11 +325,12 @@ class EditorWindow(Adw.ApplicationWindow):
             self.load_project(initial)
         self.navigate(self.preferences['stage'])
         self.connect('close-request', self.on_close)
+        self.connect('destroy', self._cleanup_timers)
 
     def make_rail(self):
         rail = box(spacing=8, css='rail')
         rail.set_size_request(215, -1)
-        rail.append(label('◈  cube-editor', 'rail-name'))
+        rail.append(label('◈  Cube Editor' if self.standalone else '◈  cube-editor', 'rail-name'))
         rail.append(label('MAKE IT YOURS', 'rail-caption'))
         spacer = box(); spacer.set_size_request(-1, 8); rail.append(spacer)
         for i, (name, title, icon) in enumerate(STAGES, 1):
@@ -317,7 +347,7 @@ class EditorWindow(Adw.ApplicationWindow):
         self.project_state = label('A clean slate.', 'dim-label', True)
         project.append(self.project_label); project.append(self.project_state)
         rail.append(project)
-        rail.append(label(f'WHITECUBE / {VERSION}', 'rail-caption'))
+        rail.append(label(f"{'STUDIO' if self.standalone else 'WHITECUBE'} / {VERSION}", 'rail-caption'))
         return rail
 
     def make_menu(self):
@@ -381,12 +411,14 @@ class EditorWindow(Adw.ApplicationWindow):
         view.set_content(scroll(content)); dialog.set_child(view); dialog.present(self)
 
     def show_about(self):
-        icon_name = 'cube-editor' if os.environ.get('CUBE_EDITOR_STANDALONE') != '1' else APP_ID
-        dialog = Adw.AboutDialog(application_name='Cube Editor', application_icon=icon_name,
-                                 developer_name='Whitecube contributors', version=VERSION,
+        icon_name = 'org.whitecube.CubeEditor.Standalone' if self.standalone else 'cube-editor'
+        app_name = 'Cube Editor Studio' if self.standalone else 'Cube Editor'
+        dialog = Adw.AboutDialog(application_name=app_name, application_icon=icon_name,
+                                 developer_name='Cube Editor contributors' if self.standalone else 'Whitecube contributors',
+                                 version=VERSION,
                                  comments='A local image studio for Ubuntu and Debian live images.',
                                  license_type=Gtk.License.APACHE_2_0)
-        dialog.set_copyright('© Whitecube contributors')
+        dialog.set_copyright('© Cube Editor contributors' if self.standalone else '© Whitecube contributors')
         dialog.add_credit_section('Workflow inspiration', ['Cubic, by PJ Singh'])
         dialog.present(self)
 
@@ -463,7 +495,8 @@ class EditorWindow(Adw.ApplicationWindow):
         pair = box(False, 16)
         left = box(); left.set_hexpand(True)
         right = box(); right.set_hexpand(True)
-        self.entry(left, 'Project name', 'name', 'Whitecube remix')
+        default_name = 'My Cube' if self.standalone else 'Whitecube remix'
+        self.entry(left, 'Project name', 'name', default_name)
         self.entry(right, 'Project workspace', 'base_dir', str(Path.home() / 'cubic/work'), picker='folder')
         pair.append(left); pair.append(right); source.append(pair)
         self.entry(source, 'Release folder', 'output_dir', str(Path.home() / 'cubic/complete'), picker='folder')
@@ -546,7 +579,7 @@ class EditorWindow(Adw.ApplicationWindow):
         self.commands = Gtk.TextView(monospace=True)
         self.commands.set_top_margin(12); self.commands.set_bottom_margin(12)
         self.commands.set_left_margin(12); self.commands.set_right_margin(12)
-        self.commands.get_buffer().connect('changed', self.mark_changed)
+        self.commands.get_buffer().connect('changed', self._on_script_changed)
         pane = scroll(self.commands, 120); pane.add_css_class('code-wrap')
         custom.append(pane)
         self.script_status = label('', 'syntax-ok', True)
@@ -571,10 +604,21 @@ class EditorWindow(Adw.ApplicationWindow):
         page.append(tip)
 
     def make_files(self, page):
-        page.append(label('Bring Whitecube into the image, or layer in your own configuration, scripts and artwork.', 'lede', True))
-        desktop = card('Put your desktop on the image', 'Inject a rebuilt Whitecube desktop package. The package is copied into the image and installed during Apply recipe.')
-        debs = engine.discover_desktop_debs()
-        self.entry(desktop, 'Whitecube desktop package', 'desktop_deb', str(debs[0]) if debs else '', picker='deb')
+        if self.standalone:
+            lede = 'Install a local .deb package into the image, or layer in your own configuration, scripts and artwork.'
+            card_title = 'Install a local package'
+            card_desc = 'Copy a local .deb archive into the image and install it with apt-get during Apply recipe — useful for custom desktops, kernels, drivers or offline packages.'
+            deb_label = 'Local .deb package'
+            debs = []
+        else:
+            lede = 'Bring Whitecube into the image, or layer in your own configuration, scripts and artwork.'
+            card_title = 'Put your desktop on the image'
+            card_desc = 'Inject a rebuilt Whitecube desktop package. The package is copied into the image and installed during Apply recipe.'
+            deb_label = 'Whitecube desktop package'
+            debs = engine.discover_desktop_debs()
+        page.append(label(lede, 'lede', True))
+        desktop = card(card_title, card_desc)
+        self.entry(desktop, deb_label, 'desktop_deb', str(debs[0]) if debs else '', picker='deb')
         self.entries['desktop_deb'].connect('changed', lambda *_: self.update_deb_info())
         self.deb_info_label = label('', 'help', True)
         self.deb_info_label.set_visible(False)
@@ -582,7 +626,8 @@ class EditorWindow(Adw.ApplicationWindow):
         self.inject_switch = Gtk.Switch(halign=Gtk.Align.END)
         self.inject_switch.connect('notify::active', self.mark_changed)
         row = box(False, 12)
-        title = label('Include this desktop package in the recipe', 'section-title'); title.set_hexpand(True)
+        switch_text = 'Include this .deb package in the recipe' if self.standalone else 'Include this desktop package in the recipe'
+        title = label(switch_text, 'section-title'); title.set_hexpand(True)
         row.append(title); row.append(self.inject_switch); desktop.append(row)
         self.update_deb_info()
         page.append(desktop)
@@ -604,8 +649,10 @@ class EditorWindow(Adw.ApplicationWindow):
     def make_build(self, page):
         page.append(label('Repack the edited filesystem, preserve the source image’s boot setup, and produce a release with a SHA-256 checksum.', 'lede', True))
         settings = card('Release identity')
-        self.entry(settings, 'ISO volume label', 'volume_id', 'WHITECUBE', 'Uppercase letters, digits and underscores. Up to 32 characters.')
-        self.entry(settings, 'Output filename', 'output_name', 'whitecube-remix.iso', 'The source image is preserved. Releases go to your release folder.')
+        default_vol = 'CUBE_EDITOR' if self.standalone else 'WHITECUBE'
+        default_out = 'my-cube.iso' if self.standalone else 'whitecube-remix.iso'
+        self.entry(settings, 'ISO volume label', 'volume_id', default_vol, 'Uppercase letters, digits and underscores. Up to 32 characters.')
+        self.entry(settings, 'Output filename', 'output_name', default_out, 'The source image is preserved. Releases go to your release folder.')
         row = box(False, 20)
         title = box(spacing=6); title.set_hexpand(True)
         title.append(label('Filesystem compression', 'section-title'))
@@ -672,6 +719,8 @@ class EditorWindow(Adw.ApplicationWindow):
         self.action_buttons.append(self.verify_button); actions.append(self.verify_button)
         self.copy_sha_button = button('Copy SHA256', self.copy_release_sha)
         self.action_buttons.append(self.copy_sha_button); actions.append(self.copy_sha_button)
+        self.copy_qemu_button = button('Copy QEMU command', self.copy_qemu_command)
+        self.action_buttons.append(self.copy_qemu_button); actions.append(self.copy_qemu_button)
         actions.append(button('Release folder', lambda: self.reveal(self.entries['output_dir'].get_text())))
         vm.append(actions); page.append(vm)
         tips = card('A release worth testing')
@@ -975,18 +1024,22 @@ class EditorWindow(Adw.ApplicationWindow):
         self.background('Recording check for exact ISO hash…', lambda: worker.record_check(kind, outcome, note, path),
                         lambda result: self.remember_release_digest(path, result['sha256'], identity))
 
-    @staticmethod
-    def is_log_error(line):
-        return any(word in line.lower() for word in ('error', 'failed', 'failure', 'traceback', 'mismatch', 'exited with'))
+    _ERROR_PATTERN = re.compile(
+        r'(?<![a-z0-9_-])(?:error|errors|failed|failure|traceback|mismatch)(?![a-z0-9_-])|exited with',
+        re.IGNORECASE,
+    )
 
-    @staticmethod
-    def _log_tag_for_line(line):
-        lower = line.lower()
-        if any(word in lower for word in ('error', 'failed', 'failure', 'traceback', 'mismatch', 'exited with')):
+    @classmethod
+    def is_log_error(cls, line):
+        return bool(cls._ERROR_PATTERN.search(line))
+
+    @classmethod
+    def _log_tag_for_line(cls, line):
+        if cls.is_log_error(line):
             return 'err'
         if '✓ ' in line:
             return 'ok'
-        if '→ ' in line:
+        if '→ ' in line or '] $ ' in line or line.lstrip().startswith('$ '):
             return 'cmd'
         return None
 
@@ -994,11 +1047,12 @@ class EditorWindow(Adw.ApplicationWindow):
         if not hasattr(self, 'log_view'):
             return
         table = self.log_view.get_buffer().get_tag_table()
-        dark = Adw.StyleManager.get_default().get_dark()
+        # The console surface stays #111 in both light and dark themes (style.css),
+        # so semantic tags must always use high-contrast light inks.
         palette = {
-            'err': '#ff8a80' if dark else '#b71c1c',
-            'ok': '#81c784' if dark else '#1b5e20',
-            'cmd': '#90caf9' if dark else '#1a237e',
+            'err': '#ff8a80',
+            'ok': '#81c784',
+            'cmd': '#90caf9',
         }
         for name, color in palette.items():
             tag = table.lookup(name)
@@ -1051,10 +1105,17 @@ class EditorWindow(Adw.ApplicationWindow):
         self.log_error_offset = chosen + 1
 
     def export_log(self, path):
-        if self.project and (self.project.directory / 'events.jsonl').is_file():
-            shutil.copyfile(self.project.directory / 'events.jsonl', path)
-        else:
-            Path(path).write_text('\n'.join(self.log_lines) + '\n')
+        destination = Path(path).expanduser()
+        if self.project:
+            events_path = self.project.directory / 'events.jsonl'
+            try:
+                raw = engine.read_bounded_bytes(events_path, max_bytes=64 * engine.MAX_JSON_BYTES, label='activity log')
+                engine.atomic_text(destination, raw.decode('utf-8', errors='replace'))
+                self.toast('Activity exported.')
+                return
+            except engine.CubeError:
+                pass
+        engine.atomic_text(destination, '\n'.join(self.log_lines) + '\n')
         self.toast('Activity exported.')
 
     def validate_fields(self):
@@ -1072,7 +1133,7 @@ class EditorWindow(Adw.ApplicationWindow):
         if not self.entries['output_dir'].get_text().strip() or not Path(self.entries['output_dir'].get_text()).expanduser().is_absolute():
             errors['output_dir'] = 'Choose an absolute release folder.'
         if self.inject_switch.get_active() and not self.entries['desktop_deb'].get_text().strip():
-            errors['desktop_deb'] = 'Choose a .deb package or turn off desktop package injection.'
+            errors['desktop_deb'] = 'Choose a .deb package or turn off local package injection.'
         self.update_package_hints()
         try: engine.validate_recipe(self.recipe())
         except Exception as exc: errors['_recipe'] = str(exc)
@@ -1573,6 +1634,12 @@ class EditorWindow(Adw.ApplicationWindow):
         self.verify_button.set_sensitive(built and not self.busy)
         if hasattr(self, 'copy_sha_button'):
             self.copy_sha_button.set_sensitive(built and not self.busy)
+        if hasattr(self, 'copy_qemu_button'):
+            self.copy_qemu_button.set_sensitive(built and not self.busy and has_qemu)
+            self.copy_qemu_button.set_tooltip_text(
+                'Build or select a release first.' if not built
+                else ('Install qemu-system-x86 to generate a boot command.' if not has_qemu else None)
+            )
         if hasattr(self, 'create_disk_button'):
             has_disk = self.test_disk is not None and self.test_disk.is_file()
             self.create_disk_button.set_sensitive(loaded and not self.busy and not vm_active and bool(shutil.which('qemu-img')))
@@ -1817,17 +1884,35 @@ class EditorWindow(Adw.ApplicationWindow):
         """Show persisted worker history without loading an unbounded log."""
         path = self.project.directory / 'events.jsonl'
         self.log_lines = []
-        if path.is_file():
-            with path.open('rb') as stream:
-                stream.seek(max(0, path.stat().st_size - 128 * 1024))
-                lines = stream.read().decode('utf-8', errors='replace').splitlines()
-            for line in lines[-1000:]:
-                try:
-                    event = json.loads(line)
-                    if event.get('message'):
-                        self.log_lines.append(f'[{event.get("time", "previous run")}] {event["message"]}')
-                except (ValueError, AttributeError):
-                    continue
+        flags = os.O_RDONLY | os.O_CLOEXEC | getattr(os, 'O_NONBLOCK', 0)
+        try:
+            fd = os.open(path, flags)
+        except OSError:
+            return
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode):
+                return
+            offset = max(0, info.st_size - 128 * 1024)
+            with os.fdopen(fd, 'rb') as stream:
+                fd = -1
+                stream.seek(offset)
+                raw = stream.read(128 * 1024 + 4096)
+        except OSError:
+            return
+        finally:
+            if fd >= 0:
+                os.close(fd)
+        lines = raw.decode('utf-8', errors='replace').splitlines()
+        if offset > 0 and lines:
+            lines = lines[1:]
+        for line in lines[-1000:]:
+            try:
+                event = json.loads(line)
+                if isinstance(event, dict) and event.get('message'):
+                    self.log_lines.append(f'[{event.get("time", "previous run")}] {event["message"]}')
+            except ValueError:
+                continue
 
     def output_path(self):
         if not self.project: return None
@@ -1951,8 +2036,13 @@ class EditorWindow(Adw.ApplicationWindow):
         content.append(search)
         commands = [('Go to ' + title, lambda n=name: self.navigate(n)) for name, title, _ in STAGES]
         commands += [('Open project', self.open_project), ('Save project', self.save_project), ('Inspect source', self.inspect_project),
-                     ('Copy recipe JSON', self.copy_recipe), ('Open image terminal', lambda: self.start_job('terminal')),
+                     ('Save restore point', lambda: self.start_job('snapshot')),
+                     ('Copy recipe JSON', self.copy_recipe),
+                     ('Browse guest packages', self.show_installed_packages),
+                     ('Preview package changes', lambda: self.start_job('packages')),
+                     ('Open image terminal', lambda: self.start_job('terminal')),
                      ('Apply recipe', lambda: self.start_job('customize')), ('Build release image', lambda: self.start_job('build')),
+                     ('Boot in QEMU', self.launch_vm), ('Copy QEMU command', self.copy_qemu_command),
                      ('Verify release', self.verify_release), ('Cancel current operation', self.cancel_job),
                      ('System diagnostics', self.show_diagnostics), ('Appearance & preferences', self.show_preferences),
                      ('Keyboard shortcuts', self.show_shortcuts), ('About Cube Editor', self.show_about)]
@@ -1965,10 +2055,15 @@ class EditorWindow(Adw.ApplicationWindow):
         self.palette_empty = empty
         requirements = {'Save project': bool(self.project) and not self.busy,
                         'Inspect source': bool(self.project) and not self.busy,
+                        'Save restore point': self.snapshot_button.get_sensitive(),
                         'Copy recipe JSON': bool(self.project),
+                        'Browse guest packages': self.browse_packages_button.get_sensitive(),
+                        'Preview package changes': self.preview_packages_button.get_sensitive(),
                         'Open image terminal': self.terminal_button.get_sensitive(),
                         'Apply recipe': self.apply_button.get_sensitive(),
                         'Build release image': self.build_button.get_sensitive(),
+                        'Boot in QEMU': self.vm_button.get_sensitive(),
+                        'Copy QEMU command': self.copy_qemu_button.get_sensitive(),
                         'Verify release': self.verify_button.get_sensitive(),
                         'Cancel current operation': self.cancel_button.get_sensitive()}
         def populate(*_):
@@ -2095,8 +2190,8 @@ class EditorWindow(Adw.ApplicationWindow):
         if not hasattr(self, 'package_hint'):
             return
         try:
-            install = set(engine.package_list(self.entries['install_packages'].get_text()))
-            remove = set(engine.package_list(self.entries['remove_packages'].get_text()))
+            install = {engine.package_base(p) for p in engine.package_list(self.entries['install_packages'].get_text())}
+            remove = {engine.package_base(p) for p in engine.package_list(self.entries['remove_packages'].get_text())}
         except Exception:
             self.package_hint.set_visible(False)
             return
@@ -2108,11 +2203,28 @@ class EditorWindow(Adw.ApplicationWindow):
             self.package_hint.set_text('')
             self.package_hint.set_visible(False)
 
-    def check_script_syntax(self):
-        script = self.text(self.commands)
-        if not script.strip():
+    def _on_script_changed(self, *_):
+        if self.hydrating:
             if hasattr(self, 'script_status'):
                 self.script_status.set_visible(False)
+            return
+        self.mark_changed()
+        if self.syntax_timer is not None:
+            GLib.source_remove(self.syntax_timer)
+        self.syntax_timer = GLib.timeout_add(350, self._live_syntax_tick)
+
+    def _live_syntax_tick(self):
+        self.syntax_timer = None
+        self._update_script_status(toast=False)
+        return False
+
+    def _update_script_status(self, toast=False):
+        if not hasattr(self, 'commands') or not hasattr(self, 'script_status'):
+            return
+        script = self.text(self.commands)
+        if not script.strip():
+            self.script_status.set_text('')
+            self.script_status.set_visible(False)
             return
         error = engine.check_script_syntax(script)
         self.script_status.remove_css_class('syntax-ok')
@@ -2120,12 +2232,20 @@ class EditorWindow(Adw.ApplicationWindow):
         if error is None:
             self.script_status.add_css_class('syntax-ok')
             self.script_status.set_text('✓ Bash syntax valid.')
-            self.toast('Bash syntax is valid.')
+            if toast:
+                self.toast('Bash syntax is valid.')
         else:
             self.script_status.add_css_class('syntax-warn')
             self.script_status.set_text(f'Syntax issue: {error}')
-            self.toast('Fix syntax errors in the Bash script.')
+            if toast:
+                self.toast('Fix syntax errors in the Bash script.')
         self.script_status.set_visible(True)
+
+    def check_script_syntax(self):
+        if self.syntax_timer is not None:
+            GLib.source_remove(self.syntax_timer)
+            self.syntax_timer = None
+        self._update_script_status(toast=True)
 
     def show_installed_packages(self):
         if not self.project or self.busy:
@@ -2142,27 +2262,40 @@ class EditorWindow(Adw.ApplicationWindow):
             content.append(count_label)
             listing = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
             content.append(scroll(listing))
-            def add_remove(pkg_name):
+            def toggle_remove(pkg_name):
                 current = self.entries['remove_packages'].get_text().split()
-                if pkg_name not in current:
+                if pkg_name in current:
+                    current = [item for item in current if item != pkg_name]
+                    self.entries['remove_packages'].set_text(' '.join(current))
+                    self.toast(f'Removed {pkg_name} from Remove list.')
+                else:
                     current.append(pkg_name)
                     self.entries['remove_packages'].set_text(' '.join(current))
-                self.toast(f'Added {pkg_name} to Remove list.')
+                    self.toast(f'Added {pkg_name} to Remove list.')
+                populate()
             def populate(*_):
                 while listing.get_first_child():
                     listing.remove(listing.get_first_child())
+                queued = set(self.entries['remove_packages'].get_text().split())
                 words = search.get_text().casefold().split()
                 matches = [p for p in packages if all(w in p['name'].casefold() or w in p.get('summary', '').casefold() for w in words)]
                 shown = matches[:200]
-                count_label.set_text(f'Showing {len(shown)} of {len(matches)} matching packages ({len(packages)} total)')
+                count_label.set_text(
+                    f'Showing {len(shown)} of {len(matches)} matching packages ({len(packages)} total)'
+                    if matches else f'No matching packages out of {len(packages)} installed.'
+                )
                 for pkg in shown:
                     row = box(False, 10, 'payload-row')
                     info = box(spacing=2); info.set_hexpand(True)
-                    info.append(label(f"{pkg['name']}  {pkg['version']}  ({pkg['arch']})", 'section-title'))
+                    size_kb = pkg.get('size_kb', 0)
+                    size_txt = f' · {size_kb / 1024:.1f} MiB' if size_kb >= 1024 else (f' · {size_kb} KiB' if size_kb > 0 else '')
+                    info.append(label(f"{pkg['name']}  {pkg['version']}  ({pkg['arch']}){size_txt}", 'section-title'))
                     if pkg.get('summary'):
                         info.append(label(pkg['summary'], 'help', True))
                     row.append(info)
-                    row.append(button('+ Remove', lambda n=pkg['name']: add_remove(n), css='flat'))
+                    in_remove = pkg['name'] in queued
+                    btn_label = 'Queued ✓' if in_remove else '+ Remove'
+                    row.append(button(btn_label, lambda n=pkg['name']: toggle_remove(n), css='secondary' if in_remove else 'flat'))
                     listing.append(row)
             search.connect('search-changed', populate)
             populate()
@@ -2173,6 +2306,22 @@ class EditorWindow(Adw.ApplicationWindow):
         else:
             self.background('Reading guest package database…', lambda: engine.installed_packages(project), present)
 
+    def copy_qemu_command(self):
+        if not self.project or self.busy:
+            return
+        try:
+            argv = self.worker.qemu_command(
+                memory=[2048, 4096, 8192, 16384][self.memory.get_selected()],
+                uefi=self.firmware.get_selected() == 1,
+                disk=self.test_disk if (self.test_disk and self.test_disk.is_file()) else None,
+                iso=self.selected_output(),
+            )
+            cmd_str = shlex.join(argv)
+            self.clipboard(cmd_str)
+            self.log(f'QEMU command: {cmd_str}')
+        except Exception as exc:
+            self.toast(str(exc))
+
     def copy_release_sha(self):
         path = self.selected_output()
         identity = self.release_identity(path) if path else None
@@ -2181,16 +2330,10 @@ class EditorWindow(Adw.ApplicationWindow):
         verified = self.verified_release
         if verified and verified[0] == path and verified[1] == identity:
             self.clipboard(verified[2]); return
-        def hash_file():
-            digest = hashlib.sha256()
-            with path.open('rb') as stream:
-                for chunk in iter(lambda: stream.read(1024 * 1024), b''):
-                    digest.update(chunk)
-            return digest.hexdigest()
         def done(hex_digest):
             self.remember_release_digest(path, hex_digest, identity)
             self.clipboard(hex_digest)
-        self.background('Computing release SHA-256…', hash_file, done)
+        self.background('Computing release SHA-256…', lambda: engine.sha256_file(path), done)
 
     def clear_log_view(self):
         self.log_lines = []
@@ -2199,19 +2342,24 @@ class EditorWindow(Adw.ApplicationWindow):
             self.log_view.get_buffer().set_text('')
         self.toast('Activity view cleared.')
 
+    def _cleanup_timers(self, *_):
+        if self.save_timer:
+            GLib.source_remove(self.save_timer); self.save_timer = None
+        if self.pulse_timer:
+            GLib.source_remove(self.pulse_timer); self.pulse_timer = None
+        if self.syntax_timer:
+            GLib.source_remove(self.syntax_timer); self.syntax_timer = None
+        if self.vm_watch_timer:
+            GLib.source_remove(self.vm_watch_timer); self.vm_watch_timer = None
+        if self.release_monitor:
+            self.release_monitor.cancel(); self.release_monitor = None
+
     def on_close(self, *_):
         if self.busy:
             self.toast('Finish or cancel the running operation before closing the editor.'); return True
         if self.project and self.dirty:
             self.review_unsaved(self.close); return True
-        if self.save_timer:
-            GLib.source_remove(self.save_timer); self.save_timer = None
-        if self.pulse_timer:
-            GLib.source_remove(self.pulse_timer); self.pulse_timer = None
-        if self.vm_watch_timer:
-            GLib.source_remove(self.vm_watch_timer); self.vm_watch_timer = None
-        if self.release_monitor:
-            self.release_monitor.cancel()
+        self._cleanup_timers()
         self.persist_preferences()
         return False
 
@@ -2243,10 +2391,12 @@ class EditorApp(Adw.Application):
         dark = Adw.StyleManager.get_default().get_dark()
         colors = {'cube_canvas': '#191b1e', 'cube_surface': '#24272b', 'cube_header': '#202327',
                   'cube_control': '#30343a', 'cube_paper': '#2b2f35', 'cube_ink': '#eeeeef',
-                  'cube_muted': '#b9bdc4', 'cube_secondary': '#c4c8cf', 'cube_hover': '#d2d5db'} if dark else {
+                  'cube_muted': '#b9bdc4', 'cube_secondary': '#c4c8cf', 'cube_hover': '#d2d5db',
+                  'cube_stripe': '#383d45'} if dark else {
                   'cube_canvas': '#d0d0d0', 'cube_surface': '#efefef', 'cube_header': '#f5f5f5',
                   'cube_control': '#ececec', 'cube_paper': '#ffffff', 'cube_ink': '#111111',
-                  'cube_muted': '#444444', 'cube_secondary': '#3f3f3f', 'cube_hover': '#333333'}
+                  'cube_muted': '#444444', 'cube_secondary': '#3f3f3f', 'cube_hover': '#333333',
+                  'cube_stripe': '#dadada'}
         css = '\n'.join(f'@define-color {name} {value};' for name, value in colors.items())
         if hasattr(self.theme_provider, 'load_from_string'):
             self.theme_provider.load_from_string(css)
@@ -2287,12 +2437,7 @@ class EditorApp(Adw.Application):
 
 
 def main():
-    parser = argparse.ArgumentParser(description='cube-editor — Whitecube Linux image studio')
-    parser.add_argument('project', nargs='?', help='Project directory or cube-editor.json')
-    parser.add_argument('--version', action='version', version=f'cube-editor {VERSION}')
-    parser.add_argument('--screenshot', type=Path, help='Render a preview PNG and exit')
-    parser.add_argument('--page', choices=[stage[0] for stage in STAGES], help='Initial studio page')
-    options = parser.parse_args()
+    options = build_parser().parse_args()
     try:
         return EditorApp(options).run([sys.argv[0]])
     except engine.CubeError as exc:

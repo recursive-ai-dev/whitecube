@@ -32,7 +32,7 @@ import uuid
 
 # Standalone launchers use isolated Python; allow only sibling application modules.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-VERSION = '0.6.0'
+VERSION = '0.7.0'
 DEFAULT_PROJECTS = Path.home() / "cubic/work"
 DEFAULT_OUTPUT = Path.home() / "cubic/complete"
 DEFAULT_SOURCE = Path.home() / "cubic/iso/lubuntu-26.04.1-desktop-amd64.iso"
@@ -41,8 +41,8 @@ REQUIRED = {"xorriso": "Read and replay ISO boot records", "unsquashfs": "Extrac
             "mksquashfs": "Rebuild live filesystems", "sudo": "Authenticate filesystem operations",
             "unshare": "Keep mounts private",
             "chroot": "Run commands inside the image", "mount": "Private guest mounts"}
-OPTIONAL = {"qemu-system-x86_64": "Boot-test the completed ISO", "qemu-img": "Create installer test disks", "dpkg-deb": "Inspect desktop packages"}
-TERMINALS = ('foot', 'qterminal', 'gnome-terminal', 'konsole', 'xfce4-terminal', 'xterm')
+OPTIONAL = {"qemu-system-x86_64": "Boot-test the completed ISO", "qemu-img": "Create installer test disks", "dpkg-deb": "Inspect local .deb packages"}
+TERMINALS = ('foot', 'qterminal', 'gnome-terminal', 'ptyxis', 'konsole', 'xfce4-terminal', 'alacritty', 'kitty', 'xterm')
 MAX_JSON_BYTES = 1024 * 1024
 RECIPES = (
     ('Developer kit', 'Git, build tools, Python and curl.', ['git', 'build-essential', 'python3', 'python3-venv', 'curl'], []),
@@ -62,8 +62,8 @@ class Cancelled(CubeError):
     pass
 
 
-def read_bounded_json(path, max_bytes=MAX_JSON_BYTES, label='JSON file'):
-    """Read a bounded regular UTF-8 JSON file without blocking on FIFOs or special files."""
+def read_bounded_bytes(path, max_bytes=MAX_JSON_BYTES, label='file'):
+    """Read a bounded regular file without blocking on FIFOs or special files."""
     target = Path(path).expanduser()
     flags = os.O_RDONLY | os.O_CLOEXEC | getattr(os, 'O_NONBLOCK', 0)
     try:
@@ -89,6 +89,12 @@ def read_bounded_json(path, max_bytes=MAX_JSON_BYTES, label='JSON file'):
     payload = b''.join(chunks)
     if len(payload) > max_bytes:
         raise CubeError(f'Cannot read {label}: exceeds {max_bytes} byte limit')
+    return payload
+
+
+def read_bounded_json(path, max_bytes=MAX_JSON_BYTES, label='JSON file'):
+    """Read a bounded regular UTF-8 JSON file without blocking on FIFOs or special files."""
+    payload = read_bounded_bytes(path, max_bytes=max_bytes, label=label)
     try:
         return json.loads(payload.decode('utf-8'))
     except (UnicodeDecodeError, ValueError) as error:
@@ -176,16 +182,19 @@ def terminal_command(command, title='Cube Editor'):
             'foot': [executable, '--title', title],
             'qterminal': [executable, '-e'],
             'gnome-terminal': [executable, '--wait', '--title', title, '--'],
+            'ptyxis': [executable, '--standalone', '--title', title, '--'],
             'konsole': [executable, '--separate', '-p', 'tabtitle=' + title, '-e'],
             'xfce4-terminal': [executable, '--disable-server', '--title', title, '--execute'],
+            'alacritty': [executable, '-T', title, '-e'],
+            'kitty': [executable, '--title', title, '--'],
             'xterm': [executable, '-T', title, '-e'],
         }
         return prefixes[name] + list(command)
     if override:
         raise CubeError('CUBE_EDITOR_TERMINAL must name an installed supported terminal: ' + ', '.join(TERMINALS)
                         + '. Foot also requires a Wayland session.')
-    raise CubeError('Install QTerminal, GNOME Terminal, Konsole, Xfce Terminal, xterm, or Foot (Wayland) '
-                    'to authenticate image operations.')
+    raise CubeError('Install QTerminal, GNOME Terminal, Ptyxis, Konsole, Xfce Terminal, Alacritty, Kitty, xterm, '
+                    'or Foot (Wayland) to authenticate image operations.')
 
 
 def run_cube_terminal(command, title='Cube Editor'):
@@ -236,12 +245,17 @@ def recipe_scripts(recipe):
     return [c for c in commands + [script] if c.strip()]
 
 
+def package_base(name):
+    """Strip version pin and architecture qualifier from a validated package spec."""
+    return name.split('=')[0].split(':')[0]
+
+
 def validate_recipe(recipe, root=None, check_files=False):
     if not isinstance(recipe, dict):
         raise CubeError('A recipe must be a JSON object')
     install = package_list(recipe.get('install_packages', []))
     remove = package_list(recipe.get('remove_packages', []))
-    if {p.split('=')[0] for p in install} & {p.split('=')[0] for p in remove}:
+    if {package_base(p) for p in install} & {package_base(p) for p in remove}:
         raise CubeError('A package cannot be installed and removed in the same recipe')
     recipe_scripts(recipe)
     payloads = recipe.get('payloads', [])
@@ -704,14 +718,21 @@ def inspect_deb(path):
         return None
 
 
+def _guest_read_text(root, relative_path, max_bytes=65536):
+    """Resolve symlinks inside root and read a bounded regular UTF-8 guest file."""
+    from kernel import guest_path
+    try:
+        resolved = guest_path(root, relative_path)
+        raw = read_bounded_bytes(resolved, max_bytes=max_bytes, label=relative_path)
+    except (CubeError, OSError):
+        return None
+    return raw.decode('utf-8', errors='replace')
+
+
 def installed_packages(project):
     """Parse installed packages from an extracted guest root without root privileges."""
-    status_path = project.rootfs / 'var/lib/dpkg/status'
-    try:
-        if not status_path.is_file():
-            return []
-        raw = status_path.read_text(encoding='utf-8', errors='replace')
-    except OSError:
+    raw = _guest_read_text(project.rootfs, '/var/lib/dpkg/status', max_bytes=64 * MAX_JSON_BYTES)
+    if not raw:
         return []
     packages = []
     for paragraph in raw.split('\n\n'):
@@ -744,6 +765,7 @@ def installed_packages(project):
 
 def guest_summary(project):
     """Collect fast, read-only metadata about an extracted guest filesystem."""
+    from kernel import guest_path
     root = project.rootfs
     summary = {
         'extracted': (project.directory / '.extracted').is_file() and root.is_dir(),
@@ -757,42 +779,48 @@ def guest_summary(project):
     }
     if not summary['extracted']:
         return summary
-    for candidate in (root / 'etc/os-release', root / 'usr/lib/os-release'):
-        try:
-            if candidate.is_file():
-                os_fields = {}
-                for line in candidate.read_text(encoding='utf-8', errors='replace').splitlines():
-                    if '=' in line and not line.lstrip().startswith('#'):
-                        key, value = line.split('=', 1)
-                        os_fields[key.strip()] = value.strip().strip('"').strip("'")
-                summary['os_name'] = os_fields.get('PRETTY_NAME') or os_fields.get('NAME', '')
-                summary['codename'] = os_fields.get('VERSION_CODENAME', '')
-                if summary['os_name']:
-                    break
-        except OSError:
-            pass
-    try:
-        hostname_file = root / 'etc/hostname'
-        if hostname_file.is_file():
-            summary['hostname'] = hostname_file.read_text(encoding='utf-8', errors='replace').strip()
-    except OSError:
-        pass
+    for candidate in ('/etc/os-release', '/usr/lib/os-release'):
+        content = _guest_read_text(root, candidate, max_bytes=65536)
+        if content:
+            os_fields = {}
+            for line in content.splitlines():
+                if '=' in line and not line.lstrip().startswith('#'):
+                    key, value = line.split('=', 1)
+                    os_fields[key.strip()] = value.strip().strip('"').strip("'")
+            summary['os_name'] = os_fields.get('PRETTY_NAME') or os_fields.get('NAME', '')
+            summary['codename'] = os_fields.get('VERSION_CODENAME', '')
+            if summary['os_name']:
+                break
+    hostname = _guest_read_text(root, '/etc/hostname', max_bytes=4096)
+    if hostname is not None:
+        summary['hostname'] = hostname.strip()
     summary['package_count'] = len(installed_packages(project))
     try:
-        boot = root / 'boot'
+        boot = guest_path(root, '/boot')
         if boot.is_dir():
-            summary['kernels'] = sorted(
-                p.name.removeprefix('vmlinuz-') for p in boot.glob('vmlinuz-*') if not p.is_symlink() or p.exists()
-            )
-    except OSError:
+            kernels = []
+            for p in boot.glob('vmlinuz-*'):
+                try:
+                    resolved = guest_path(root, '/' + str(p.relative_to(root.resolve())))
+                    if resolved.is_file():
+                        kernels.append(p.name.removeprefix('vmlinuz-'))
+                except (CubeError, OSError, ValueError):
+                    continue
+            summary['kernels'] = sorted(kernels)
+    except (CubeError, OSError):
         pass
-    try:
-        if (root / 'etc/calamares/settings.conf').is_file():
-            summary['installer'] = 'Calamares'
-        elif (root / 'usr/bin/ubiquity').exists():
-            summary['installer'] = 'Ubiquity'
-    except OSError:
-        pass
+    for installer_path, installer_name in (
+        ('/etc/calamares/settings.conf', 'Calamares'),
+        ('/usr/bin/ubiquity', 'Ubiquity'),
+        ('/snap/ubuntu-desktop-bootstrap', 'Ubuntu Desktop Bootstrap'),
+    ):
+        try:
+            target = guest_path(root, installer_path)
+            if target.exists():
+                summary['installer'] = installer_name
+                break
+        except (CubeError, OSError):
+            continue
     return summary
 
 
@@ -1142,7 +1170,7 @@ class Engine:
                 if reader_errors:
                     raise reader_errors[0]
                 if self._cancelled.is_set() and not self._worker_started and self._cancel_time and time.monotonic() - self._cancel_time > 1:
-                    with contextlib.suppress(ProcessLookupError):
+                    with contextlib.suppress(ProcessLookupError, PermissionError):
                         os.killpg(process.pid, signal.SIGTERM)
                 time.sleep(0.1)
             # The final event can arrive between the last tail and terminal exit.
@@ -1160,19 +1188,19 @@ class Engine:
                     with contextlib.suppress(subprocess.TimeoutExpired):
                         process.wait(timeout=3)
                 if process.poll() is None:
-                    with contextlib.suppress(ProcessLookupError):
+                    with contextlib.suppress(ProcessLookupError, PermissionError):
                         os.killpg(process.pid, signal.SIGTERM)
                     try:
                         process.wait(timeout=2)
                     except subprocess.TimeoutExpired:
-                        with contextlib.suppress(ProcessLookupError):
+                        with contextlib.suppress(ProcessLookupError, PermissionError):
                             os.killpg(process.pid, signal.SIGKILL)
                         process.wait()
             if reader is not None and reader.ident is not None:
                 reader.join(timeout=2)
                 if reader.is_alive():
                     # A descendant may have inherited stdout after its parent exited.
-                    with contextlib.suppress(ProcessLookupError):
+                    with contextlib.suppress(ProcessLookupError, PermissionError):
                         os.killpg(process.pid, signal.SIGKILL)
                     reader.join(timeout=2)
             if process.stdout and (reader is None or not reader.is_alive()):
@@ -1262,7 +1290,7 @@ class Engine:
         # and unwinds guest mounts before the terminal exits. No sudo kill is necessary.
         process = self.process
         if process and not self._interactive_worker:
-            with contextlib.suppress(ProcessLookupError):
+            with contextlib.suppress(ProcessLookupError, PermissionError):
                 os.killpg(process.pid, signal.SIGTERM)
 
     def qemu_command(self, memory=4096, uefi=False, disk=None, installed=False, iso=None):
@@ -1363,6 +1391,9 @@ def main(argv=None):
     qemu_cmd.add_argument("--disk")
     qemu_cmd.add_argument("--installed", action="store_true")
     qemu_cmd.add_argument("--iso")
+    guest_cmd = sub.add_parser("guest-info", help="Inspect extracted guest OS, kernels, installer and optional package list")
+    guest_cmd.add_argument("project")
+    guest_cmd.add_argument("--packages", action="store_true", help="Include full installed guest package inventory")
     for operation in ("plan", "run", "verify", "preflight", "recovery", "releases", "verify-source", "export-recipe", "import-recipe"):
         p = sub.add_parser(operation)
         p.add_argument("project")
@@ -1409,6 +1440,10 @@ def main(argv=None):
                 iso_used = Path(args.iso) if args.iso else engine.project.output_path
                 value = {"command": command, "shell": shlex.join(command), "uefi": bool(args.uefi),
                          "installed": bool(args.installed), "iso": str(iso_used)}
+            elif args.command == "guest-info":
+                value = guest_summary(engine.project)
+                if args.packages:
+                    value["packages"] = installed_packages(engine.project)
             elif args.command == "verify":
                 value = engine.verify_release(record=True)
             elif args.command == 'verify-source':

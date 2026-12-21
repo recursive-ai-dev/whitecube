@@ -41,7 +41,7 @@ def main():
                     log.seek(0)
                     print('Could not start the private GTK display:\n' + log.read(), file=sys.stderr)
                     return 2
-                command = [sys.executable, '-I', '-m', 'unittest', 'discover', '-s', str(ROOT / 'tests'), '-v']
+                command = [sys.executable, '-I', '-B', '-m', 'unittest', 'discover', '-s', str(ROOT / 'tests'), '-v']
                 if shutil.which('dbus-run-session'):
                     # A standard session bus autoactivates host desktop portals,
                     # which can mount FUSE document stores in our temporary home.

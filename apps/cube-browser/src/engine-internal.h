@@ -8,6 +8,7 @@
 #include "forms.h"
 #include "media.h"
 #include "policy.h"
+#include "ipc.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -29,7 +30,7 @@
 #define TEXT_LIMIT (1024u * 1024u)
 #define ITEM_LIMIT 32000u
 #define ATTR_LIMIT 8192u
-#define RESOURCE_LIMIT 32u
+#define RESOURCE_LIMIT CB_MAX_RESOURCES_HARD
 #define STYLESHEET_LIMIT 256u
 #define CONTROL_LIMIT 128u
 #define VALUE_LIMIT 4095u
@@ -41,19 +42,25 @@
 #define TABLE_CELL_LIMIT 1024u
 
 enum display { D_INLINE, D_BLOCK, D_NONE, D_FLEX, D_TABLE, D_ROWGROUP, D_ROW, D_CELL, D_CAPTION, D_GRID };
-enum len_kind { L_AUTO, L_PX, L_PERCENT, L_EM };
+enum len_kind { L_AUTO, L_PX, L_PERCENT, L_EM, L_VW, L_VH };
 struct length { double value; enum len_kind kind; };
 struct color { double r, g, b, a; };
+struct grid_track { double value; int kind; /* 0=fr, 1=px, 2=percent, 3=auto */ };
 struct style {
     enum display display;
     struct color color, background, border_color;
+    struct color border_colors[4];
     double font_size, line_height, border, gap, table_spacing;
-    int collapse_borders;
+    double border_sides[4], border_radius, opacity, letter_spacing;
+    int collapse_borders, visibility_hidden, z_index, text_transform, strikethrough, list_style;
+    int flex_reverse;
     struct length margin[4], padding[4], width, height, max_width, min_height;
     int weight, italic, underline, family, align, pre, flex_column;
     double grow, shrink, row_gap, aspect_ratio;
     struct length basis, min_width, max_height, inset[4];
     int wrap, justify, align_items, align_self, grid_columns, position, overflow, content_box;
+    struct grid_track grid_tracks[16];
+    int grid_track_count;
 };
 enum control_kind { C_TEXT, C_HIDDEN, C_CHECKBOX, C_RADIO, C_SUBMIT, C_RESET, C_BUTTON,
     C_TEXTAREA, C_SELECT, C_PASSWORD, C_FILE, C_UNSUPPORTED };
@@ -86,6 +93,7 @@ struct node {
     struct style style;
     unsigned hidden : 1;
     unsigned disabled : 1;
+    unsigned open : 1;
 };
 struct option { struct node *node; char *label, *value; int incomplete; };
 struct control {
@@ -108,11 +116,12 @@ struct resource { int kind,loaded,failed; char *url, *css; size_t css_length; ca
 struct stylesheet { char *css; size_t length, resource; char *media; };
 struct item {
     const struct node *owner;
-    int clipped;
+    int clipped, fixed, z_index;
     double clip_x, clip_y, clip_w, clip_h;
     double x, y, w, h;
     struct color background, border_color;
-    double border;
+    struct color border_colors[4];
+    double border, border_sides[4], border_radius, opacity;
     PangoLayout *layout;
     cairo_surface_t *image;
     struct control *control;
@@ -147,6 +156,16 @@ struct cb_page {
     size_t control_count;
     int control_overflow, parse_incomplete;
     struct node *focus;
+    /* Configurable runtime/render settings from about:config (CB_RENDER_CONFIG). */
+    size_t max_resources;
+    double default_font_size, min_font_size;
+    int dark_scheme, forced_colors, gif_enabled, inline_svg_enabled;
+    int border_radius_enabled, opacity_enabled;
+    int js_memory_mb, js_turn_ms, js_total_ms;
+    int js_inline_handlers, js_dynamic_scripts, js_allow_navigation, js_cookies, csp_enabled;
+    char user_agent[256], accept_language[128];
+    char font_sans[128], font_serif[128], font_mono[128];
+    char initial_cookies[4096];
 };
 struct span { guint begin, end; struct style style; const char *url; const struct node *image, *origin; struct control *control; };
 struct inline_flow { GString *text; GArray *spans; };
@@ -219,7 +238,9 @@ void cb_engine_init_options(struct control *c,struct node *n);
 void cb_engine_init_controls(struct cb_page *p,struct node *n);
 int cb_engine_parse_color(const char *s, struct color *out);
 int cb_engine_parse_length(const char *value, struct length *out);
+double cb_engine_length_value_vp(struct length l, double basis, double font, double zoom, double vw, double vh);
 double cb_engine_length_value(struct length l, double basis, double font, double zoom);
+const char *cb_engine_font_family(const struct cb_page *p, int family);
 void cb_engine_set_sides(struct length *out, uint64_t *scores, uint64_t rank, const char *v, int side);
 void cb_engine_apply_declaration(struct style *s, const struct style *parent, uint64_t *scores,
                               const char *name, const char *v, uint64_t rank);

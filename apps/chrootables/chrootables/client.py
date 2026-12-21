@@ -10,6 +10,8 @@ from shiboken6 import isValid
 from .backend import ROOT
 from .paths import store_path
 
+PROTOCOL_VERSION = 1
+
 # Inventory replies may contain thousands of images and recovery points. Eight
 # MiB permits those replies while putting a firm limit on any incomplete frame.
 # A burst may queue twice that amount; decoding yields after 100 small messages
@@ -132,7 +134,8 @@ def valid_message(message):
         return False
     event = message.get("event")
     if event == "ready":
-        return type(message.get("writable")) is bool
+        return (type(message.get("writable")) is bool
+                and type(message.get("v")) is int and message["v"] == PROTOCOL_VERSION)
     if event == "error":
         return isinstance(message.get("error"), str)
     identifier = message.get("id")
@@ -291,7 +294,10 @@ class Client(QObject):
                 self.failure("Invalid response from the workspace helper. Reconnect and try again.")
                 return
             if not valid_message(message):
-                self.failure("Invalid response from the workspace helper. Reconnect and try again.")
+                if isinstance(message, dict) and message.get("event") == "ready":
+                    self.failure("The workspace helper uses an incompatible protocol version. Restart Cube Chrootables.")
+                else:
+                    self.failure("Invalid response from the workspace helper. Reconnect and try again.")
                 return
             event = message.get("event")
             if event == "output":

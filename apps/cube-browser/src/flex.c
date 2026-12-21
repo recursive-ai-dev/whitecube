@@ -25,7 +25,7 @@ static double intrinsic(struct cb_page *p,struct node *n,double width) {
     char *text=cb_engine_node_text(n,0);
     PangoLayout *layout=pango_layout_new(p->context);
     PangoFontDescription *font=pango_font_description_new();
-    pango_font_description_set_family(font,n->style.family==1?"monospace":n->style.family==2?"serif":"sans-serif");
+    pango_font_description_set_family(font,cb_engine_font_family(p,n->style.family));
     pango_font_description_set_absolute_size(font,n->style.font_size*p->zoom*PANGO_SCALE);
     pango_layout_set_font_description(layout,font);pango_layout_set_text(layout,text,-1);
     int w,h;pango_layout_get_pixel_size(layout,&w,&h);
@@ -87,11 +87,12 @@ static double column_layout(struct cb_page *p,struct node *n,double x,double y,d
     else if(n->style.justify==3&&count>1)gap+=free/(count-1);
     else if(n->style.justify==4){gap+=free/count;cursor+=free/count/2;}
     else if(n->style.justify==5){gap+=free/(count+1);cursor+=free/(count+1);}
-    for(unsigned i=0;i<count;i++){
+    for(unsigned idx=0;idx<count;idx++){
+        unsigned i=n->style.flex_reverse?(count-1-idx):idx;
         struct flex_box *b=&boxes[i];int align=b->node->style.align_self<0?n->style.align_items:b->node->style.align_self;
         double extra=MAX(0,width-b->node->w),dx=align==1?extra/2:align==2?extra:0;
         cb_engine_translate(p,b->node,b->first_item,b->last_item,b->first_hit,b->last_hit,dx,cursor-y);
-        stretch_box(p,b,b->size-b->height);cursor+=b->size+(i+1<count?gap:0);
+        stretch_box(p,b,b->size-b->height);cursor+=b->size+(idx+1<count?gap:0);
     }
     g_free(boxes);return MAX(used,available);
 }
@@ -106,15 +107,34 @@ double cb_engine_layout_flex(struct cb_page *p,struct node *n,double x,double y,
     unsigned at=0;struct style *s=&n->style;
     unsigned columns=s->display==D_GRID?(unsigned)MAX(1,s->grid_columns):0;
     double gap=MIN(s->gap*p->zoom,width),row_gap=s->row_gap*p->zoom;
-    double grid_width=columns?MAX(1,(width-gap*(columns-1))/columns):0;
+    double track_widths[16]={0};
+    if(columns) {
+        double avail=MAX(0,width-gap*(columns-1)),fixed_sum=0,fr_sum=0;
+        if(s->grid_track_count==(int)columns) {
+            for(unsigned t=0;t<columns;t++) {
+                if(s->grid_tracks[t].kind==1){track_widths[t]=s->grid_tracks[t].value*p->zoom;fixed_sum+=track_widths[t];}
+                else if(s->grid_tracks[t].kind==2){track_widths[t]=width*s->grid_tracks[t].value/100.0;fixed_sum+=track_widths[t];}
+                else fr_sum+=s->grid_tracks[t].value>0?s->grid_tracks[t].value:1.0;
+            }
+            double rem=MAX(0,avail-fixed_sum);
+            for(unsigned t=0;t<columns;t++) {
+                if(s->grid_tracks[t].kind==0||s->grid_tracks[t].kind==3)
+                    track_widths[t]=MAX(1,fr_sum>0?rem*(s->grid_tracks[t].value>0?s->grid_tracks[t].value:1.0)/fr_sum:1);
+                if(track_widths[t]<1)track_widths[t]=1;
+            }
+        } else {
+            double gw=MAX(1,avail/columns);
+            for(unsigned t=0;t<columns;t++)track_widths[t]=gw;
+        }
+    }
     for(struct node *c=n->first;c;c=c->next){
-        if(c->style.display==D_NONE||c->style.position==2||cb_engine_whitespace_node(c))continue;
-        struct style *cs=&c->style;struct flex_box *b=&boxes[at++];b->node=c;b->grow=cs->grow;b->shrink=cs->shrink;
+        if(c->style.display==D_NONE||c->style.position==2||c->style.position==3||cb_engine_whitespace_node(c))continue;
+        struct style *cs=&c->style;unsigned col_idx=at;struct flex_box *b=&boxes[at++];b->node=c;b->grow=cs->grow;b->shrink=cs->shrink;
         double extra=2*cs->border*p->zoom;
         for(int side=1;side<4;side+=2)extra+=cb_engine_length_value(cs->padding[side],width,cs->font_size,p->zoom);
         double margins=cb_engine_length_value(cs->margin[1],width,cs->font_size,p->zoom)+cb_engine_length_value(cs->margin[3],width,cs->font_size,p->zoom);
         struct length basis=cs->basis.kind!=L_AUTO?cs->basis:cs->width;
-        b->size=columns?grid_width:(basis.kind!=L_AUTO?cb_engine_length_value(basis,width,cs->font_size,p->zoom)+(cs->content_box?extra:0):intrinsic(p,c,width)+extra)+margins;
+        b->size=columns?track_widths[col_idx%columns]:(basis.kind!=L_AUTO?cb_engine_length_value(basis,width,cs->font_size,p->zoom)+(cs->content_box?extra:0):intrinsic(p,c,width)+extra)+margins;
         b->minimum=cs->min_width.kind==L_AUTO?1:MAX(1,cb_engine_length_value(cs->min_width,width,cs->font_size,p->zoom)+margins);
         b->maximum=cs->max_width.kind==L_AUTO?32767:MAX(b->minimum,cb_engine_length_value(cs->max_width,width,cs->font_size,p->zoom)+margins);
         b->size=CLAMP(b->size,b->minimum,b->maximum);
@@ -138,7 +158,8 @@ double cb_engine_layout_flex(struct cb_page *p,struct node *n,double x,double y,
             else if(s->justify==5){spacing+=free/(amount+1);offset=free/(amount+1);}
         }
         double column=x+offset,tallest=0;
-        for(unsigned i=start;i<end;i++){
+        for(unsigned idx=0;idx<amount;idx++){
+            unsigned i=(!columns&&s->flex_reverse)?(end-1-idx):(start+idx);
             struct flex_box *b=&boxes[i];struct style saved=b->node->style;
             b->first_item=p->item_count;b->first_hit=p->hit_count;
             b->node->style.width=(struct length){0,L_AUTO};b->node->style.content_box=0;

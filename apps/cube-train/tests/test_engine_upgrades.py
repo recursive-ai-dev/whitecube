@@ -112,17 +112,10 @@ class EngineUpgradeTests(unittest.TestCase):
                 self.trainer.update_run(run.name, **bad)
         self.assertIn('notes', self.trainer.report(run.name))
 
-    def test_disk_usage_throughput_and_created_time(self):
+    def test_disk_usage_and_created_time(self):
         run = self.make_run()
         self.assertEqual(self.trainer.disk_usage(run.name), engine.directory_size(run))
         self.assertGreater(engine.directory_size(run), 50)
-        self.assertIsNone(self.trainer.throughput('2m', 'cpu'))
-        for index, rate in enumerate((100, 300, 200)):
-            other = self.make_run(f'20261011-01020{index}-000002')
-            engine.atomic_json(other / 'progress.json', {'tokens_per_second': rate})
-        engine.atomic_json(self.make_run('20261011-010209-000003', device='cuda') / 'progress.json', {'tokens_per_second': 9000})
-        self.assertEqual(self.trainer.throughput('2m', 'cpu'), 200)
-        self.assertEqual(self.trainer.throughput('2m', 'cuda'), 9000)
         stamp = engine.created_time(Path('20261011-123456-000000'), {})
         self.assertEqual(__import__('time').strftime('%H:%M:%S', __import__('time').localtime(stamp)), '12:34:56')
         self.assertEqual(engine.created_time(run, {'created_at': '2026-01-02T03:04:05+00:00'}), 1767323045.0)

@@ -73,7 +73,8 @@ struct cb_window {
     int w, h, pending_w, pending_h;
     bool configured, dirty, closed, maximized, repeating;
     double x, y;
-    uint32_t serial, button_serial, repeat_key;
+    uint32_t serial, button_serial, enter_serial, repeat_key;
+    char cursor_name[32];
     int repeat_rate, repeat_delay;
     double repeat_at;
 };
@@ -93,6 +94,25 @@ void cb_window_dirty(struct cb_window *w)
 void cb_window_title(struct cb_window *w, const char *title)
 {
     if (w && w->top && title) xdg_toplevel_set_title(w->top, title);
+}
+
+static void damage(struct wl_surface *surface, int width, int height);
+
+void cb_window_cursor(struct cb_window *w, const char *name)
+{
+    if (!w || !name || !w->pointer || !w->cursors || !w->cursor_surface || !w->enter_serial) return;
+    if (!strcmp(w->cursor_name, name)) return;
+    struct wl_cursor *cursor = wl_cursor_theme_get_cursor(w->cursors, name);
+    if (!cursor && strcmp(name, "left_ptr")) cursor = wl_cursor_theme_get_cursor(w->cursors, "left_ptr");
+    if (!cursor || !cursor->image_count) return;
+    struct wl_cursor_image *image = cursor->images[0];
+    struct wl_buffer *buffer = wl_cursor_image_get_buffer(image);
+    if (!buffer) return;
+    snprintf(w->cursor_name, sizeof(w->cursor_name), "%s", name);
+    wl_surface_attach(w->cursor_surface, buffer, 0, 0);
+    damage(w->cursor_surface, image->width, image->height);
+    wl_surface_commit(w->cursor_surface);
+    wl_pointer_set_cursor(w->pointer, w->enter_serial, w->cursor_surface, image->hotspot_x, image->hotspot_y);
 }
 
 void cb_window_close(struct cb_window *w)
@@ -355,16 +375,11 @@ static void pointer_enter(void *data, struct wl_pointer *pointer, uint32_t seria
     struct cb_window *w = data;
     w->x = wl_fixed_to_double(x);
     w->y = wl_fixed_to_double(y);
-    if (!w->cursors || !w->cursor_surface) return;
-    struct wl_cursor *cursor = wl_cursor_theme_get_cursor(w->cursors, "left_ptr");
-    if (!cursor || !cursor->image_count) return;
-    struct wl_cursor_image *image = cursor->images[0];
-    struct wl_buffer *buffer = wl_cursor_image_get_buffer(image);
-    if (!buffer) return;
-    wl_surface_attach(w->cursor_surface, buffer, 0, 0);
-    damage(w->cursor_surface, image->width, image->height);
-    wl_surface_commit(w->cursor_surface);
-    wl_pointer_set_cursor(pointer, serial, w->cursor_surface, image->hotspot_x, image->hotspot_y);
+    w->enter_serial = serial;
+    w->cursor_name[0] = '\0';
+    (void)pointer;
+    cb_window_cursor(w, "left_ptr");
+    if (w->cb.motion) w->cb.motion(w->data, w->x, w->y);
 }
 
 static void pointer_leave(void *data, struct wl_pointer *pointer, uint32_t serial,
@@ -373,7 +388,9 @@ static void pointer_leave(void *data, struct wl_pointer *pointer, uint32_t seria
     (void)pointer;
     (void)serial;
     (void)surface;
-    ((struct cb_window *)data)->button_serial = 0;
+    struct cb_window *w = data;
+    w->button_serial = 0;
+    w->enter_serial = 0;
 }
 
 static void pointer_motion(void *data, struct wl_pointer *pointer, uint32_t time,
@@ -384,6 +401,7 @@ static void pointer_motion(void *data, struct wl_pointer *pointer, uint32_t time
     struct cb_window *w = data;
     w->x = wl_fixed_to_double(x);
     w->y = wl_fixed_to_double(y);
+    if (w->cb.motion) w->cb.motion(w->data, w->x, w->y);
 }
 
 static void pointer_button(void *data, struct wl_pointer *pointer, uint32_t serial,

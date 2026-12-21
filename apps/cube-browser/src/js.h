@@ -10,6 +10,7 @@ struct cb_js_host {
     void (*log)(void *data,unsigned level,const char *message);
 };
 struct cb_js *cb_js_new(struct cb_js_host host,int allow_eval);
+void cb_js_configure(struct cb_js *js,size_t memory_bytes,double turn_seconds,double total_seconds);
 void cb_js_free(struct cb_js *js);
 int cb_js_eval(struct cb_js *js,const char *source,size_t length,const char *url,char **json_result);
 int cb_js_call(struct cb_js *js,const char *function,const char *arguments_json,char **json_result);

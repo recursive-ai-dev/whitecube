@@ -16,6 +16,7 @@ png = dependency('libpng')
 jpeg = dependency('libjpeg', static: true)
 webp = dependency('libwebpdecoder', static: true)
 expat = dependency('expat')
+zlib = dependency('zlib')
 math = cc.find_library('m')
 protocols = dependency('wayland-protocols')
 scanner = find_program('wayland-scanner')
@@ -26,8 +27,8 @@ policy = static_library('cube-policy', ['src/policy.c','src/http.c'], include_di
 ipc = static_library('cube-ipc', ['src/ipc.c', 'src/sandbox.c'], include_directories: inc)
 python = find_program('python3')
 suffix_data = custom_target('suffix-data', input: 'data/public_suffix_list.dat', output: 'suffix-data.h', command: [python, files('scripts/suffix-data.py'), '@INPUT@', '@OUTPUT@'])
-session = static_library('cube-session', ['src/session.c','src/broker.c', suffix_data], dependencies: [sqlite, glib], include_directories: inc)
-storage = static_library('cube-storage', 'src/storage.c', link_with: policy, dependencies: [sqlite, math], include_directories: inc)
+storage = static_library('cube-storage', ['src/storage.c', 'src/prefs.c'], link_with: policy, dependencies: [sqlite, math], include_directories: inc)
+session = static_library('cube-session', ['src/session.c','src/broker.c', suffix_data], link_with: [storage, policy], dependencies: [sqlite, glib], include_directories: inc)
 image = static_library('cube-image', ['src/image.c', 'src/svg.c'], dependencies: [cairo, png, jpeg, webp, glib, expat, math], include_directories: inc)
 forms = static_library('cube-forms', 'src/forms.c', dependencies: glib, include_directories: inc)
 media = static_library('cube-media', 'src/media.c', dependencies: [glib, math], include_directories: inc)
@@ -37,7 +38,7 @@ js = static_library('cube-js', 'src/js.c', include_directories: inc, dependencie
 web_bootstrap = custom_target('web-bootstrap', input: 'src/web.js', output: 'web-bootstrap.h', command: [python, files('scripts/embed.py'), '@INPUT@', '@OUTPUT@'])
 dom = static_library('cube-dom', ['src/dom.c', web_bootstrap], include_directories: inc, dependencies: [glib, pango, cairo, math])
 engine = static_library('cube-engine', ['src/engine.c', 'src/image-document.c', 'src/style.c', 'src/layout.c', 'src/flex.c', 'src/interaction.c'], dependencies: [cairo, pango, glib, math], include_directories: inc)
-browser = executable('cube-browser', ['src/main.c','src/download.c', 'src/platform.c', 'src/url.c', xdg_h, xdg_c],
+browser = executable('cube-browser', ['src/main.c','src/config-ui.c','src/download.c', 'src/platform.c', 'src/url.c', xdg_h, xdg_c],
     dependencies: [wayland, cursor, xkb, cairo, pango, glib, sqlite, math], link_with: [ipc, storage, policy, session],
     include_directories: inc, build_rpath: local_lib, install_rpath: install_libdir, install: true)
 renderer = executable('cube-renderd', 'src/render-main.c', dependencies: [quickjs, cairo, pango, glib, math, png, jpeg, webp, expat],
@@ -45,14 +46,16 @@ renderer = executable('cube-renderd', 'src/render-main.c', dependencies: [quickj
 tls = cc.find_library('mbedtls', dirs: root / '.deps/lib', static: true)
 x509 = cc.find_library('mbedx509', dirs: root / '.deps/lib', static: true)
 crypto = cc.find_library('mbedcrypto', dirs: root / '.deps/lib', static: true)
-net = executable('cube-netd', ['src/net-main.c', 'src/net.c'], dependencies: [tls, x509, crypto],
-    link_with: [ipc, policy], include_directories: inc, install: true)
+net = executable('cube-netd', ['src/net-main.c', 'src/net.c'], dependencies: [tls, x509, crypto, zlib],
+    c_args: ['-DCB_HAVE_ZLIB'], link_with: [ipc, policy], include_directories: inc, install: true)
 engine_test = executable('test-engine', 'tests/test_engine.c', link_with: [engine, image, forms, media, policy], include_directories: inc,
     dependencies: [cairo, pango, glib, math, png, jpeg, webp, expat], build_rpath: local_lib)
 image_test = executable('test-image', 'tests/test_image.c', link_with: image, include_directories: inc,
     dependencies: [cairo, png, jpeg, webp, glib, expat, math], build_rpath: local_lib)
 storage_test = executable('test-storage', 'tests/test_storage.c', link_with: storage, include_directories: inc,
     dependencies: [sqlite, math])
+prefs_test = executable('test-prefs', ['tests/test_prefs.c', 'src/config-ui.c'], link_with: [storage, policy], include_directories: inc,
+    dependencies: [cairo, pango, glib, xkb, sqlite, math], build_rpath: local_lib)
 core_test = executable('test-core', ['tests/test_core.c', 'src/url.c'], link_with: ipc, include_directories: inc, dependencies: glib)
 test('engine', engine_test, workdir: root)
 layout_test = executable('test-layout', 'tests/test_layout.c', link_with: [engine, image, forms, media, policy], include_directories: inc,
@@ -60,6 +63,7 @@ layout_test = executable('test-layout', 'tests/test_layout.c', link_with: [engin
 test('layout-compatibility', layout_test)
 test('images', image_test, workdir: root)
 test('storage', storage_test)
+test('preferences', prefs_test)
 test('ipc-and-address', core_test)
 sandbox_test = executable('test-sandbox', 'tests/test_sandbox.c', link_with: ipc, include_directories: inc)
 test('sandbox', sandbox_test)
@@ -104,3 +108,4 @@ test('mutation-smoke', fuzz_test, timeout: 120)
 add_test_setup('default', env: {'CUBE_BROWSER_BUILD': meson.current_build_dir()}, is_default: true)
 
 test('javascript-embedding', python, args: [files('tests/test_embed.py')])
+test('browser-features', python, args: [files('tests/test_browser_features.py'), browser], timeout: 60)

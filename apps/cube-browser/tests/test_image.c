@@ -356,6 +356,42 @@ static void webp_tests(void){
     data=fixture("tests/fixtures/animated.webp",&length);rejected(data,length,"image/webp");free(data);
 }
 
+static void gif_tests(void)
+{
+    /* 2x1 GIF89a with 2-color GCT (red #ff0000, transparent green #00ff00) + GCE transparency for index 1. */
+    static const unsigned char gif_2x1[] = {
+        'G','I','F','8','9','a',
+        0x02, 0x00, 0x01, 0x00, /* width=2, height=1 */
+        0x80, 0x00, 0x00,       /* GCT flag=1, size=2 entries */
+        0xff, 0x00, 0x00,       /* index 0: red */
+        0x00, 0xff, 0x00,       /* index 1: green (transparent) */
+        0x21, 0xf9, 0x04, 0x01, 0x00, 0x00, 0x01, 0x00, /* GCE: transparent index 1 */
+        0x2c, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x01, 0x00, 0x00, /* image desc */
+        0x02,                   /* LZW min code size = 2 */
+        0x02, 0x44, 0x0a,       /* clear(4), 0, 1, EOI(5) */
+        0x00,                   /* block terminator */
+        0x3b                    /* trailer */
+    };
+    char error[128];
+    cairo_surface_t *surface = cb_image_decode(gif_2x1, sizeof(gif_2x1), "image/gif", error, sizeof(error));
+    assert(surface && !error[0]);
+    assert(cairo_image_surface_get_width(surface) == 2);
+    assert(cairo_image_surface_get_height(surface) == 1);
+    assert(pixel(surface, 0, 0) == UINT32_C(0xffff0000));
+    assert(pixel(surface, 1, 0) == UINT32_C(0x00000000));
+    cairo_surface_destroy(surface);
+
+    /* Truncated GIFs rejected cleanly */
+    for (size_t i = 0; i < sizeof(gif_2x1) - 4; i++)
+        rejected(gif_2x1, i, "image/gif");
+
+    /* Oversized header dimensions rejected */
+    unsigned char huge[sizeof(gif_2x1)];
+    memcpy(huge, gif_2x1, sizeof(huge));
+    huge[6] = 0x01; huge[7] = 0x20; /* width = 8193 */
+    rejected(huge, sizeof(huge), "image/gif");
+}
+
 int main(void)
 {
     rejected(NULL, 0, "image/png");
@@ -365,9 +401,10 @@ int main(void)
     png_tests();
     jpeg_tests();
     webp_tests();
+    gif_tests();
     svg_pixels();
     svg_gradients();
     svg_rejections();
-    puts("images: PNG/JPEG/static WebP, SVG paths/gradients/alpha, MIME, XML, forbidden features and budgets passed");
+    puts("images: PNG/JPEG/GIF/static WebP, SVG paths/gradients/alpha, MIME, XML, forbidden features and budgets passed");
     return 0;
 }

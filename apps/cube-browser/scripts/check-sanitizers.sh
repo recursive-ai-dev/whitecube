@@ -25,10 +25,10 @@ if [[ -f build/sanitize/build.ninja ]]; then
 else
     meson setup build/sanitize -Db_sanitize=address,undefined -Dbuildtype=debug
 fi
-meson compile -C build/sanitize test-engine test-layout test-image test-storage test-core test-policy test-forms test-media test-session test-download test-dom test-fuzz test-js
+meson compile -C build/sanitize test-engine test-layout test-image test-storage test-prefs test-core test-policy test-forms test-media test-session test-download test-dom test-fuzz test-js
 # Fontconfig/Pango keep global caches. Address/UB checks remain enabled for all
 # components; leak checks are retained for components that do not initialize fonts.
-for suite in storage ipc-and-address web-policy forms media sessions downloads images javascript-runtime; do
+for suite in storage preferences ipc-and-address web-policy forms media sessions downloads images javascript-runtime; do
     ASAN_OPTIONS=detect_leaks="$leak_checks":abort_on_error=1 UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
         meson test -C build/sanitize --no-rebuild --print-errorlogs "$suite"
 done

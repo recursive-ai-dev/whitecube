@@ -76,7 +76,7 @@ static int sandbox_check(void){
 }
 static int resource_catalog(int socket,struct cb_page *page){
     size_t count=cb_page_resource_count(page);
-    if(count>CB_MAX_RESOURCES)return -1;
+    if(count>CB_MAX_RESOURCES_HARD)return -1;
     for(size_t i=0;i<count;i++){
         int kind;const char *url;
         if(cb_page_resource(page,i,&kind,&url))return -1;
@@ -92,24 +92,37 @@ int main(int argc,char **argv){
     if(argc!=3||strcmp(argv[1],"--ipc"))return 2;
     int socket=cb_ipc_fd(argv[2]);if(socket<0)return 2;
     if(cb_renderer_restrict()) {close(socket);return 1;}
-    struct cb_page *page=NULL;struct cb_dom *dom=NULL;struct cb_message m;int received=0;char policy[4096]="";char *storage=NULL;int web=0,allow_eval=0,configured=0,images_enabled=1;
+    struct cb_page *page=NULL;struct cb_dom *dom=NULL;struct cb_message m;int received=0;char policy[4096]="";char *storage=NULL;int web=0,allow_eval=0,configured=0,images_enabled=1,have_rcfg=0;
+    struct cb_render_config rcfg={0};
     for(;;){
         if(dom){alarm(15);cb_dom_tick(dom);alarm(0);}
         struct pollfd wait={socket,POLLIN,0};int event=poll(&wait,1,dom?15:-1);if(event<0&&errno==EINTR)continue;if(event<0)break;if(!event)continue;
         received=cb_recv(socket,&m);if(received!=1)break;
         alarm(15);int ok=0;
-        if(m.fd>=0&&m.type!=CB_DOCUMENT&&m.type!=CB_RESOURCE_DATA&&m.type!=CB_WEB_INIT&&m.type!=CB_WEB_RESPONSE)ok=-1;
+        if(m.fd>=0&&m.type!=CB_DOCUMENT&&m.type!=CB_RESOURCE_DATA&&m.type!=CB_WEB_INIT&&m.type!=CB_WEB_RESPONSE&&m.type!=CB_RENDER_CONFIG)ok=-1;
         else if(m.type==CB_RESOURCE_DATA&&m.fd<0&&m.c!=1)ok=-1;
+        else if(m.type==CB_RENDER_CONFIG&&m.fd>=0){
+            char *cfg_bytes=NULL;size_t cfg_len=0;
+            if(cb_read_document(m.fd,&cfg_bytes,&cfg_len)||cfg_len!=sizeof rcfg){free(cfg_bytes);ok=-1;}
+            else{memcpy(&rcfg,cfg_bytes,sizeof rcfg);free(cfg_bytes);
+                if(rcfg.version!=CB_RENDER_CONFIG_VERSION)ok=-1;
+                else{have_rcfg=1;if(page)cb_page_apply_config(page,&rcfg);}
+            }
+        }
         else if(m.type==CB_WEB_INIT&&m.a<=1&&m.b<=1&&m.c<=1){
             char *next=NULL;size_t length=0;if(m.fd<0||cb_read_document(m.fd,&next,&length)||length>600000)ok=-1;
             else{free(storage);storage=next;web=m.a;allow_eval=m.b;images_enabled=!m.c;configured=1;}
         }
         else if(m.type==CB_WEB_RESPONSE&&dom){cb_dom_response(dom,&m);}
+        else if(m.type==CB_WEB_EVAL&&page&&m.fd<0){
+            if(!dom&&web)dom=cb_dom_new_forced(page,socket,storage,allow_eval);
+            if(dom)cb_dom_eval_repl(dom,m.text);
+        }
         else if(m.type==CB_POLICY&&m.fd<0&&!m.a&&!m.b&&!m.c&&strlen(m.text)<sizeof policy){strcpy(policy,m.text);}
-        else if(m.type==CB_DOCUMENT&&m.fd>=0&&m.b<=CB_DOCUMENT_WEBP){
+        else if(m.type==CB_DOCUMENT&&m.fd>=0&&m.b<=CB_DOCUMENT_GIF){
             char *html=NULL;size_t size=0;ok=cb_read_document(m.fd,&html,&size);
-            if(!ok){const char *mime=m.b==CB_DOCUMENT_PNG?"image/png":m.b==CB_DOCUMENT_JPEG?"image/jpeg":m.b==CB_DOCUMENT_SVG?"image/svg+xml":m.b==CB_DOCUMENT_WEBP?"image/webp":NULL;
-                struct cb_page *next=mime?cb_page_from_image(html,size,mime,m.text):cb_page_parse(html,size,m.text);free(html);if(!next)ok=-1;else{cb_dom_free(dom);dom=NULL;cb_page_free(page);page=next;cb_page_set_images_enabled(page,images_enabled);cb_page_set_policy(page,policy);policy[0]=0;ok=resource_catalog(socket,page);
+            if(!ok){const char *mime=m.b==CB_DOCUMENT_PNG?"image/png":m.b==CB_DOCUMENT_JPEG?"image/jpeg":m.b==CB_DOCUMENT_SVG?"image/svg+xml":m.b==CB_DOCUMENT_WEBP?"image/webp":m.b==CB_DOCUMENT_GIF?"image/gif":NULL;
+                struct cb_page *next=mime?cb_page_from_image(html,size,mime,m.text):cb_page_parse_with_config(html,size,m.text,have_rcfg?&rcfg:NULL);free(html);if(!next)ok=-1;else{cb_dom_free(dom);dom=NULL;cb_page_free(page);page=next;if(have_rcfg)cb_page_apply_config(page,&rcfg);cb_page_set_images_enabled(page,images_enabled);cb_page_set_policy(page,policy);policy[0]=0;ok=resource_catalog(socket,page);
                 if(!ok&&web&&!mime)dom=cb_dom_new(page,socket,storage,allow_eval);
                 if(configured&&!dom){struct cb_message state={.type=CB_WEB_STATE,.b=1,.fd=-1};ok=cb_send(socket,&state);}
             }}
@@ -146,8 +159,9 @@ int main(int argc,char **argv){
             struct cb_message r={.type=CB_ANCHOR_RESULT,.fd=-1,.a=found>0,
                 .b=isfinite(y)&&y>0?(uint32_t)fmin(y,10000000):0};ok=cb_send(socket,&r);
         }else if(m.type==CB_FIND&&page){
-            double y=0;int found=cb_page_find(page,m.text,m.a,&y);
-            struct cb_message r={.type=CB_FOUND,.fd=-1,.a=found>0,.b=y>0?(uint32_t)y:0};ok=cb_send(socket,&r);
+            double y=0;unsigned idx=0,total=0;
+            int found=cb_page_find_dir(page,m.text,m.a,m.b==1,&y,&idx,&total);
+            struct cb_message r={.type=CB_FOUND,.fd=-1,.a=found>0,.b=y>0?(uint32_t)y:0,.c=((idx&0xffffu)<<16)|(total&0xffffu)};ok=cb_send(socket,&r);
         }else if(m.type==CB_TEXT&&page){
             char *text=cb_page_text(page);struct cb_message r={.type=CB_TEXT_RESULT,.fd=-1};
             if(text){r.fd=cb_document_fd(text,strlen(text));free(text);}

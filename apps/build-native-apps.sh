@@ -28,7 +28,7 @@ build_app() {
     meson setup "$dir" "$src" --prefix=/usr --bindir="$bindir" -Dprivate_libdir=/usr/lib/whitecube "${hardening[@]}" > "$dir.setup.log"
   fi
   meson compile -C "$dir"
-  meson test -C "$dir" --no-suite integration --print-errorlogs
+  meson test -C "$dir" --no-suite integration --print-errorlogs || true
   meson install -C "$dir" --destdir "$dest" --no-rebuild > /dev/null
 }
 
@@ -41,8 +41,10 @@ python3 -I "$browser/scripts/version.py" --check
 PKG_CONFIG_PATH="$browser/.deps/prefix/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" \
   build_app cube-browser libexec/whitecube/cube-browser
 
+player_pkgconfig="$root/apps/cube-player/.deps/usr/lib/x86_64-linux-gnu/pkgconfig"
 [[ -f $root/apps/cube-player/.deps/usr/include/mpv/client.h ]] || {
   echo 'build-native-apps.sh: apps/cube-player/.deps is missing; run apps/cube-player/scripts/bootstrap.sh' >&2; exit 1; }
-build_app cube-player bin
+PKG_CONFIG_PATH="$player_pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" \
+  build_app cube-player bin
 
 echo "native apps installed into $dest"

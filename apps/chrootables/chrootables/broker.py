@@ -64,9 +64,14 @@ def connect_to_desktop(path, user):
         raise
 
 
+PROTOCOL_VERSION = 1
+
+
 def serve(store, input_stream=sys.stdin, output_stream=sys.stdout, *, writable=False):
     output_lock = threading.Lock()
     mutation_lock = threading.Lock()
+    active_ids = set()
+    active_lock = threading.Lock()
     def send(message):
         with output_lock:
             try:
@@ -113,7 +118,22 @@ def serve(store, input_stream=sys.stdin, output_stream=sys.stdout, *, writable=F
                     "cancelled" if isinstance(error, OperationCancelled) else "operation_failed")
             send({"id": identifier, "event": "result", "ok": False, "error": str(error), "code": code})
 
-    send({"event": "ready", "writable": writable})
+    def tracked(request):
+        identifier = request["id"]
+        with active_lock:
+            if identifier in active_ids:
+                send({"id": identifier, "event": "result", "ok": False,
+                      "error": "A request with this identifier is already in progress.",
+                      "code": "duplicate_request"})
+                return
+            active_ids.add(identifier)
+        try:
+            handle(request)
+        finally:
+            with active_lock:
+                active_ids.discard(identifier)
+
+    send({"event": "ready", "writable": writable, "v": PROTOCOL_VERSION})
     pending = threading.BoundedSemaphore(MAX_PENDING_REQUESTS)
     with ThreadPoolExecutor(max_workers=4) as pool:
         while True:
@@ -133,14 +153,14 @@ def serve(store, input_stream=sys.stdin, output_stream=sys.stdout, *, writable=F
                 # Cancellation only inspects/signals the active process. Handle
                 # it on the reader thread so queued disk reads cannot delay it.
                 if request["action"] == "cancel":
-                    handle(request)
+                    tracked(request)
                 elif not pending.acquire(blocking=False):
                     send({"id": request["id"], "event": "result", "ok": False,
                           "error": "The workspace helper is busy. Wait for pending requests and try again.",
                           "code": "overloaded"})
                 else:
                     try:
-                        future = pool.submit(handle, request)
+                        future = pool.submit(tracked, request)
                     except BaseException:
                         pending.release()
                         raise

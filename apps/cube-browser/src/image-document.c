@@ -15,7 +15,7 @@ static cairo_surface_t *data_image(const char *url)
         else { g_free(header); return NULL; }
     }
     if (strcmp(header, "image/png") && strcmp(header, "image/jpeg") && strcmp(header,"image/webp") &&
-        strcmp(header, "image/svg+xml")) { g_free(header); return NULL; }
+        strcmp(header, "image/gif") && strcmp(header, "image/svg+xml")) { g_free(header); return NULL; }
     const char *body = comma + 1;
     size_t length = strcspn(body, "#"), decoded_length = 0;
     unsigned char *decoded = NULL;

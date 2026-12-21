@@ -47,13 +47,21 @@ class ClientTests(unittest.TestCase):
                 self.client.is_ready = True
                 callback = Mock()
                 self.client.request("logs", {}, callback)
-                self.read(message, {"event": "ready", "writable": True})
+                self.read(message, {"event": "ready", "writable": True, "v": 1})
                 self.client.failure("helper exited")
                 callback.assert_called_once()
                 self.assertFalse(callback.call_args.args[0])
                 self.assertFalse(self.client.is_ready)
                 self.assertFalse(self.client.writable)
                 self.assertEqual(self.client.callbacks, {})
+
+    def test_ready_version_mismatch_fails_requests_with_clear_message(self):
+        callback = Mock()
+        self.client.request("logs", {}, callback)
+        self.read({"event": "ready", "writable": True, "v": 999})
+        self.assertFalse(self.client.is_ready)
+        callback.assert_called_once()
+        self.assertIn("protocol version", str(callback.call_args.args[1]))
 
     def test_invalid_json_and_helper_error_are_visible(self):
         for payload in (b"invalid json\n", b'{"event":"error","error":"Request too large."}\n'):
@@ -145,7 +153,7 @@ class ClientTests(unittest.TestCase):
         self.client.ready.connect(received.append)
         with patch("chrootables.client.QProcess") as process_class:
             self.read({"event": "result", "id": identifier, "ok": True, "data": "log"},
-                      {"event": "ready", "writable": True})
+                      {"event": "ready", "writable": True, "v": 1})
             self.assertIs(self.client.process, process_class.return_value)
         self.assertEqual(received, [])
         self.assertFalse(self.client.is_ready)
@@ -314,7 +322,7 @@ class ClientTests(unittest.TestCase):
         with patch('chrootables.client.QProcess') as process_class:
             self.client.start()
             fresh = process_class.return_value
-            fresh.readAllStandardOutput.return_value = b'{"event":"ready","writable":false}\n'
+            fresh.readAllStandardOutput.return_value = b'{"event":"ready","writable":false,"v":1}\n'
             self.client.read(fresh)
             self.assertTrue(self.client.is_ready)
 

@@ -67,6 +67,9 @@ def stage_tree(stage, release, epoch):
     if not (APP / 'cli.py').is_file():
         raise ValueError('cli.py is required for the standalone command line')
     for source in sorted(APP.glob('*.py')):
+        # Test modules and the pytest conftest are development-only; never ship them.
+        if source.name == 'conftest.py' or source.name.startswith('test_'):
+            continue
         copy_file(source, application / source.name)
     for source in sorted((APP / 'pipeline').rglob('*')):
         if source.is_file() and source.suffix in {'.py', '.txt'} and '__pycache__' not in source.parts:

@@ -99,4 +99,43 @@ static void image_placeholders(void){
     near(id(p->root,"a")->w,240);near(id(p->root,"a")->h,160);near(id(p->root,"b")->y,after*2);
     pixel(p,1,1);cb_page_free(p);
 }
-int main(void){image_placeholders();effective_zoom_limits();variables_and_selectors();flexible_rows();grid_and_position();clipping_and_recovery();puts("layout compatibility passed");}
+static void modern_css_and_elements(void){
+    /* calc(), vw/vh, hsl(), :nth-child(2n+1), border-radius, opacity, z-index, inline SVG, <details> */
+    struct cb_page *p=page(
+        "<style>"
+        "body{margin:0;background:#ffffff;}"
+        ".calcbox{width:calc(100px + 160px);height:calc(20px * 2);background:hsl(0, 100%, 50%);border-radius:12px;}"
+        ".vwbox{width:25vw;height:10px;}"
+        ".list p:nth-child(2n+1){color:#ff0000;}"
+        ".list p:nth-child(2n){color:#0000ff;}"
+        ".layer1{position:absolute;left:10px;top:100px;width:40px;height:40px;background:#00ff00;z-index:10;}"
+        ".layer2{position:absolute;left:10px;top:100px;width:40px;height:40px;background:#0000ff;z-index:1;}"
+        "</style><body>"
+        "<div id=cb class=calcbox></div><div id=vwb class=vwbox></div>"
+        "<div class=list><p id=p1>One</p><p id=p2>Two</p><p id=p3>Three</p></div>"
+        "<div class=layer1></div><div class=layer2></div>"
+        "<svg id='sv' width='40' height='40' xmlns='http://www.w3.org/2000/svg'><rect width='40' height='40' fill='#cc3311'/></svg>"
+        "<details id=det><summary id=sum>More</summary><p id=secret>Hidden details</p></details>"
+        "</body>");
+    /* calc(100px + 160px) = 260px, 25vw of 640px = 160px */
+    near(id(p->root,"cb")->w,260);
+    near(id(p->root,"cb")->h,40);
+    near(id(p->root,"vwb")->w,160);
+    /* border-radius clips corner (0,0) to white background, while center is red */
+    assert(pixel(p,0,0)==0xffffff);
+    assert(pixel(p,130,20)==0xff0000);
+    /* z-index 10 green paints above z-index 1 blue */
+    assert(pixel(p,25,115)==0x00ff00);
+    /* inline SVG rasterized */
+    struct node *sv=id(p->root,"sv");
+    assert(sv && sv->inline_image != NULL);
+    /* <details> starts collapsed, clicking <summary> opens it */
+    struct node *det=id(p->root,"det");
+    assert(det && !det->open);
+    struct node *sum=id(p->root,"sum");
+    struct cb_interaction res;
+    assert(!cb_page_interact(p,CB_INTERACT_CLICK,sum->x+5,sum->y+5,"",&res));
+    assert(det->open);
+    cb_page_free(p);
+}
+int main(void){image_placeholders();effective_zoom_limits();variables_and_selectors();flexible_rows();grid_and_position();clipping_and_recovery();modern_css_and_elements();puts("layout compatibility passed");}

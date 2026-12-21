@@ -8,6 +8,7 @@
 @define-color cube_muted #444444;
 @define-color cube_secondary #3f3f3f;
 @define-color cube_hover #333333;
+@define-color cube_stripe #dadada;
 /* cube-editor in the Whitecube look: flat light grey, 2px black borders, square corners,
    hard offset shadows and a black rail, shared with Chrootables, Cube Prompts and the Trainer. */
 @define-color window_bg_color @cube_canvas;
@@ -84,7 +85,7 @@ button:focus-visible { outline: 2px solid @cube_ink; outline-offset: 2px; }
 .help { font-size: 11px; color: @cube_secondary; }
 .dim-label { color: @cube_secondary; opacity: 1; }
 .danger, .warn-text { color: @cube_ink; font-weight: 800; }
-.warn-text { background: repeating-linear-gradient(135deg, @cube_paper 0, @cube_paper 6px, #e0e0e0 6px, #e0e0e0 12px);
+.warn-text { background: repeating-linear-gradient(135deg, @cube_paper 0, @cube_paper 6px, @cube_stripe 6px, @cube_stripe 12px);
   border: 2px solid @cube_ink; padding: 4px 8px; }
 .shortcut { font-family: 'DejaVu Sans Mono', monospace; font-size: 10px; color: @cube_secondary; }
 .mono, entry.mono, entry.mono text { font-family: 'DejaVu Sans Mono', monospace; font-size: 11px; }
@@ -108,7 +109,7 @@ button:focus-visible { outline: 2px solid @cube_ink; outline-offset: 2px; }
 /* Chips */
 .chip { padding: 3px 8px; background: @cube_paper; color: @cube_ink; border: 2px solid @cube_ink; font-size: 10px; font-weight: 800; }
 .chip.ready { background: @cube_ink; color: @cube_paper; }
-.chip.busy, .chip.warn { background: repeating-linear-gradient(135deg, @cube_paper 0, @cube_paper 4px, #c8c8c8 4px, #c8c8c8 8px); }
+.chip.busy, .chip.warn { background: repeating-linear-gradient(135deg, @cube_paper 0, @cube_paper 4px, @cube_stripe 4px, @cube_stripe 8px); }
 .chip.ephemeral { border-style: dashed; }
 
 /* Lists */

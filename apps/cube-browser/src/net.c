@@ -28,6 +28,9 @@
 #include <mbedtls/ssl.h>
 #include <mbedtls/x509_crt.h>
 #include <psa/crypto.h>
+#ifdef CB_HAVE_ZLIB
+#include <zlib.h>
+#endif
 
 /* A small, synchronous fetcher confined to cube-netd. UI/render processes never
  * use this module. HTTP/1.1 only, one connection per request; credentials come from the UI. */
@@ -41,7 +44,8 @@
 #endif
 
 struct connection {
-    int fd,progress_socket;size_t body_limit,progress,total; bool tls; int64_t deadline;
+    int fd,progress_socket;size_t body_limit,progress,total; bool tls,allow_gzip,allow_tls12,is_head; int64_t deadline;
+    char dns_server[64], proxy[280];
     mbedtls_ssl_context ssl; mbedtls_ssl_config config;
     mbedtls_x509_crt ca; mbedtls_entropy_context entropy;
     mbedtls_ctr_drbg_context rng;
@@ -86,11 +90,50 @@ static int hosts_lookup(const char *host, struct in_addr *ip) {
         for(char *name=strtok_r(NULL," \t\r\n",&save);name;name=strtok_r(NULL," \t\r\n",&save)) if(!strcasecmp(name,host)) { *ip=candidate; fclose(f); return 0; }
     } fclose(f); return -1;
 }
-static int resolve(const char *host, struct in_addr *ip, int64_t deadline, struct cb_response *r) {
+static int dns_tcp_query(struct in_addr server, const unsigned char *request, size_t used,
+                         unsigned char *answer, size_t cap, int64_t deadline) {
+    int fd=socket(AF_INET,SOCK_STREAM|SOCK_CLOEXEC|SOCK_NONBLOCK,0);
+    if(fd<0)return -1;
+    struct sockaddr_in dest={.sin_family=AF_INET,.sin_port=htons(53),.sin_addr=server};
+    if(connect(fd,(struct sockaddr *)&dest,sizeof dest)<0) {
+        if(errno!=EINPROGRESS||wait_fd(fd,POLLOUT,deadline)){close(fd);return -1;}
+        int err=0;socklen_t sz=sizeof err;if(getsockopt(fd,SOL_SOCKET,SO_ERROR,&err,&sz)<0||err){close(fd);return -1;}
+    }
+    unsigned char frame[514];
+    frame[0]=(unsigned char)(used>>8);frame[1]=(unsigned char)(used&0xff);
+    memcpy(frame+2,request,used);
+    size_t sent=0, total=used+2;
+    while(sent<total) {
+        ssize_t n=send(fd,frame+sent,total-sent,MSG_NOSIGNAL);
+        if(n>0){sent+=(size_t)n;continue;}
+        if((errno==EAGAIN||errno==EWOULDBLOCK||errno==EINTR)&&!wait_fd(fd,POLLOUT,deadline))continue;
+        close(fd);return -1;
+    }
+    unsigned char hdr[2];size_t got=0;
+    while(got<2) {
+        if(wait_fd(fd,POLLIN,deadline)){close(fd);return -1;}
+        ssize_t n=recv(fd,hdr+got,2-got,0);
+        if(n<=0){close(fd);return -1;}
+        got+=(size_t)n;
+    }
+    size_t msg_len=((size_t)hdr[0]<<8)|hdr[1];
+    if(msg_len<12||msg_len>cap){close(fd);return -1;}
+    got=0;
+    while(got<msg_len) {
+        if(wait_fd(fd,POLLIN,deadline)){close(fd);return -1;}
+        ssize_t n=recv(fd,answer+got,msg_len-got,0);
+        if(n<=0){close(fd);return -1;}
+        got+=(size_t)n;
+    }
+    close(fd);
+    return (int)got;
+}
+static int resolve(const char *host, const char *dns_override, struct in_addr *ip, int64_t deadline, struct cb_response *r) {
     if (!hosts_lookup(host,ip))return 0;
-    struct in_addr servers[3]; size_t count=0; char line[512], value[128];
+    struct in_addr servers[4]; size_t count=0; char line[512], value[128];
+    if(dns_override&&*dns_override&&inet_pton(AF_INET,dns_override,&servers[0])==1)count=1;
     FILE *f=fopen("/run/whitecube-net/resolv.conf","r"); if(!f)f=fopen("/etc/resolv.conf","r");
-    if(f) { while(count<3 && fgets(line,sizeof line,f)) if(sscanf(line," nameserver %127s",value)==1 && inet_pton(AF_INET,value,&servers[count])==1)count++; fclose(f); }
+    if(f) { while(count<4 && fgets(line,sizeof line,f)) if(sscanf(line," nameserver %127s",value)==1 && inet_pton(AF_INET,value,&servers[count])==1)count++; fclose(f); }
     if(!count)return failure(r,"No IPv4 DNS nameserver configured");
     unsigned char request[512]={0}, answer[4096]; uint16_t ident;
     if(getrandom(&ident,sizeof ident,0)!=(ssize_t)sizeof ident)return failure(r,"DNS random source unavailable");
@@ -106,8 +149,12 @@ static int resolve(const char *host, struct in_addr *ip, int64_t deadline, struc
         if(wait_fd(fd,POLLIN,until)) {close(fd);continue;}
         ssize_t received=recv(fd,answer,sizeof answer,0);close(fd);
         if(received<12 || get16(answer)!=ident || !(answer[2]&0x80))continue;
+        if(answer[2]&2) {
+            int tcp_n=dns_tcp_query(servers[i],request,used,answer,sizeof answer,until);
+            if(tcp_n<12||get16(answer)!=ident||!(answer[2]&0x80))continue;
+            received=tcp_n;
+        }
         if(answer[3]&15)return failure(r,"DNS could not resolve %s (code %u)",host,answer[3]&15);
-        if(answer[2]&2)return failure(r,"DNS reply needs TCP retry (not supported yet)");
         size_t at=12, n=(size_t)received; unsigned questions=get16(answer+4), answers=get16(answer+6);
         if(questions!=1 || skip_name(answer,n,&at) || at+4>n)continue;
         at+=4;
@@ -139,15 +186,52 @@ static int tls_recv(void *ctx, unsigned char *p, size_t n) {
 static int tls_failure(struct connection *c, int code) {
     char detail[160];mbedtls_strerror(code,detail,sizeof detail);return failure(c->response,"TLS: %s",detail);
 }
+static int parse_proxy(const char *proxy, char host[256], uint16_t *port) {
+    const char *colon=strrchr(proxy,':');
+    if(!colon||colon==proxy||(size_t)(colon-proxy)>=256)return -1;
+    char *end=NULL;unsigned long p=strtoul(colon+1,&end,10);
+    if(!end||*end||p<1||p>65535)return -1;
+    memcpy(host,proxy,(size_t)(colon-proxy));host[colon-proxy]=0;*port=(uint16_t)p;return 0;
+}
+static int proxy_connect_tunnel(struct connection *c, const struct cb_http_url *u) {
+    char req[512];
+    int n=snprintf(req,sizeof req,"CONNECT %s:%u HTTP/1.1\r\nHost: %s:%u\r\n\r\n",u->host,u->port,u->host,u->port);
+    if(n<0||n>=(int)sizeof req)return failure(c->response,"Proxy CONNECT request too large");
+    size_t sent=0;
+    while(sent<(size_t)n) {
+        if(now_ms()>=c->deadline)return failure(c->response,"Proxy handshake timed out");
+        ssize_t w=send(c->fd,req+sent,(size_t)n-sent,MSG_NOSIGNAL);
+        if(w>0){sent+=(size_t)w;continue;}
+        if((errno==EAGAIN||errno==EWOULDBLOCK||errno==EINTR)&&!wait_fd(c->fd,POLLOUT,c->deadline))continue;
+        return failure(c->response,"Could not send proxy CONNECT request");
+    }
+    char resp[4096];size_t got=0;
+    while(got+1<sizeof resp) {
+        if(wait_fd(c->fd,POLLIN,c->deadline))return failure(c->response,"Proxy handshake timed out");
+        ssize_t r=recv(c->fd,resp+got,1,0);
+        if(r<=0)return failure(c->response,"Proxy closed connection during CONNECT");
+        got+=(size_t)r;resp[got]=0;
+        if(got>=4&&!memcmp(resp+got-4,"\r\n\r\n",4))break;
+    }
+    if(got<12||(strncmp(resp,"HTTP/1.1 200",12)&&strncmp(resp,"HTTP/1.0 200",12)))
+        return failure(c->response,"Proxy rejected CONNECT tunnel");
+    return 0;
+}
 static int connection_open(struct connection *c, const struct cb_http_url *u) {
-    struct in_addr ip;if(resolve(u->host,&ip,c->deadline,c->response))return -1;
+    char target_host[256];uint16_t target_port=(uint16_t)u->port;bool using_proxy=false;
+    if(c->proxy[0]) {
+        if(parse_proxy(c->proxy,target_host,&target_port))return failure(c->response,"Invalid proxy host:port");
+        using_proxy=true;
+    } else snprintf(target_host,sizeof target_host,"%s",u->host);
+    struct in_addr ip;if(resolve(target_host,c->dns_server,&ip,c->deadline,c->response))return -1;
     c->fd=socket(AF_INET,SOCK_STREAM|SOCK_CLOEXEC|SOCK_NONBLOCK,0);if(c->fd<0)return failure(c->response,"Socket: %s",strerror(errno));
-    struct sockaddr_in addr={.sin_family=AF_INET,.sin_port=htons((uint16_t)u->port),.sin_addr=ip};
+    struct sockaddr_in addr={.sin_family=AF_INET,.sin_port=htons(target_port),.sin_addr=ip};
     if(connect(c->fd,(struct sockaddr *)&addr,sizeof addr)<0) {
         if(errno!=EINPROGRESS || wait_fd(c->fd,POLLOUT,c->deadline))return failure(c->response,"Connect: %s",strerror(errno));
         int error=0;socklen_t size=sizeof error;if(getsockopt(c->fd,SOL_SOCKET,SO_ERROR,&error,&size)<0 || error)return failure(c->response,"Connect: %s",strerror(error?error:errno));
     }
     if(!u->tls)return 0;
+    if(using_proxy&&proxy_connect_tunnel(c,u))return -1;
     c->tls=true;int rc;
     if(psa_crypto_init()!=PSA_SUCCESS)return failure(c->response,"TLS crypto initialization failed");
     const unsigned char seed[]="cube-browser-net";
@@ -157,7 +241,7 @@ static int connection_open(struct connection *c, const struct cb_http_url *u) {
     mbedtls_ssl_conf_authmode(&c->config,MBEDTLS_SSL_VERIFY_REQUIRED);
     mbedtls_ssl_conf_ca_chain(&c->config,&c->ca,NULL);
     mbedtls_ssl_conf_rng(&c->config,mbedtls_ctr_drbg_random,&c->rng);
-    mbedtls_ssl_conf_min_tls_version(&c->config,MBEDTLS_SSL_VERSION_TLS1_3);
+    mbedtls_ssl_conf_min_tls_version(&c->config,c->allow_tls12?MBEDTLS_SSL_VERSION_TLS1_2:MBEDTLS_SSL_VERSION_TLS1_3);
     mbedtls_ssl_conf_max_tls_version(&c->config,MBEDTLS_SSL_VERSION_TLS1_3);
     static const char *alpn[]={"http/1.1",NULL};if((rc=mbedtls_ssl_conf_alpn_protocols(&c->config,alpn)))return tls_failure(c,rc);
     if((rc=mbedtls_ssl_setup(&c->ssl,&c->config)) || (rc=mbedtls_ssl_set_hostname(&c->ssl,u->host)))return tls_failure(c,rc);
@@ -213,14 +297,37 @@ static int copy_body(struct reader *reader, size_t count, bool until_eof) {
         }
     }return 0;
 }
+#ifdef CB_HAVE_ZLIB
+static int decompress_body(struct cb_response *r, size_t limit, int mode) {
+    /* mode: 1=gzip (16+MAX_WBITS), 2=deflate (MAX_WBITS, fallback -MAX_WBITS) */
+    if(!r->length)return 0;
+    char *out=malloc(limit+1u);
+    if(!out)return failure(r,"Not enough memory to decompress response");
+    int wbits=mode==1?(16+MAX_WBITS):MAX_WBITS;
+    for(int attempt=0;attempt<(mode==2?2:1);attempt++) {
+        z_stream z={0};
+        if(inflateInit2(&z,attempt?-MAX_WBITS:wbits)!=Z_OK){free(out);return failure(r,"Decompression init failed");}
+        z.next_in=(Bytef *)r->body;z.avail_in=(uInt)r->length;
+        z.next_out=(Bytef *)out;z.avail_out=(uInt)limit;
+        int rc=inflate(&z,Z_FINISH);
+        size_t produced=(size_t)z.total_out;
+        inflateEnd(&z);
+        if(rc==Z_STREAM_END) {
+            out[produced]=0;free(r->body);r->body=out;r->length=produced;return 0;
+        }
+        if(rc==Z_BUF_ERROR||z.avail_out==0){free(out);return failure(r,"Decompressed response exceeds the %zu MiB body limit",limit/(1024u*1024u));}
+    }
+    free(out);return failure(r,"Malformed compressed HTTP response");
+}
+#endif
 static int response_read(struct connection *c, char location[4096]) {
-    struct reader reader={.conn=c};struct cb_response *r=c->response;char line[LINE_LIMIT];size_t budget=HEADER_LIMIT;bool chunked=false,have_length=false;size_t length=0;
+    struct reader reader={.conn=c};struct cb_response *r=c->response;char line[LINE_LIMIT];size_t budget=HEADER_LIMIT;bool chunked=false,have_length=false;size_t length=0;int encoding=0;
     for(unsigned interim=0;interim<5;interim++) {
         if(read_line(&reader,line,sizeof line,&budget))return -1;
         if(strncmp(line,"HTTP/1.1 ",9)&&strncmp(line,"HTTP/1.0 ",9))return failure(r,"Unsupported HTTP response");
         if(strlen(line)<12||!isdigit((unsigned char)line[9])||!isdigit((unsigned char)line[10])||!isdigit((unsigned char)line[11])||(line[12]&&line[12]!=' '))return failure(r,"Invalid HTTP status");
         r->status=(line[9]-'0')*100+(line[10]-'0')*10+line[11]-'0';if(r->status<100)return failure(r,"Invalid HTTP status");
-        chunked=have_length=false;length=0;location[0]='\0';r->content_type[0]='\0';r->policy[0]=0;memset(&r->headers,0,sizeof r->headers);r->headers.version=CB_HTTP_VERSION;
+        chunked=have_length=false;length=0;encoding=0;location[0]='\0';r->content_type[0]='\0';r->policy[0]=0;memset(&r->headers,0,sizeof r->headers);r->headers.version=CB_HTTP_VERSION;
         while(1) {
             if(read_line(&reader,line,sizeof line,&budget))return -1;
             if(!*line)break;
@@ -231,7 +338,14 @@ static int response_read(struct connection *c, char location[4096]) {
                 if(have_length&&length!=parsed)return failure(r,"Conflicting Content-Length headers");
                 have_length=true;length=parsed;
             } else if(!strcasecmp(line,"transfer-encoding")) {if(chunked||strcasecmp(value,"chunked"))return failure(r,"Unsupported Transfer-Encoding");chunked=true;}
-            else if(!strcasecmp(line,"content-encoding")) {if(*value&&strcasecmp(value,"identity"))return failure(r,"Server ignored identity encoding request");}
+            else if(!strcasecmp(line,"content-encoding")) {
+                if(!*value||!strcasecmp(value,"identity"))encoding=0;
+#ifdef CB_HAVE_ZLIB
+                else if(c->allow_gzip&&(!strcasecmp(value,"gzip")||!strcasecmp(value,"x-gzip")))encoding=1;
+                else if(c->allow_gzip&&!strcasecmp(value,"deflate"))encoding=2;
+#endif
+                else return failure(r,"Server ignored identity encoding request");
+            }
             else if(!strcasecmp(line,"content-type")) {
                 if(strlen(value)>=sizeof r->content_type)return failure(r,"Content-Type exceeds the 127-byte limit");
                 for(const unsigned char *p=(const unsigned char *)value;*p;p++)
@@ -269,9 +383,10 @@ static int response_read(struct connection *c, char location[4096]) {
         if(r->status==101||interim==4)return failure(r,"Unsupported HTTP protocol upgrade or interim responses");
     }
     if(chunked&&have_length)return failure(r,"Ambiguous HTTP message framing");
-    if(r->status==204||r->status==304||((r->status==301||r->status==302||r->status==303||r->status==307||r->status==308)&&*location))return 0;
+    if(c->is_head||r->status==204||r->status==304||((r->status==301||r->status==302||r->status==303||r->status==307||r->status==308)&&*location))return 0;
     c->total=have_length?length:0;
     r->body=malloc(c->body_limit+1u);if(!r->body)return failure(r,"Not enough memory for response");r->body[0]='\0';
+    int body_rc=0;
     if(chunked) {
         for(;;) {
             size_t chunk_budget=1024;if(read_line(&reader,line,1024,&chunk_budget))return -1;
@@ -280,38 +395,76 @@ static int response_read(struct connection *c, char location[4096]) {
             if(!n) {do {if(read_line(&reader,line,sizeof line,&budget))return -1;}while(*line);break;}
             if(copy_body(&reader,n,false))return -1;
             chunk_budget=2;if(read_line(&reader,line,sizeof line,&chunk_budget)||*line)return failure(r,"Invalid chunk ending");
-        }return 0;
-    }
-    return copy_body(&reader,length,!have_length);
+        }
+    } else body_rc=copy_body(&reader,length,!have_length);
+#ifdef CB_HAVE_ZLIB
+    if(!body_rc&&encoding)body_rc=decompress_body(r,c->body_limit,encoding);
+#else
+    (void)encoding;
+#endif
+    return body_rc;
 }
 int cb_fetch_restricted(const char *url,const char *initiator,const char *policy,unsigned kind,struct cb_response *r);
 void cb_response_free(struct cb_response *r) {if(r) {free(r->body);memset(r,0,sizeof *r);}}
 static int fetch(const char *url, struct cb_response *r, bool resource, bool require_tls, const char *initiator, const char *policy, unsigned kind,const struct cb_http_request *request_options,int progress_socket) {
     if(!r)return -1;
     memset(r,0,sizeof *r);struct cb_http_url u;if(cb_http_parse(url,&u))return failure(r,"Only valid HTTP(S) URLs without credentials are supported");
-    char current[4096];if(cb_http_format(&u,current))return failure(r,"URL too long");int64_t deadline=now_ms()+20000;
+    char current[4096];if(cb_http_format(&u,current))return failure(r,"URL too long");
+    int64_t timeout_ms=request_options&&request_options->timeout_ms>=1000&&request_options->timeout_ms<=120000?request_options->timeout_ms:20000;
+    int64_t deadline=now_ms()+timeout_ms;
     for(unsigned redirects=0;redirects<=5;redirects++) {
         snprintf(r->url,sizeof r->url,"%s",current);r->length=0;r->status=0;free(r->body);r->body=NULL;
         if(kind&&initiator&&policy&&!cb_policy_allows(policy,initiator,current,kind,0))return failure(r,"Content Security Policy blocked this request");
         r->policy[0]=0;memset(&r->headers,0,sizeof r->headers);r->headers.version=CB_HTTP_VERSION;
-        if(require_tls&&!u.tls)return failure(r,"Mixed content refused: HTTPS documents require HTTPS resources");
-        struct connection conn;connection_init(&conn,r,deadline);conn.body_limit=request_options&&request_options->download?CB_DOWNLOAD_LIMIT:CB_MAX_BODY;conn.progress_socket=request_options&&request_options->download?progress_socket:-1;int result=connection_open(&conn,&u);char location[4096]="";
+        if(require_tls&&!u.tls&&!(request_options&&(request_options->flags&CB_HTTP_FLAG_ALLOW_MIXED)))return failure(r,"Mixed content refused: HTTPS documents require HTTPS resources");
+        struct connection conn;connection_init(&conn,r,deadline);
+        size_t limit=request_options&&request_options->download?CB_DOWNLOAD_LIMIT:CB_MAX_BODY;
+        if(request_options&&request_options->max_body>=65536&&request_options->max_body<=(request_options->download?512u*1024u*1024u:16u*1024u*1024u))
+            limit=request_options->max_body;
+        conn.body_limit=limit;
+        conn.progress_socket=request_options&&request_options->download?progress_socket:-1;
+        conn.allow_gzip=request_options&&(request_options->flags&CB_HTTP_FLAG_GZIP);
+        conn.allow_tls12=request_options&&(request_options->flags&CB_HTTP_FLAG_TLS12);
+        const char *method=request_options&&request_options->method[0]?request_options->method:(request_options&&request_options->post?"POST":"GET");
+        conn.is_head=!strcmp(method,"HEAD");
+        if(request_options&&request_options->dns_server[0])snprintf(conn.dns_server,sizeof conn.dns_server,"%s",request_options->dns_server);
+        if(request_options&&request_options->proxy[0])snprintf(conn.proxy,sizeof conn.proxy,"%s",request_options->proxy);
+        int result=connection_open(&conn,&u);char location[4096]="";
         if(!result) {
-            char host[280],request[12288];if(u.port==(u.tls?443u:80u))snprintf(host,sizeof host,"%s",u.host);else snprintf(host,sizeof host,"%s:%u",u.host,u.port);
+            char host[280],request[16384];if(u.port==(u.tls?443u:80u))snprintf(host,sizeof host,"%s",u.host);else snprintf(host,sizeof host,"%s:%u",u.host,u.port);
             const struct cb_http_request *q=request_options;
-            int n=snprintf(request,sizeof request,"%s %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: cube-browser/" CB_VERSION_SERIES "\r\nAccept: %s\r\nAccept-Encoding: identity\r\nConnection: close\r\n",q&&q->post?"POST":"GET",u.path,host,resource?"*/*":"text/html,text/plain;q=0.9,*/*;q=0.5");
+            const char *ua=q&&q->user_agent[0]?q->user_agent:"cube-browser/" CB_VERSION_SERIES;
+#ifdef CB_HAVE_ZLIB
+            const char *ae=conn.allow_gzip?"gzip, deflate":"identity";
+#else
+            const char *ae="identity";
+#endif
+            char target_path[4096];
+            if(!u.tls&&conn.proxy[0])snprintf(target_path,sizeof target_path,"%s",current);
+            else snprintf(target_path,sizeof target_path,"%s",u.path);
+            int n=snprintf(request,sizeof request,"%s %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: %s\r\nAccept: %s\r\nAccept-Encoding: %s\r\nConnection: close\r\n",
+                method,target_path,host,ua,resource?"*/*":"text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.5",ae);
             if(q&&n>0&&n<(int)sizeof request){
                 char origin[320];
-                if((q->post||q->kind==CB_POLICY_CONNECT)&&!cb_origin_header(q->initiator,origin))
+                if((q->post||q->kind==CB_POLICY_CONNECT||strcmp(method,"GET"))&&!cb_origin_header(q->initiator,origin))
                     n+=snprintf(request+n,sizeof request-(size_t)n,"Origin: %s\r\n",origin);
+                if(n<(int)sizeof request&&*q->accept_language)n+=snprintf(request+n,sizeof request-(size_t)n,"Accept-Language: %s\r\n",q->accept_language);
+                if(n<(int)sizeof request&&*q->referer)n+=snprintf(request+n,sizeof request-(size_t)n,"Referer: %s\r\n",q->referer);
+                if(n<(int)sizeof request&&(q->flags&CB_HTTP_FLAG_DNT))n+=snprintf(request+n,sizeof request-(size_t)n,"DNT: 1\r\n");
+                if(n<(int)sizeof request&&(q->flags&CB_HTTP_FLAG_GPC))n+=snprintf(request+n,sizeof request-(size_t)n,"Sec-GPC: 1\r\n");
                 if(n<(int)sizeof request&&*q->cookie)n+=snprintf(request+n,sizeof request-(size_t)n,"Cookie: %s\r\n",q->cookie);
                 if(n<(int)sizeof request&&*q->etag)n+=snprintf(request+n,sizeof request-(size_t)n,"If-None-Match: %s\r\n",q->etag);
                 if(n<(int)sizeof request&&*q->modified)n+=snprintf(request+n,sizeof request-(size_t)n,"If-Modified-Since: %s\r\n",q->modified);
-                if(n<(int)sizeof request&&q->post)n+=snprintf(request+n,sizeof request-(size_t)n,"Content-Type: application/x-www-form-urlencoded\r\nContent-Length: %u\r\n",q->length);
+                if(n<(int)sizeof request&&*q->extra_headers)n+=snprintf(request+n,sizeof request-(size_t)n,"%s",q->extra_headers);
+                bool sends_body=q->post||q->length>0;
+                if(n<(int)sizeof request&&sends_body) {
+                    const char *ct=*q->content_type?q->content_type:"application/x-www-form-urlencoded";
+                    n+=snprintf(request+n,sizeof request-(size_t)n,"Content-Type: %s\r\nContent-Length: %u\r\n",ct,q->length);
+                }
             }
             if(n<0||n+2>=(int)sizeof request)result=failure(r,"Request too large");
             else{memcpy(request+n,"\r\n",2);n+=2;result=send_request(&conn,request,(size_t)n);
-                if(!result&&q&&q->post&&q->length)result=send_request(&conn,q->body,q->length);
+                if(!result&&q&&(q->post||q->length>0)&&q->length)result=send_request(&conn,q->body,q->length);
                 if(!result)result=response_read(&conn,location);
             }
 

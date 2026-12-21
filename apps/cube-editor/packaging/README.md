@@ -4,7 +4,7 @@ Build from the Cube Editor directory:
 
 ```sh
 ./packaging/build-deb.sh
-sudo apt install ./packaging/out/cube-editor_0.6.0_all.deb
+sudo apt install ./packaging/out/cube-editor_0.7.0_all.deb
 cube-editor-studio
 ```
 
@@ -16,8 +16,8 @@ starts the application. Verify the result with:
 
 ```sh
 cd packaging/out
-sha256sum --check cube-editor_0.6.0_all.deb.sha256
-dpkg-deb --info cube-editor_0.6.0_all.deb
+sha256sum --check cube-editor_0.7.0_all.deb.sha256
+dpkg-deb --info cube-editor_0.7.0_all.deb
 ```
 
 For another output location, use `--output-directory PATH`. Use `--no-tests`
@@ -26,9 +26,10 @@ archive timestamps; by default the most recent Git commit's timestamp is used.
 Identical sources and the same timestamp produce the same package bytes.
 
 The package uses distribution Python, GTK 4, libadwaita 1.5 or newer, YAML and
-ISO utilities. A supported terminal (QTerminal, GNOME Terminal, Konsole, Xfce
-Terminal, xterm or Foot) is required. QEMU and
-OVMF are recommended for optional VM tests. This is an `Architecture: all`
+ISO utilities, and never pulls in `whitecube` or `whitecube-desktop`. A supported
+terminal (QTerminal, GNOME Terminal, Ptyxis, Konsole, Xfce Terminal, Alacritty,
+Kitty, xterm or Foot) is required; `gir1.2-vte-3.91` is suggested for the optional
+built-in GTK4/VTE authentication terminal. QEMU and OVMF are recommended for optional VM tests. This is an `Architecture: all`
 package; the image formats and VM firmware an individual host can use still
 depend on the installed tools. Install using APT so dependencies are resolved.
 

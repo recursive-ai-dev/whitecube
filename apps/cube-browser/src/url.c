@@ -40,7 +40,7 @@ static GUri *comparison_uri(const char *url){
     if(!uri)return NULL;
     const char *scheme=g_uri_get_scheme(uri);
     int supported=cb_url_remote(url)?valid_http(url,uri):
-        scheme&&(!g_ascii_strcasecmp(scheme,"file")||!g_ascii_strcasecmp(scheme,"cube"));
+        scheme&&(!g_ascii_strcasecmp(scheme,"file")||!g_ascii_strcasecmp(scheme,"cube")||!g_ascii_strcasecmp(scheme,"about"));
     if(!supported||g_uri_get_userinfo(uri)){g_uri_unref(uri);return NULL;}
     return uri;
 }
@@ -63,8 +63,21 @@ int cb_url_input(const char *input,const char *search,char *out,size_t cap){
     char *t=g_strdup(input);g_strstrip(t);if(!*t){g_free(t);return -1;}
     for(char *p=t;*p;p++)if((unsigned char)*p<32||(unsigned char)*p==127){g_free(t);return -1;}
     char *url=NULL;
-    if(!strcmp(t,"cube:start"))url=g_strdup("cube:home");
+    if(!strcmp(t,"cube:start")||!strcmp(t,"about:home"))url=g_strdup("cube:home");
+    else if(!strcmp(t,"about:config")||!strcmp(t,"cube:config"))url=g_strdup("about:config");
+    else if(!strcmp(t,"about:blank")||!strcmp(t,"about:downloads"))url=g_strdup(t);
+    else if(!strcmp(t,"about:about"))url=g_strdup("cube:about");
+    else if(!strcmp(t,"about:settings"))url=g_strdup("cube:settings");
+    else if(!strcmp(t,"about:history"))url=g_strdup("cube:history");
+    else if(!strcmp(t,"about:bookmarks"))url=g_strdup("cube:bookmarks");
+    else if(!strcmp(t,"about:shortcuts"))url=g_strdup("cube:shortcuts");
     else if(!strcmp(t,"cube:bookmarks")||!strcmp(t,"cube:home")||!strcmp(t,"cube:history")||!strcmp(t,"cube:about")||!strcmp(t,"cube:settings")||!strcmp(t,"cube:shortcuts"))url=g_strdup(t);
+    else if(g_str_has_prefix(t,"view-source:")){
+        char inner[4096];
+        if(cb_url_input(t+12,search,inner,sizeof inner)==0&&(cb_url_remote(inner)||g_str_has_prefix(inner,"file:///")))
+            url=g_strdup_printf("view-source:%s",inner);
+        else {g_free(t);return -1;}
+    }
     else if(cb_url_remote(t)||g_str_has_prefix(t,"file:///"))url=g_strdup(t);
     else if(*t=='/')url=g_filename_to_uri(t,NULL,NULL);
     else if(!strchr(t,' ')&&(strchr(t,'.')||g_str_has_prefix(t,"localhost")||g_str_has_prefix(t,"127."))&&!strstr(t,"://"))

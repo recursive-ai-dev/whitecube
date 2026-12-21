@@ -155,7 +155,7 @@ void cb_engine_notice(struct cb_interaction *out,const char *message) {
 }
 int cb_engine_focusable(const struct node *n) {
     return n->laid_out && !n->clipped_out && !n->tab_skip && !cb_engine_node_disabled(n) && n->w>0 && n->h>0 &&
-        (n->href || (n->control && n->control->kind!=C_HIDDEN));
+        (n->href || cb_engine_tag_is(n,"summary") || (n->control && n->control->kind!=C_HIDDEN));
 }
 void cb_engine_focus_nodes(struct node *n,struct node **nodes,size_t *count) {
     if(cb_engine_focusable(n))nodes[(*count)++]=n;
@@ -280,7 +280,9 @@ int cb_page_interact(struct cb_page *p,unsigned action,double x,double y,const c
             if(p->focus->control) {
                 struct control *c=p->focus->control;c->select_all=0;c->cursor=strlen(c->value);
                 cb_engine_activate_control(p,c,out);
-            }else cb_engine_navigate_link(p->focus,out);
+            }else if(cb_engine_tag_is(p->focus,"summary")&&p->focus->parent&&cb_engine_tag_is(p->focus->parent,"details")){
+                p->focus->parent->open=!p->focus->parent->open;out->kind=CB_INTERACTION_UPDATE;
+            }else if(p->focus->href)cb_engine_navigate_link(p->focus,out);
             break;
         }
     } else if(p->focus) {
@@ -292,6 +294,7 @@ int cb_page_interact(struct cb_page *p,unsigned action,double x,double y,const c
             if(!strcmp(text,"escape")){p->focus=NULL;out->kind=CB_INTERACTION_UPDATE;}
             else if(!strcmp(text,"enter")) {
                 if(n->href)cb_engine_navigate_link(n,out);
+                else if(cb_engine_tag_is(n,"summary")&&n->parent&&cb_engine_tag_is(n->parent,"details")){n->parent->open=!n->parent->open;out->kind=CB_INTERACTION_UPDATE;}
                 else if(c && c->kind==C_TEXTAREA)cb_engine_insert_value(c,"\n",out);
                 else if(c && (c->kind==C_TEXT||c->kind==C_PASSWORD))cb_engine_submit_form(p,c,out);
                 else if(c)cb_engine_activate_control(p,c,out);

@@ -13,4 +13,3 @@ Slice=session.slice
 
 [Install]
 WantedBy=default.target
-Alias=dbus.service

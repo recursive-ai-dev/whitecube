@@ -12,7 +12,7 @@
 #define SOURCE_LIMIT (1024u*1024u)
 #define MEMORY_LIMIT (32u*1024u*1024u)
 struct rejection {JSValue promise,reason;};
-struct cb_js {JSRuntime *runtime;JSContext *context;struct cb_js_host host;double deadline,total;int failed,interrupted;unsigned logs,calls,rejection_count;int rejection_overflow;struct rejection rejections[128];};
+struct cb_js {JSRuntime *runtime;JSContext *context;struct cb_js_host host;double deadline,total,turn_limit,total_limit;int failed,interrupted;unsigned logs,calls,rejection_count;int rejection_overflow;struct rejection rejections[128];};
 static double clock_now(void){struct timespec t;clock_gettime(CLOCK_MONOTONIC,&t);return t.tv_sec+t.tv_nsec/1e9;}
 static void log_text(struct cb_js *j,unsigned level,const char *message){if(j->logs++<128&&j->host.log)j->host.log(j->host.data,level,message);}
 static int interrupt(JSRuntime *runtime,void *opaque){(void)runtime;struct cb_js *j=opaque;if(j->failed||clock_now()>j->deadline){j->interrupted=1;return 1;}return 0;}
@@ -77,17 +77,18 @@ static void rejection_checkpoint(struct cb_js *j,int report_reasons){
     }
     if(overflow&&report_reasons)log_text(j,1,"Promise rejection tracking limit exceeded (128)");
 }
-static double begin(struct cb_js *j){double start=clock_now();j->deadline=start+.1;j->interrupted=0;JS_UpdateStackTop(j->runtime);return start;}
+static double begin(struct cb_js *j){double start=clock_now();j->deadline=start+(j->turn_limit>0?j->turn_limit:0.1);j->interrupted=0;JS_UpdateStackTop(j->runtime);return start;}
 static int finish(struct cb_js *j,double start,JSValue value,char **result){
     int failed=JS_IsException(value);if(failed)report(j);
     else if(result){JSValue json=JS_JSONStringify(j->context,value,JS_UNDEFINED,JS_UNDEFINED);
         if(JS_IsException(json)){report(j);failed=1;}else if(JS_IsUndefined(json))*result=strdup("null");
         else {size_t length=0;const char *text=JS_ToCStringLen(j->context,&length,json);if(text&&length<=SOURCE_LIMIT)*result=strdup(text);else failed=1;if(text)JS_FreeCString(j->context,text);}JS_FreeValue(j->context,json);}
     JS_FreeValue(j->context,value);j->total+=clock_now()-start;
-    if(j->interrupted||j->total>2.0){j->failed=1;failed=1;}return failed?-1:0;
+    double max_total=j->total_limit>0?j->total_limit:2.0;
+    if(j->interrupted||j->total>max_total){j->failed=1;failed=1;}return failed?-1:0;
 }
 struct cb_js *cb_js_new(struct cb_js_host host,int allow_eval){
-    struct cb_js *j=calloc(1,sizeof *j);if(!j)return NULL;j->host=host;j->runtime=JS_NewRuntime();if(!j->runtime){free(j);return NULL;}
+    struct cb_js *j=calloc(1,sizeof *j);if(!j)return NULL;j->host=host;j->turn_limit=0.1;j->total_limit=2.0;j->runtime=JS_NewRuntime();if(!j->runtime){free(j);return NULL;}
     JS_SetMemoryLimit(j->runtime,MEMORY_LIMIT);JS_SetMaxStackSize(j->runtime,512u*1024u);JS_SetCanBlock(j->runtime,0);
     JS_SetModuleLoaderFunc(j->runtime,NULL,no_module,NULL);JS_SetHostPromiseRejectionTracker(j->runtime,rejected,j);
     j->context=JS_NewContext(j->runtime);if(!j->context){cb_js_free(j);return NULL;}
@@ -102,6 +103,12 @@ struct cb_js *cb_js_new(struct cb_js_host host,int allow_eval){
     if(!allow_eval){const char *lock="(()=>{const blocked=()=>{throw new EvalError('Dynamic code is disabled by policy')};for(const fn of [function(){},function*(){},async function(){},async function*(){}])Object.defineProperty(Object.getPrototypeOf(fn),'constructor',{value:blocked,writable:false,configurable:false});Object.defineProperty(globalThis,'eval',{value:blocked,writable:false,configurable:false});Object.defineProperty(globalThis,'Function',{value:blocked,writable:false,configurable:false});})();";
         if(cb_js_eval(j,lock,strlen(lock),"<policy>",NULL)){cb_js_free(j);return NULL;}}
     return j;
+}
+void cb_js_configure(struct cb_js *j,size_t memory_bytes,double turn_seconds,double total_seconds){
+    if(!j)return;
+    if(memory_bytes>=4u*1024u*1024u&&memory_bytes<=256u*1024u*1024u)JS_SetMemoryLimit(j->runtime,memory_bytes);
+    if(turn_seconds>=0.02&&turn_seconds<=5.0)j->turn_limit=turn_seconds;
+    if(total_seconds>=0.2&&total_seconds<=60.0)j->total_limit=total_seconds;
 }
 void cb_js_free(struct cb_js *j){if(!j)return;if(j->context){rejection_checkpoint(j,0);JS_FreeContext(j->context);}if(j->runtime)JS_FreeRuntime(j->runtime);free(j);}
 int cb_js_eval(struct cb_js *j,const char *source,size_t length,const char *url,char **result){
@@ -128,7 +135,8 @@ int cb_js_jobs(struct cb_js *j){
     while(JS_IsJobPending(j->runtime)&&count++<256){rc=JS_ExecutePendingJob(j->runtime,&ctx);if(rc<0){report(j);break;}}
     rejection_checkpoint(j,!j->interrupted);
     j->total+=clock_now()-start;
-    if(JS_IsJobPending(j->runtime)||j->interrupted||j->total>2){j->failed=1;log_text(j,2,"JavaScript job budget exceeded");return -1;}return rc<0?-1:0;
+    double max_total=j->total_limit>0?j->total_limit:2.0;
+    if(JS_IsJobPending(j->runtime)||j->interrupted||j->total>max_total){j->failed=1;log_text(j,2,"JavaScript job budget exceeded");return -1;}return rc<0?-1:0;
 }
 int cb_js_failed(const struct cb_js *j){return !j||j->failed;}
 size_t cb_js_memory(struct cb_js *j){if(!j)return 0;JSMemoryUsage usage;JS_ComputeMemoryUsage(j->runtime,&usage);return (size_t)usage.memory_used_size;}

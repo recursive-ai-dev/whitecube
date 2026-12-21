@@ -74,8 +74,6 @@ install -d -m 0755 "$dest/usr/lib/systemd/user" \
   "$dest/usr/share/xdg-desktop-portal/portals"
 install -m 0644 data/systemd-user/whitecube-bus.service "$dest/usr/lib/systemd/user/whitecube-bus.service"
 install -m 0644 data/systemd-user/whitecube-portal.service "$dest/usr/lib/systemd/user/whitecube-portal.service"
-ln -s whitecube-bus.service "$dest/usr/lib/systemd/user/dbus.service"
-ln -s whitecube-portal.service "$dest/usr/lib/systemd/user/xdg-desktop-portal.service"
 ln -s ../whitecube-bus.service "$dest/usr/lib/systemd/user/default.target.wants/whitecube-bus.service"
 ln -s ../whitecube-portal.service "$dest/usr/lib/systemd/user/default.target.wants/whitecube-portal.service"
 ln -s ../whitecube-portal.service "$dest/usr/lib/systemd/user/graphical-session.target.wants/whitecube-portal.service"

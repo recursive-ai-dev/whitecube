@@ -31,7 +31,23 @@ char *cb_engine_decode(const char *s, size_t len) {
                         {"ndash", 0x2013}, {"mdash", 0x2014}, {"hellip", 0x2026},
                         {"lsquo", 0x2018}, {"rsquo", 0x2019}, {"ldquo", 0x201c},
                         {"rdquo", 0x201d}, {"bull", 0x2022}, {"trade", 0x2122},
-                        {"euro", 0x20ac}, {"times", 0xd7}, {"divide", 0xf7}
+                        {"euro", 0x20ac}, {"times", 0xd7}, {"divide", 0xf7},
+                        {"middot", 0xb7}, {"laquo", 0xab}, {"raquo", 0xbb},
+                        {"larr", 0x2190}, {"uarr", 0x2191}, {"rarr", 0x2192}, {"darr", 0x2193},
+                        {"harr", 0x2194}, {"crarr", 0x21b5}, {"lArr", 0x21d0}, {"rArr", 0x21d2},
+                        {"sect", 0xa7}, {"para", 0xb6}, {"deg", 0xb0}, {"plusmn", 0xb1},
+                        {"frac14", 0xbc}, {"frac12", 0xbd}, {"frac34", 0xbe},
+                        {"pound", 0xa3}, {"yen", 0xa5}, {"cent", 0xa2}, {"curren", 0xa4},
+                        {"iexcl", 0xa1}, {"iquest", 0xbf}, {"micro", 0xb5}, {"not", 0xac},
+                        {"shy", 0xad}, {"ensp", 0x2002}, {"emsp", 0x2003}, {"thinsp", 0x2009},
+                        {"zwnj", 0x200c}, {"zwj", 0x200d}, {"prime", 0x2032}, {"Prime", 0x2033},
+                        {"minus", 0x2212}, {"infin", 0x221e}, {"ne", 0x2260}, {"le", 0x2264},
+                        {"ge", 0x2265}, {"asymp", 0x2248}, {"equiv", 0x2261}, {"radic", 0x221a},
+                        {"check", 0x2713}, {"cross", 0x2717}, {"star", 0x2606}, {"starf", 0x2605},
+                        {"spades", 0x2660}, {"clubs", 0x2663}, {"hearts", 0x2665}, {"diams", 0x2666},
+                        {"alpha", 0x3b1}, {"beta", 0x3b2}, {"gamma", 0x3b3}, {"delta", 0x3b4},
+                        {"pi", 0x3c0}, {"sigma", 0x3c3}, {"omega", 0x3c9}, {"Delta", 0x394},
+                        {"Omega", 0x3a9}, {"Sigma", 0x3a3}
                     };
                     for (size_t e = 0; e < G_N_ELEMENTS(entities); e++)
                         if (!strcmp(entity, entities[e].name)) { cp = entities[e].cp; break; }
@@ -102,7 +118,9 @@ size_t cb_engine_discover_resource(struct cb_page *p, int kind, const char *valu
     for(size_t i=0;i<p->resource_count;i++) {
         if(p->resources[i].kind==kind && !strcmp(p->resources[i].url,url)){g_free(url);return i;}
     }
-    if(p->resource_count>=RESOURCE_LIMIT){g_free(url);return SIZE_MAX;}
+    size_t limit=p->max_resources?p->max_resources:CB_MAX_RESOURCES;
+    if(limit>RESOURCE_LIMIT)limit=RESOURCE_LIMIT;
+    if(p->resource_count>=limit){g_free(url);return SIZE_MAX;}
     size_t index=p->resource_count++;
     p->resources[index]=(struct resource){.kind=kind,.url=url};
     return index;
@@ -136,7 +154,7 @@ int cb_page_set_resource(struct cb_page *p, size_t index, const void *bytes, siz
         cb_engine_rebuild_rules(p);return 0;
     }
     if(resource->kind==CB_RESOURCE_IMAGE) {
-        const char *type=cb_engine_mime_is(mime,"image/png")?"image/png":cb_engine_mime_is(mime,"image/jpeg")?"image/jpeg":cb_engine_mime_is(mime,"image/svg+xml")?"image/svg+xml":cb_engine_mime_is(mime,"image/webp")?"image/webp":NULL;
+        const char *type=cb_engine_mime_is(mime,"image/png")?"image/png":cb_engine_mime_is(mime,"image/jpeg")?"image/jpeg":cb_engine_mime_is(mime,"image/svg+xml")?"image/svg+xml":cb_engine_mime_is(mime,"image/webp")?"image/webp":(p->gif_enabled&&cb_engine_mime_is(mime,"image/gif"))?"image/gif":NULL;
         if(!type)return -1;
         char error[128];
         cairo_surface_t *image=cb_image_decode(bytes,length,type,error,sizeof error);
@@ -205,9 +223,64 @@ static int script_kind(GHashTable *attrs){
     g_free(value);return kind;
 }
 
+static void page_config_defaults(struct cb_page *p) {
+    p->max_resources=CB_MAX_RESOURCES;
+    p->default_font_size=16;p->min_font_size=6;
+    p->dark_scheme=0;p->forced_colors=0;
+    p->gif_enabled=1;p->inline_svg_enabled=1;
+    p->border_radius_enabled=1;p->opacity_enabled=1;
+    p->js_memory_mb=32;p->js_turn_ms=100;p->js_total_ms=2000;
+    p->js_inline_handlers=1;p->js_dynamic_scripts=0;p->js_allow_navigation=0;p->js_cookies=1;p->csp_enabled=1;
+    g_strlcpy(p->font_sans,"sans-serif",sizeof p->font_sans);
+    g_strlcpy(p->font_serif,"serif",sizeof p->font_serif);
+    g_strlcpy(p->font_mono,"monospace",sizeof p->font_mono);
+    g_strlcpy(p->accept_language,"en-US,en;q=0.9",sizeof p->accept_language);
+}
+void cb_page_apply_config(struct cb_page *p, const struct cb_render_config *cfg) {
+    if(!p||!cfg||cfg->version!=CB_RENDER_CONFIG_VERSION)return;
+    if(cfg->max_resources>=1&&cfg->max_resources<=CB_MAX_RESOURCES_HARD)p->max_resources=cfg->max_resources;
+    if(cfg->default_font_size>=8&&cfg->default_font_size<=48)p->default_font_size=cfg->default_font_size;
+    if(cfg->min_font_size>=1&&cfg->min_font_size<=32)p->min_font_size=cfg->min_font_size;
+    if(cfg->js_memory_mb>=4&&cfg->js_memory_mb<=256)p->js_memory_mb=(int)cfg->js_memory_mb;
+    if(cfg->js_turn_ms>=20&&cfg->js_turn_ms<=5000)p->js_turn_ms=(int)cfg->js_turn_ms;
+    if(cfg->js_total_ms>=200&&cfg->js_total_ms<=60000)p->js_total_ms=(int)cfg->js_total_ms;
+    p->dark_scheme=!!(cfg->flags&CB_RCFG_DARK_SCHEME);
+    p->forced_colors=!!(cfg->flags&CB_RCFG_FORCED_COLORS);
+    p->gif_enabled=!!(cfg->flags&CB_RCFG_GIF_ENABLED);
+    p->inline_svg_enabled=!!(cfg->flags&CB_RCFG_INLINE_SVG);
+    p->border_radius_enabled=!!(cfg->flags&CB_RCFG_BORDER_RADIUS);
+    p->opacity_enabled=!!(cfg->flags&CB_RCFG_OPACITY);
+    p->js_inline_handlers=!!(cfg->flags&CB_RCFG_INLINE_HANDLERS);
+    p->js_dynamic_scripts=!!(cfg->flags&CB_RCFG_DYNAMIC_SCRIPTS);
+    p->js_allow_navigation=!!(cfg->flags&CB_RCFG_ALLOW_NAV);
+    p->js_cookies=!!(cfg->flags&CB_RCFG_JS_COOKIES);
+    p->csp_enabled=!!(cfg->flags&CB_RCFG_CSP_ENABLED);
+    if(cfg->user_agent[0])g_strlcpy(p->user_agent,cfg->user_agent,sizeof p->user_agent);
+    if(cfg->accept_language[0])g_strlcpy(p->accept_language,cfg->accept_language,sizeof p->accept_language);
+    if(cfg->font_sans[0])g_strlcpy(p->font_sans,cfg->font_sans,sizeof p->font_sans);
+    if(cfg->font_serif[0])g_strlcpy(p->font_serif,cfg->font_serif,sizeof p->font_serif);
+    if(cfg->font_mono[0])g_strlcpy(p->font_mono,cfg->font_mono,sizeof p->font_mono);
+    g_strlcpy(p->initial_cookies,cfg->initial_cookies,sizeof p->initial_cookies);
+}
+static char *pick_srcset_url(const char *srcset) {
+    if(!srcset)return NULL;
+    while(*srcset&&(g_ascii_isspace(*srcset)||*srcset==','))srcset++;
+    if(!*srcset)return NULL;
+    const char *end=srcset;
+    while(*end&&!g_ascii_isspace(*end)&&*end!=',')end++;
+    return end>srcset?g_strndup(srcset,(gsize)(end-srcset)):NULL;
+}
+
 struct cb_page *cb_page_parse(const char *html, size_t len, const char *base_url) {
+    return cb_page_parse_with_config(html, len, base_url, NULL);
+}
+
+struct cb_page *cb_page_parse_with_config(const char *html, size_t len, const char *base_url,
+                                          const struct cb_render_config *config) {
     if (!html) return NULL;
     struct cb_page *p = g_new0(struct cb_page, 1);
+    page_config_defaults(p);
+    if (config) cb_page_apply_config(p, config);
     p->base = g_strdup(base_url && *base_url ? base_url : "about:blank");
     p->title = g_strdup("Untitled");
     p->images_enabled=1;p->zoom = 1;p->width=1024;p->viewport_height=800;
@@ -303,12 +376,58 @@ struct cb_page *cb_page_parse(const char *html, size_t len, const char *base_url
             else if (!strcmp(name, "height")) scratch.image_height=cb_engine_image_dimension(value,vn);
             else if (!strcmp(name, "disabled")) scratch.disabled=1;
             else if (!strcmp(name, "hidden")) scratch.hidden = 1;
+            else if (!strcmp(name, "open")) scratch.open = 1;
             if (target && !*target) *target = cb_engine_decode(value, vn);
             if (!scratch.attrs) scratch.attrs=g_hash_table_new_full(g_str_hash,g_str_equal,g_free,g_free);
             if (g_hash_table_size(scratch.attrs)<64 && !g_hash_table_contains(scratch.attrs,name))
                 g_hash_table_insert(scratch.attrs,g_strdup(name),cb_engine_decode(value,vn));
         }
         if (*s == '>') s++;
+        if (!overflow && !strcmp(tag, "svg") && !self_closing) {
+            /* Capture inline <svg>...</svg> markup and rasterize via bounded cb_svg_decode(). */
+            const char *svg_end = s;
+            unsigned svg_depth = 1;
+            while (*svg_end && svg_depth > 0) {
+                const char *next = strchr(svg_end, '<');
+                if (!next) { svg_end += strlen(svg_end); break; }
+                if (!g_ascii_strncasecmp(next, "</svg", 5) && !cb_engine_name_char(next[5])) {
+                    svg_depth--;
+                    const char *gt = strchr(next + 5, '>');
+                    svg_end = gt ? gt + 1 : next + strlen(next);
+                } else if (!g_ascii_strncasecmp(next, "<svg", 4) && !cb_engine_name_char(next[4])) {
+                    svg_depth++;
+                    svg_end = next + 4;
+                } else svg_end = next + 1;
+            }
+            size_t svg_len = (size_t)(svg_end - start);
+            struct node *n = cb_engine_new_node(p, stack[depth], "svg");
+            if (n) {
+                n->attrs = scratch.attrs; scratch.attrs = NULL;
+                n->id = scratch.id; scratch.id = NULL;
+                n->classes = scratch.classes; scratch.classes = NULL;
+                n->inline_css = scratch.inline_css; scratch.inline_css = NULL;
+                n->image_width = scratch.image_width; n->image_height = scratch.image_height;
+                n->hidden = scratch.hidden;
+                if (p->inline_svg_enabled && svg_len > 0 && svg_len <= 256u * 1024u) {
+                    cairo_surface_t *img = cb_image_decode(start, svg_len, "image/svg+xml", NULL, 0);
+                    if (img) {
+                        size_t px = (size_t)cairo_image_surface_get_width(img) * cairo_image_surface_get_height(img);
+                        if (px <= 16u * 1024u * 1024u - p->image_pixels) {
+                            p->image_pixels += px;
+                            n->inline_image = img;
+                        } else cairo_surface_destroy(img);
+                    }
+                }
+            }
+            s = (char *)svg_end;
+            g_free(scratch.id); g_free(scratch.classes); g_free(scratch.inline_css);
+            g_free(scratch.href); g_free(scratch.alt); g_free(scratch.src); g_free(scratch.rel); g_free(scratch.media);
+            g_free(scratch.name); g_free(scratch.value); g_free(scratch.type); g_free(scratch.action);
+            g_free(scratch.method); g_free(scratch.placeholder); g_free(scratch.external_form);
+            g_free(scratch.submit_action); g_free(scratch.submit_method);
+            if (scratch.attrs) g_hash_table_unref(scratch.attrs);
+            continue;
+        }
         int raw = !strcmp(tag, "script") || !strcmp(tag, "style") || !strcmp(tag, "title");
         if (raw) {
             char closer[32]; snprintf(closer, sizeof closer, "</%s", tag);
@@ -369,7 +488,7 @@ struct cb_page *cb_page_parse(const char *html, size_t len, const char *base_url
                 n->classes = scratch.classes; scratch.classes = NULL;
                 n->inline_css = scratch.inline_css; scratch.inline_css = NULL;
                 n->alt = scratch.alt; scratch.alt = NULL;
-                n->hidden = scratch.hidden;n->disabled=scratch.disabled;
+                n->hidden = scratch.hidden;n->disabled=scratch.disabled;n->open=scratch.open;
                 n->readonly=scratch.readonly;n->checked=scratch.checked;n->selected=scratch.selected;
                 n->multiple=scratch.multiple;n->tab_skip=scratch.tab_skip;n->maxlength=scratch.maxlength;
                 n->name=scratch.name;scratch.name=NULL;n->value=scratch.value;scratch.value=NULL;
@@ -381,6 +500,10 @@ struct cb_page *cb_page_parse(const char *html, size_t len, const char *base_url
                 n->image_width=scratch.image_width;n->image_height=scratch.image_height;
                 n->colspan=scratch.colspan;n->rowspan=scratch.rowspan;
                 if(!strcmp(tag,"img")){
+                    if(!scratch.src&&n->attrs){
+                        const char *ss=g_hash_table_lookup(n->attrs,"srcset");
+                        if(ss)scratch.src=pick_srcset_url(ss);
+                    }
                     if(scratch.src&&!g_ascii_strncasecmp(scratch.src,"data:",5)){n->src=scratch.src;scratch.src=NULL;}
                     else {n->resource=cb_engine_discover_resource(p,CB_RESOURCE_IMAGE,scratch.src);n->image_pending=scratch.src&&n->resource==SIZE_MAX;}
                 }

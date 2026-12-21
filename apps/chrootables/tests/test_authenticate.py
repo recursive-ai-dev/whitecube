@@ -239,7 +239,7 @@ class TerminalAuthenticationTests(unittest.TestCase):
             thread.join(timeout=2)
             self.assertFalse(thread.is_alive())
             self.assertEqual(errors, [])
-            self.assertEqual(messages[0], {"event": "ready", "writable": True})
+            self.assertEqual(messages[0], {"event": "ready", "writable": True, "v": 1})
             self.assertTrue(messages[1]["ok"], messages[1])
             self.assertEqual(messages[1]["data"]["images"], [])
             self.assertFalse(store.exists())

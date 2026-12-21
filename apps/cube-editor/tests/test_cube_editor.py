@@ -398,6 +398,19 @@ class StudioHelpersTests(ProjectFixture):
         self.assertEqual([p["name"] for p in pkgs], ["bash", "nano"])
         self.assertEqual(pkgs[0]["summary"], "GNU Bourne Again SHell")
 
+        # Absolute guest symlinks (such as /etc/os-release -> /usr/lib/os-release on Ubuntu/Debian)
+        # must resolve inside the guest rootfs, never reading host /usr/lib/os-release or escaping.
+        (root / "etc/os-release").unlink()
+        (root / "usr/lib").mkdir(parents=True, exist_ok=True)
+        (root / "usr/lib/os-release").write_text('PRETTY_NAME="Guest Symlinked OS 13"\nVERSION_CODENAME=trixie\n')
+        (root / "etc/os-release").symlink_to("/usr/lib/os-release")
+        (root / "etc/hostname").unlink()
+        (root / "etc/hostname").symlink_to("../../../outside-host")
+        linked_summary = engine.guest_summary(self.project)
+        self.assertEqual(linked_summary["os_name"], "Guest Symlinked OS 13")
+        self.assertEqual(linked_summary["codename"], "trixie")
+        self.assertEqual(linked_summary["hostname"], "")
+
     def test_check_script_syntax_and_list_test_disks(self):
         self.assertIsNone(engine.check_script_syntax(""))
         self.assertIsNone(engine.check_script_syntax("if true; then echo ok; fi"))

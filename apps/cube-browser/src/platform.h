@@ -12,11 +12,13 @@ struct cb_callbacks {
     void (*scroll)(void *,double);
     void (*tick)(void *);
     void (*paste)(void *,const char *);
+    void (*motion)(void *,double,double);
 };
 struct cb_window *cb_window_new(struct cb_callbacks cb,void *data);
 int cb_window_run(struct cb_window *,double seconds);
 void cb_window_dirty(struct cb_window *);
 void cb_window_title(struct cb_window *,const char *);
+void cb_window_cursor(struct cb_window *,const char *);
 void cb_window_close(struct cb_window *);
 void cb_window_move(struct cb_window *);
 void cb_window_resize(struct cb_window *,uint32_t edges);

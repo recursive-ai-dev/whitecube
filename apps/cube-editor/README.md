@@ -8,17 +8,17 @@ its old Python runtime and GTK wizard are not runtime dependencies.
 
 ## Run and install
 
-Build and install the standalone **Cube Editor 0.6.0** package from this directory:
+Build and install the standalone **Cube Editor 0.7.0** package from this directory:
 
 ```sh
 bash packaging/build-deb.sh
-sudo apt install ./packaging/out/cube-editor_0.6.0_all.deb
+sudo apt install ./packaging/out/cube-editor_0.7.0_all.deb
 cube-editor-studio
 ```
 
-The package adds Cube Editor to the application menu, installs its runtime in
-`/usr/lib/cube-editor`, and includes `cube-editor-cli` for scripts. It needs
-GTK 4 and libadwaita 1.5 or newer; APT resolves the image tools and Python
+The package adds Cube Editor Studio to the application menu, installs its runtime in
+`/usr/lib/cube-editor`, and includes `cube-editor-cli` for scripts without pulling in
+`whitecube` or `whitecube-desktop`. It needs GTK 4 and libadwaita 1.5 or newer; APT resolves the image tools and Python
 dependencies. QEMU and OVMF are recommended for VM tests. The package contains
 portable Python code (`Architecture: all`); customizing and boot-testing images
 still depends on the host architecture and installed external tools.
@@ -91,9 +91,9 @@ Extract, customize, terminal, and build operations open a supported terminal and
 `sudo` authentication for filesystem work. Close the guest shell normally to
 finish a manual editing session. Follow the operation log if extraction or
 package installation fails; an incomplete operation is not a successful build.
-Foot is preferred in a Wayland session. QTerminal, GNOME Terminal, Konsole,
-Xfce Terminal and xterm support other desktops, including LXQt on X11.
-Set `CUBE_EDITOR_TERMINAL=qterminal` (or another supported executable) to choose
+Foot is preferred in a Wayland session. QTerminal, GNOME Terminal, Ptyxis, Konsole,
+Xfce Terminal, Alacritty, Kitty and xterm support other desktops, including LXQt on X11.
+Set `CUBE_EDITOR_TERMINAL=qterminal` (or another supported executable, or `builtin` when `gir1.2-vte-3.91` is installed) to choose
 explicitly. Arguments are passed directly without a shell, and a closed terminal
 cannot count as a successful operation without the worker's completion event.
 
@@ -112,16 +112,18 @@ is made that every third-party installer or distribution supports customization.
 
 ## Editing, recovery and release tools
 
-Version 0.6.0 adds read-only guest rootfs inspection (OS name, kernel versions,
-installed package browser, installer type) on Source & Customize, local
-`whitecube-desktop` `.deb` discovery & metadata preview, live Bash syntax
-checking (`bash -n`), package overlap hints, recent-project state badges with
-one-click forget, auto-selected installer test disks with live QEMU status,
-smooth progress pulsing, semantic activity log highlighting, `Gtk.FileDialog`
-adoption, and a refreshed monochrome visual pass. Window geometry and the last
-studio page are saved in `$XDG_CONFIG_HOME/cube-editor/preferences.json`
-(default `~/.config`). Use **Ctrl K** for commands, **Ctrl ,** for appearance,
-and **F1** for shortcuts.
+Version 0.7.0 polishes standalone desktop operation (neutral project/ISO defaults
+with no Whitecube dependency or auto-bundled desktop `.deb`), expands terminal
+support (Ptyxis, Alacritty, Kitty, and lazy-loaded GTK4/VTE `builtin` terminal
+with `Ctrl+Shift+C`/`V`), confines guest rootfs symlink inspection strictly
+inside the extracted image (`guest-info` CLI & UI), adds live debounced Bash
+syntax checking (`bash -n`), `Copy QEMU command`, high-contrast console tags across
+light and dark themes, local `.deb` metadata preview, package overlap hints,
+recent-project state badges with one-click forget, auto-selected installer test
+disks with live QEMU status, smooth progress pulsing, and `Gtk.FileDialog`
+adoption. Window geometry and the last studio page are saved in
+`$XDG_CONFIG_HOME/cube-editor/preferences.json` (default `~/.config`). Use
+**Ctrl K** for commands, **Ctrl ,** for appearance, and **F1** for shortcuts.
 
 **System diagnostics** checks workflow tools, Python bindings, project inputs,
 recovery state, storage, VM acceleration and UEFI firmware. It is also available

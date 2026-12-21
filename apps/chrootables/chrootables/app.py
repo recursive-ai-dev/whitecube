@@ -499,6 +499,7 @@ class Window(QMainWindow):
         self.health_ready = False
         self.missing_dependencies = False
         self.store_locked = False
+        self.close_pending = False
         self.current_view = 0
         self._detail_state = None
         self._render_signature = None
@@ -1521,6 +1522,17 @@ class Window(QMainWindow):
                 return
             self.perform("delete", {"name": target, "confirmed": True})
 
+    def forget_workspace_settings(self, name):
+        """A recreated workspace must not inherit the deleted one's settings."""
+        self.favorites.discard(name)
+        self.notes_cache.pop(name, None)
+        self.network_choices.pop(name, None)
+        self.restricted_choices.pop(name, None)
+        self.shared_folder_choices.pop(name, None)
+        if not self.demo:
+            self.settings.setValue(self.session_settings_prefix + "/favorites", sorted(self.favorites))
+            self.settings.remove(self.session_settings_prefix + "/" + name)
+
     def repair(self):
         target = self.selected
         if target and self.confirm("Repair filesystem", "Forced ext4 repair can change filesystem data. Save a snapshot first if you need a recovery point. Continue?"):
@@ -1669,10 +1681,15 @@ class Window(QMainWindow):
             if ok and action in ("create", "import"):
                 self.selected = params["name"]
                 self.navigate(0)
+            if ok and action == "delete":
+                self.forget_workspace_settings(params["name"])
             self.update_controls()
             self.refresh()
             if action == "setup" or not self.health_ready:
                 self.check_health()
+            if self.close_pending:
+                self.close_pending = False
+                self.close()
         self.client.request(action, params, done)
 
     def update_controls(self):
@@ -1877,7 +1894,9 @@ class Window(QMainWindow):
         self.render()
 
     def _poll_timer(self):
-        if not self.isMinimized():
+        # Inventory reads while an operation runs or the store is locked only
+        # re-trigger error paths; completion paths refresh explicitly.
+        if not self.isMinimized() and not self.busy and not self.store_locked:
             self.refresh()
 
     def changeEvent(self, event):
@@ -1887,9 +1906,20 @@ class Window(QMainWindow):
 
     def closeEvent(self, event):
         if self.busy:
-            self.show_error("An operation is still running. Wait for it to finish before closing Cube Chrootables.")
+            if not self.close_pending:
+                box = QMessageBox(self)
+                box.setWindowTitle("Operation running")
+                box.setText(f"{self.last_task} is still running. Cancel it and close, or keep waiting?")
+                cancel_and_close = box.addButton("Cancel and close", QMessageBox.StandardButton.AcceptRole)
+                keep_waiting = box.addButton("Keep waiting", QMessageBox.StandardButton.RejectRole)
+                box.setDefaultButton(keep_waiting)
+                box.exec()
+                if box.clickedButton() is cancel_and_close:
+                    self.close_pending = True
+                    self.cancel_operation()
             event.ignore()
             return
+        self.close_pending = False
         self.timer.stop()
         self.task_timer.stop()
         if not self.demo:

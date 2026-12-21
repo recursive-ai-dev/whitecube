@@ -36,8 +36,9 @@ class WorkshopPresentationTests(unittest.TestCase):
 
     def test_comparison_export_keeps_fingerprints_and_escapes_spreadsheet_names(self):
         report = {'runs': [{'id': 'a', 'name': '=1+1', 'val_loss': 2.4, 'corpus_fingerprint': 'abc',
-                            'step': 10, 'ignored': 'not a table column'}]}
-        rows = list(csv.DictReader(io.StringIO(app.metrics_csv(app.comparison_rows(report)))))
+                            'step': 10, 'ignored': 'not a table column'}],
+                  'comparable': True, 'warnings': []}
+        rows = list(csv.DictReader(io.StringIO(app.cli.comparison_csv(report))))
         self.assertEqual(rows[0]['name'], "'=1+1")
         self.assertEqual(rows[0]['corpus_fingerprint'], 'abc')
         self.assertEqual(rows[0]['val_loss'], '2.4')

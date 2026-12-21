@@ -7,11 +7,23 @@
 #define CB_POST_LIMIT 16384u
 #define CB_COOKIE_HEADER 4096u
 #define CB_COOKIE_LINES 16u
-/* Fixed versioned, sealed IPC payloads; no pointers or arbitrary request headers. */
+enum {
+    CB_HTTP_FLAG_GZIP        = 1u << 0,
+    CB_HTTP_FLAG_TLS12       = 1u << 1,
+    CB_HTTP_FLAG_DNT         = 1u << 2,
+    CB_HTTP_FLAG_GPC         = 1u << 3,
+    CB_HTTP_FLAG_ALLOW_MIXED = 1u << 4
+};
+/* Fixed versioned, sealed IPC payloads; no pointers or arbitrary unsafe headers. */
 struct cb_http_request {
     uint32_t version, kind, post, length, download;
+    uint32_t timeout_ms, max_body, flags;
+    char method[16];
     char url[4096], initiator[4096], policy[CB_POLICY_LIMIT];
     char cookie[CB_COOKIE_HEADER], etag[256], modified[128];
+    char user_agent[256], accept_language[128], referer[4096];
+    char content_type[128], extra_headers[1024];
+    char proxy[280], dns_server[64];
     char body[CB_POST_LIMIT+1];
 };
 struct cb_http_metadata {

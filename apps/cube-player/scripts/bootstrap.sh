@@ -16,9 +16,9 @@ work=$(mktemp -d "$downloads/mpv-XXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 (
   cd "$work"
-  apt-get download libmpv2 libmpv-dev
+  apt-get download libmpv2 libmpv-dev libmujs3 libsixel1 libxpresent1 liblua5.2-0
 )
-for package in "$work"/libmpv*.deb; do
+for package in "$work"/*.deb; do
   dpkg-deb --extract "$package" "$player_root/.deps"
 done
 # Retain the exact downloaded inputs for repeatable offline inspection.

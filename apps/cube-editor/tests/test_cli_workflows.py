@@ -21,6 +21,34 @@ class CliWorkflowTests(ProjectFixture):
         result = self.cli('--version')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout.strip(), f'cube-editor {engine.VERSION}')
+        app_py = Path(engine.__file__).with_name('app.py')
+        env = {k: v for k, v in os.environ.items() if k not in ('WAYLAND_DISPLAY', 'DISPLAY', 'BROADWAY_DISPLAY')}
+        for flag in ('--version', '--help'):
+            res = subprocess.run([sys.executable, '-I', str(app_py), flag], capture_output=True, text=True, env=env, timeout=10)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertNotIn('Traceback', res.stderr)
+
+    def test_guest_info_cli_reports_summary_and_optional_packages(self):
+        root = self.project.rootfs
+        (root / 'usr/lib').mkdir(parents=True)
+        (root / 'etc').mkdir(parents=True)
+        (root / 'usr/lib/os-release').write_text('PRETTY_NAME="Debian GNU/Linux 13"\nVERSION_CODENAME=trixie\n')
+        (root / 'etc/os-release').symlink_to('/usr/lib/os-release')
+        (root / 'var/lib/dpkg').mkdir(parents=True)
+        (root / 'var/lib/dpkg/status').write_text(
+            'Package: curl\nStatus: install ok installed\nArchitecture: amd64\nVersion: 8.5.0\nDescription: URL tool\n'
+        )
+        (self.project.directory / '.extracted').write_text('1\n')
+        summary_res = self.cli('guest-info', self.project.directory)
+        self.assertEqual(summary_res.returncode, 0, summary_res.stderr)
+        summary = json.loads(summary_res.stdout)
+        self.assertEqual(summary['os_name'], 'Debian GNU/Linux 13')
+        self.assertEqual(summary['package_count'], 1)
+        self.assertNotIn('packages', summary)
+        full_res = self.cli('guest-info', '--packages', self.project.directory)
+        self.assertEqual(full_res.returncode, 0, full_res.stderr)
+        full = json.loads(full_res.stdout)
+        self.assertEqual([p['name'] for p in full['packages']], ['curl'])
 
     def test_doctor_reports_failure_in_json_without_launching_any_worker(self):
         environment = dict(os.environ, CUBE_EDITOR_TERMINAL='no-such-cube-terminal')

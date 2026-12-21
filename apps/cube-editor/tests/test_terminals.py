@@ -24,8 +24,9 @@ class TerminalSelectionTests(unittest.TestCase):
                          ['/usr/bin/foot', '--title', 'Image operation'])
 
     def test_server_based_terminals_wait_for_dedicated_worker(self):
-        for name, flag in [('gnome-terminal', '--wait'), ('konsole', '--separate'),
-                           ('xfce4-terminal', '--disable-server')]:
+        for name, flag in [('gnome-terminal', '--wait'), ('ptyxis', '--standalone'),
+                           ('konsole', '--separate'), ('xfce4-terminal', '--disable-server'),
+                           ('alacritty', '-e'), ('kitty', '--')]:
             with self.subTest(name=name):
                 self.assertIn(flag, self.choose({name}))
 
@@ -60,6 +61,8 @@ class TerminalSelectionTests(unittest.TestCase):
         with mock.patch.object(cube_terminal, 'builtin_available', return_value=True):
             argv = self.choose(set(), {'CUBE_EDITOR_TERMINAL': 'builtin'})
             self.assertEqual(argv[:2], ['__CUBE_TERMINAL__', 'Image operation'])
+        with mock.patch('os.killpg', side_effect=PermissionError('root owned sudo child')):
+            cube_terminal._signal_pgrp(12345, 15)
 
 
 class TerminalLifecycleTests(ProjectFixture):

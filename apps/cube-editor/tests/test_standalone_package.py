@@ -14,6 +14,17 @@ APP = Path(__file__).resolve().parents[1]
 PACKAGING = APP / 'packaging'
 
 
+def _gtk_runtime_available():
+    try:
+        import gi
+        gi.require_version('Gtk', '4.0')
+        gi.require_version('Adw', '1')
+        from gi.repository import Adw, Gtk
+        return (Gtk.get_major_version(),) >= (4,) and (Adw.get_major_version(), Adw.get_minor_version()) >= (1, 5)
+    except (ImportError, ValueError, OSError):
+        return False
+
+
 @unittest.skipUnless(shutil.which('dpkg-deb'), 'dpkg-deb is unavailable')
 class StandalonePackageTests(unittest.TestCase):
     @classmethod
@@ -40,13 +51,17 @@ class StandalonePackageTests(unittest.TestCase):
             result = self.run_launcher(name, '--version')
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stdout.strip(), f'cube-editor {version}')
+            help_res = self.run_launcher(name, '--help')
+            self.assertEqual(help_res.returncode, 0, help_res.stderr)
+            self.assertNotIn('Traceback', help_res.stderr)
         for name, arguments in (('cube-editor-cli', ('dependencies',)),
                                 ('cube-editor-studio', ('--cli', 'dependencies'))):
             result = self.run_launcher(name, *arguments)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertTrue(any(item['name'] == 'xorriso' for item in json.loads(result.stdout)))
 
-    @unittest.skipUnless(os.environ.get('GDK_BACKEND') == 'broadway', 'run tools/check.py for packaged GUI smoke test')
+    @unittest.skipUnless(os.environ.get('GDK_BACKEND') == 'broadway' and _gtk_runtime_available(),
+                         'run tools/check.py with GTK 4 + libadwaita 1.5+ GI bindings for packaged GUI smoke test')
     def test_installed_gui_starts_and_renders(self):
         screenshot = Path(self.temporary.name) / 'installed-studio.png'
         # Broadway retains display state across GTK test applications. Give the
@@ -76,13 +91,19 @@ class StandalonePackageTests(unittest.TestCase):
         self.assertIn('Package: cube-editor\n', fields)
         self.assertIn('Architecture: all\n', fields)
         self.assertIn('gir1.2-adw-1 (>= 1.5)', fields)
-        self.assertIn('qterminal | gnome-terminal | konsole | xfce4-terminal | xterm | foot', fields)
+        self.assertIn('qterminal | gnome-terminal | ptyxis | konsole | xfce4-terminal | alacritty | kitty | xterm | foot', fields)
+        self.assertIn('Suggests: gir1.2-vte-3.91\n', fields)
         self.assertNotIn('Conflicts:', fields)
+        for line in fields.splitlines():
+            if line.startswith(('Pre-Depends:', 'Depends:', 'Recommends:', 'Suggests:')):
+                self.assertNotIn('whitecube', line.lower(), f'standalone package must not pull in whitecube: {line}')
         expected = ['usr/lib/cube-editor/app.py', 'usr/lib/cube-editor/engine.py',
                     'usr/lib/cube-editor/worker.py', 'usr/lib/cube-editor/kernel.py',
-                    'usr/lib/cube-editor/diagnostics.py', 'usr/lib/cube-editor/style.css',
+                    'usr/lib/cube-editor/diagnostics.py', 'usr/lib/cube-editor/cube_terminal.py',
+                    'usr/lib/cube-editor/VERSION', 'usr/lib/cube-editor/style.css',
                     'usr/share/doc/cube-editor/COPYING', 'usr/share/doc/cube-editor/NOTICE',
                     'usr/share/doc/cube-editor/README.md.gz',
+                    'usr/share/man/man1/cube-editor-studio.1.gz',
                     'usr/share/applications/org.whitecube.CubeEditor.Standalone.desktop',
                     'usr/share/icons/hicolor/scalable/apps/org.whitecube.CubeEditor.Standalone.svg',
                     'usr/share/metainfo/org.whitecube.CubeEditor.Standalone.metainfo.xml',

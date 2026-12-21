@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "session.h"
 #include "storage.h"
+#include "prefs.h"
 #include "ipc.h"
 #include "suffix-data.h"
 #include <arpa/inet.h>
@@ -17,7 +18,7 @@
 #define CACHE_BYTES (16u*1024u*1024u)
 struct cookie {char name[256],value[3840],domain[254],path[1024];time_t expires,created;bool host,secure,http_only;unsigned same;};
 struct cache {char url[4096];char *body;size_t size;struct cb_http_metadata meta;unsigned age;};
-struct cb_session {struct cookie cookies[COOKIE_LIMIT];size_t count;sqlite3 *db;bool private_mode,cookies_enabled,storage_enabled,cache_enabled;struct cache cache[CACHE_LIMIT];unsigned age;size_t bytes;};
+struct cb_session {struct cookie cookies[COOKIE_LIMIT];size_t count;sqlite3 *db;bool private_mode,cookies_enabled,third_party_cookies,storage_enabled,cache_enabled;struct cache cache[CACHE_LIMIT];unsigned age;size_t bytes,cache_max_bytes;};
 static int rule(const char *value){
     size_t low=0,high=G_N_ELEMENTS(suffix_rules);
     while(low<high){size_t m=low+(high-low)/2;int c=strcmp(value,suffix_rules[m]);if(!c)return 1;if(c<0)high=m;else low=m+1;}return 0;
@@ -54,6 +55,7 @@ static void persist(struct cb_session *s,const struct cookie *c){
 struct cb_session *cb_session_open(bool private_mode){
     struct cb_session *s=calloc(1,sizeof *s);if(!s)return NULL;s->private_mode=private_mode;
     s->cookies_enabled=s->storage_enabled=s->cache_enabled=true;
+    s->third_party_cookies=false;s->cache_max_bytes=CACHE_BYTES;
     if(private_mode){if(sqlite3_open(":memory:",&s->db)!=SQLITE_OK){cb_session_close(s);return NULL;}}
     else s->db=cb_storage_open("sites.sqlite3");
     if(!s->db){cb_session_close(s);return NULL;}
@@ -86,6 +88,19 @@ void cb_session_configure(struct cb_session *s,const struct cb_config *config){
     s->cookies_enabled=config->cookies;s->storage_enabled=config->site_storage;
     if(!config->cache)cache_clear(s);
     s->cache_enabled=config->cache;
+}
+void cb_session_configure_prefs(struct cb_session *s,const struct cb_prefs *prefs){
+    if(!s||!prefs)return;
+    s->cookies_enabled=cb_prefs_get_bool(prefs,"privacy.cookies.enabled",true);
+    s->third_party_cookies=cb_prefs_get_bool(prefs,"privacy.cookies.third_party",false);
+    s->storage_enabled=cb_prefs_get_bool(prefs,"privacy.site_storage.enabled",true);
+    bool cache=cb_prefs_get_bool(prefs,"network.cache.enabled",true);
+    if(!cache)cache_clear(s);
+    s->cache_enabled=cache;
+    int64_t mb=cb_prefs_get_int(prefs,"network.cache.max_mb",16);
+    if(mb<1)mb=1;
+    if(mb>256)mb=256;
+    s->cache_max_bytes=(size_t)mb*1024u*1024u;
 }
 void cb_session_clear(struct cb_session *s){if(!s)return;s->count=0;cache_clear(s);sqlite3_exec(s->db,"DELETE FROM cookies;DELETE FROM local;DELETE FROM session;DELETE FROM permissions;VACUUM;",NULL,NULL,NULL);}
 int cb_cookie_set(struct cb_session *s,const char *url,const char *line,time_t now){
@@ -130,9 +145,22 @@ int cb_cookie_set(struct cb_session *s,const char *url,const char *line,time_t n
     if(match==s->count){if(per_domain>=50)return -1;if(s->count==COOKIE_LIMIT){s->cookies[oldest].expires=1;persist(s,&s->cookies[oldest]);match=oldest;}else s->count++;}
     s->cookies[match]=c;persist(s,&c);return 0;
 }
+int cb_cookie_js_set(struct cb_session *s,const char *url,const char *line,time_t now){
+    if(!line||strcasestr(line,"httponly"))return -1;
+    return cb_cookie_set(s,url,line,now);
+}
+void cb_cookie_js_get(struct cb_session *s,const char *url,time_t now,char out[CB_COOKIE_HEADER]){
+    out[0]=0;struct cb_http_url u;if(!s||!s->cookies_enabled||cb_http_parse(url,&u))return;
+    size_t indices[COOKIE_LIMIT],count=0;
+    for(size_t i=0;i<s->count;i++){struct cookie *c=&s->cookies[i];
+        if(c->http_only||(c->expires&&c->expires<=now)||(c->secure&&!u.tls)||(c->host?strcmp(c->domain,u.host):!domain_match(u.host,c->domain))||!path_match(u.path,c->path))continue;
+        size_t j=count;while(j&&strlen(s->cookies[indices[j-1]].path)<strlen(c->path)){indices[j]=indices[j-1];j--;}indices[j]=i;count++;
+    }
+    size_t used=0;for(size_t i=0;i<count;i++){struct cookie *c=&s->cookies[indices[i]];size_t n=strlen(c->name)+strlen(c->value)+1+(used?2:0);if(n>=CB_COOKIE_HEADER-used)continue;used+=(size_t)snprintf(out+used,CB_COOKIE_HEADER-used,"%s%s=%s",used?"; ":"",c->name,c->value);}
+}
 void cb_cookie_header(struct cb_session *s,const char *url,const char *site,bool top,bool post,time_t now,char out[CB_COOKIE_HEADER]){
     out[0]=0;struct cb_http_url u;if(!s||!s->cookies_enabled||cb_http_parse(url,&u))return;
-    bool same=cb_same_site(url,site);if(!top&&!same)return; /* Third-party cookies disabled. */
+    bool same=cb_same_site(url,site);if(!top&&!same&&!s->third_party_cookies)return;
     size_t indices[COOKIE_LIMIT],count=0;
     for(size_t i=0;i<s->count;i++){struct cookie *c=&s->cookies[i];
         if((c->expires&&c->expires<=now)||(c->secure&&!u.tls)||(c->host?strcmp(c->domain,u.host):!domain_match(u.host,c->domain))||!path_match(u.path,c->path))continue;
@@ -196,7 +224,7 @@ int cb_cache_finish(struct cb_session *s,const struct cb_http_request *r,struct 
     if(found){s->bytes-=found->size;free(found->body);memset(found,0,sizeof *found);}
     if(!eligible)return 0;
     char *body=NULL;size_t size;if(cb_read_document(*fd,&body,&size))return -1;
-    struct cache *c=found?found:oldest;if(s->bytes-c->size+size>CACHE_BYTES){free(body);return 0;}
+    struct cache *c=found?found:oldest;size_t cap=s->cache_max_bytes?s->cache_max_bytes:CACHE_BYTES;if(s->bytes-c->size+size>cap){free(body);return 0;}
     s->bytes-=c->size;free(c->body);memset(c,0,sizeof *c);c->body=body;c->size=size;c->meta=*m;c->age=++s->age;strcpy(c->url,r->url);s->bytes+=size;return 0;
 }
 

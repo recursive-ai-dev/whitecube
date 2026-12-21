@@ -3,6 +3,7 @@
 #include "js.h"
 #include "web-bootstrap.h"
 #include "version.h"
+#include <sys/random.h>
 #include <time.h>
 #include <unistd.h>
 struct timer {unsigned id;double due,delay;int interval;};
@@ -332,8 +333,15 @@ static char *host(void *opaque,unsigned op,size_t argc,const char *const *argv){
     if(op==12&&argc==3&&n){if(insert_html(d,n,argv[1],argv[2]))return NULL;refresh_controls(d);if(p->focus&&!attached(p->focus))p->focus=NULL;return boolean(1);}
     if(op==13&&argc==2&&n&&n->tag[0]!='#')return boolean(matches_list(n,argv[1]));
     if(op==14&&argc==1){
-        if(!strcmp(argv[0],"userAgent"))return quote("cube-browser/" CB_VERSION_SERIES);
+        if(!strcmp(argv[0],"userAgent"))return quote(p->user_agent[0]?p->user_agent:"cube-browser/" CB_VERSION_SERIES);
         if(!strcmp(argv[0],"appVersion"))return quote(CB_VERSION);
+        if(!strcmp(argv[0],"language")){
+            const char *al=p->accept_language[0]?p->accept_language:"en-US";
+            size_t len=strcspn(al,",;");
+            char lang[64];if(len>=sizeof lang)len=sizeof lang-1;
+            memcpy(lang,al,len);lang[len]=0;return quote(*lang?lang:"en-US");
+        }
+        if(!strcmp(argv[0],"allowNav"))return boolean(p->js_allow_navigation);
         if(!strcmp(argv[0],"origin")){char origin[320];return quote(cb_origin_header(p->base,origin)?"null":origin);}
         if(!strcmp(argv[0],"viewport"))return g_strdup_printf("[%.6f,%.6f,%.6f]",p->width/p->zoom,p->viewport_height/p->zoom,d->scroll/p->zoom);
         if(!strcmp(argv[0],"time"))return g_strdup_printf("%.6f",(now()-d->created)*1000);
@@ -380,10 +388,98 @@ static char *host(void *opaque,unsigned op,size_t argc,const char *const *argv){
         for(unsigned i=0;i<d->fetch_count;i++)if(d->fetches[i]==id){d->fetches[i]=d->fetches[--d->fetch_count];emit(d,CB_WEB_CANCEL,(unsigned)id,0,NULL,-1);return boolean(1);}
         return boolean(0);
     }
+    if(op==23&&argc>=1){
+        if(!p->js_cookies||!cb_engine_remote_url(p->base)||cb_policy_opaque(p->policy))return quote("");
+        if(!strcmp(argv[0],"get"))return quote(p->initial_cookies);
+        if(!strcmp(argv[0],"set")&&argc==2&&strlen(argv[1])<4096){
+            emit(d,CB_COOKIE_WRITE,0,0,argv[1],-1);
+            /* Optimistically merge name=value into initial_cookies snapshot. */
+            const char *semi=strchr(argv[1],';');size_t plen=semi?(size_t)(semi-argv[1]):strlen(argv[1]);
+            const char *eq=memchr(argv[1],'=',plen);
+            if(eq&&eq>argv[1]&&plen<3840){
+                char pair[3840];memcpy(pair,argv[1],plen);pair[plen]=0;
+                if(!*p->initial_cookies)g_strlcpy(p->initial_cookies,pair,sizeof p->initial_cookies);
+                else if(strlen(p->initial_cookies)+plen+3<sizeof p->initial_cookies){
+                    g_strlcat(p->initial_cookies,"; ",sizeof p->initial_cookies);
+                    g_strlcat(p->initial_cookies,pair,sizeof p->initial_cookies);
+                }
+            }
+            return boolean(1);
+        }
+        return NULL;
+    }
+    if(op==24&&argc==1){
+        unsigned long count=strtoul(argv[0],NULL,10);if(!count||count>65536)return NULL;
+        unsigned char *buf=g_malloc(count);
+        if(getrandom(buf,count,0)!=(ssize_t)count){g_free(buf);return NULL;}
+        GString *out=g_string_new("[");
+        for(unsigned long i=0;i<count;i++)g_string_append_printf(out,"%s%u",i?",":"",buf[i]);
+        g_string_append_c(out,']');g_free(buf);return g_string_free(out,FALSE);
+    }
+    if(op==25&&argc==7){
+        unsigned id=(unsigned)strtoul(argv[0],NULL,10);char target[4096];
+        if(d->fetch_count>=32||cb_url_resolve(p->base,argv[1],target))return NULL;
+        struct cb_web_fetch_req *req=g_new0(struct cb_web_fetch_req,1);
+        req->version=1;req->id=id;req->credentials=!strcmp(argv[2],"omit")?0:1;
+        g_strlcpy(req->method,argv[3],sizeof req->method);
+        g_strlcpy(req->url,target,sizeof req->url);
+        g_strlcpy(req->content_type,argv[4],sizeof req->content_type);
+        g_strlcpy(req->extra_headers,argv[5],sizeof req->extra_headers);
+        size_t blen=strlen(argv[6]);if(blen>16384){g_free(req);return NULL;}
+        memcpy(req->body,argv[6],blen+1);req->body_len=(uint32_t)blen;
+        int fd=cb_document_fd((const char *)req,sizeof *req);g_free(req);
+        if(fd<0)return NULL;
+        d->fetches[d->fetch_count++]=id;
+        emit(d,CB_WEB_FETCH_BODY,id,0,NULL,fd);
+        return boolean(1);
+    }
+    if(op==26&&argc==2&&n){
+        if(!strcmp(argv[1],"focus")){if(attached(n)&&n->tag[0]!='#'){p->focus=n;d->dirty=1;}}
+        else if(!strcmp(argv[1],"blur")){if(p->focus==n){p->focus=NULL;d->dirty=1;}}
+        return boolean(1);
+    }
+    if(op==27&&argc==1&&n){
+        GString *out=g_string_new("[");unsigned c=0;
+        if(n->attrs){GList *keys=g_hash_table_get_keys(n->attrs);keys=g_list_sort(keys,(GCompareFunc)strcmp);
+            for(GList *at=keys;at;at=at->next){char *q=quote(at->data);g_string_append_printf(out,"%s%s",c++?",":"",q);g_free(q);}
+            g_list_free(keys);}
+        g_string_append_c(out,']');return g_string_free(out,FALSE);
+    }
+    if(op==28&&argc==1){
+        char target[4096];
+        if(cb_url_resolve(p->base,argv[0],target)||!cb_same_origin(p->base,target))return NULL;
+        g_free(p->base);p->base=g_strdup(target);return boolean(1);
+    }
+    if(op==29&&argc==1){
+        if(!p->js_allow_navigation)return NULL;
+        char target[4096];
+        if(cb_url_resolve(p->base,argv[0],target))return NULL;
+        emit(d,CB_NAVIGATE_SCRIPT,0,0,target,-1);return boolean(1);
+    }
+    if(op==30&&argc==1){
+        struct node *box=cb_engine_new_node(p,NULL,"div");
+        if(!box)return NULL;
+        if(insert_html(d,box,"replace",argv[0]))return NULL;
+        return number(box->uid);
+    }
     return NULL;
 }
 static int dispatch(struct cb_dom *d,struct node *n,const char *type,const char *key){
     if(!d||!n||cb_js_failed(d->js))return 0;
+    /* Evaluate HTML inline event attribute (e.g. onclick="...") if enabled and CSP permits. */
+    if(d->page->js_inline_handlers&&n->attrs&&attached(n)&&
+       (!d->page->csp_enabled||!cb_engine_remote_url(d->page->base)||cb_policy_allows(d->page->policy,d->page->base,d->page->base,CB_POLICY_SCRIPT,1))){
+        char attr[32];snprintf(attr,sizeof attr,"on%.28s",type);
+        const char *code=g_hash_table_lookup(n->attrs,attr);
+        if(code&&*code){
+            char *qcode=quote(code);
+            char *args=g_strdup_printf("[%u,%s]",n->uid,qcode);g_free(qcode);
+            char *res=NULL;
+            int rc=cb_js_call(d->js,"__cubeInlineAttr",args,&res);
+            g_free(args);int cancelled=!rc&&res&&!strcmp(res,"false");free(res);cb_js_jobs(d->js);
+            if(cancelled)return 1;
+        }
+    }
     char *t=quote(type),*k=quote(key?key:"");char *args=g_strdup_printf("[%u,%s,%s]",n->uid,t,k),*result=NULL;g_free(t);g_free(k);
     int rc=cb_js_call(d->js,"__cubeDispatch",args,&result),cancel=!rc&&result&&!strcmp(result,"false");g_free(args);free(result);cb_js_jobs(d->js);return cancel;
 }
@@ -396,13 +492,35 @@ static void normalize_document(struct cb_page *p){
     if(!body||!head)return;
     for(struct node *c=html->first,*next;c;c=next){next=c->next;if(c==head||c==body)continue;append(cb_engine_in_words("title style meta link",c->tag)?head:body,c,NULL);}p->has_body=1;
 }
-struct cb_dom *cb_dom_new(struct cb_page *page,int socket,const char *storage,int allow_eval){
-    if(!page||!page->script_count)return NULL;
-    struct cb_dom *d=g_new0(struct cb_dom,1);d->page=page;d->socket=socket;d->last_state=-1;d->created=now();d->geometry_dirty=d->images_pending=1;normalize_document(page);refresh_controls(d);
+/* With scripting active, <noscript> content must not render. */
+static void hide_noscript(struct node *n,int depth){
+    if(!n||depth>256)return;
+    if(cb_engine_tag_is(n,"noscript")){n->hidden=1;return;}
+    for(struct node *c=n->first;c;c=c->next)hide_noscript(c,depth+1);
+}
+static struct cb_dom *dom_create(struct cb_page *page,int socket,const char *storage,int allow_eval,int force){
+    if(!page||(!force&&!page->script_count))return NULL;
+    struct cb_dom *d=g_new0(struct cb_dom,1);d->page=page;d->socket=socket;d->last_state=-1;d->created=now();d->geometry_dirty=d->images_pending=1;normalize_document(page);hide_noscript(page->root,0);refresh_controls(d);
     d->js=cb_js_new((struct cb_js_host){d,host,log_message},allow_eval);if(!d->js){g_free(d);return NULL;}
+    cb_js_configure(d->js,(size_t)(page->js_memory_mb>0?page->js_memory_mb:32)*1024u*1024u,
+        (page->js_turn_ms>0?page->js_turn_ms:100)/1000.0,(page->js_total_ms>0?page->js_total_ms:2000)/1000.0);
     if(cb_js_eval(d->js,cb_web_bootstrap,strlen(cb_web_bootstrap),"<web APIs>",NULL)||cb_js_call(d->js,"__cubeInit",storage?storage:"[{},{}]",NULL)){cb_dom_free(d);return NULL;}
     if(page->script_overflow)log_message(d,1,"Script count limit exceeded (64 executable scripts per document)");
     cb_dom_resource(d);return d;
+}
+struct cb_dom *cb_dom_new(struct cb_page *page,int socket,const char *storage,int allow_eval){return dom_create(page,socket,storage,allow_eval,0);}
+struct cb_dom *cb_dom_new_forced(struct cb_page *page,int socket,const char *storage,int allow_eval){return dom_create(page,socket,storage,allow_eval,1);}
+void cb_dom_eval_repl(struct cb_dom *d,const char *source){
+    if(!d||!source||!*source)return;
+    if(cb_js_failed(d->js)){log_message(d,2,"JavaScript runtime budget exhausted for this document");return;}
+    char *result=NULL;
+    if(!cb_js_eval(d->js,source,strlen(source),"<console>",&result)){
+        char line[2048];snprintf(line,sizeof line,"<= %.2040s",result?result:"undefined");
+        log_message(d,0,line);
+        free(result);
+    }
+    cb_js_jobs(d->js);
+    if(d->dirty){emit(d,CB_WEB_DIRTY,0,0,NULL,-1);d->dirty=0;}
 }
 void cb_dom_free(struct cb_dom *d){if(d){cb_js_free(d->js);g_free(d);}}
 int cb_dom_viewport(struct cb_dom *d,double scroll){
@@ -434,8 +552,8 @@ void cb_dom_resource(struct cb_dom *d){
         struct page_script *s=&d->page->scripts[i];if(s->done||!!s->defer!=deferred)continue;
         if(s->error){s->done=1;log_message(d,1,s->error);continue;}
         const char *source=s->source,*url=d->page->base;
-        if(s->resource!=SIZE_MAX){struct resource *r=&d->page->resources[s->resource];url=r->url;if(!cb_policy_allows(d->page->policy,d->page->base,url,CB_POLICY_SCRIPT,0)){s->done=1;continue;}if(r->failed){s->done=1;continue;}if(!r->loaded)return;source=r->css;}
-        else if(cb_engine_remote_url(url)?!cb_policy_allows(d->page->policy,d->page->base,url,CB_POLICY_SCRIPT,1):!g_str_has_prefix(url,"file:///")){s->done=1;continue;}
+        if(s->resource!=SIZE_MAX){struct resource *r=&d->page->resources[s->resource];url=r->url;if(d->page->csp_enabled&&!cb_policy_allows(d->page->policy,d->page->base,url,CB_POLICY_SCRIPT,0)){s->done=1;continue;}if(r->failed){s->done=1;continue;}if(!r->loaded)return;source=r->css;}
+        else if(cb_engine_remote_url(url)?(d->page->csp_enabled&&!cb_policy_allows(d->page->policy,d->page->base,url,CB_POLICY_SCRIPT,1)):!g_str_has_prefix(url,"file:///")){s->done=1;continue;}
         s->done=1;d->current_script=s->node->uid;if(source)cb_js_eval(d->js,source,strlen(source),url,NULL);d->current_script=0;cb_js_jobs(d->js);if(cb_js_failed(d->js))return;
     }
     d->loaded=1;cb_js_call(d->js,"__cubeLoaded","[]",NULL);cb_js_jobs(d->js);d->dirty=1;

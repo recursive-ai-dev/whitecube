@@ -323,6 +323,16 @@ printf -- '\n--- 11. OpenURI allowlist ---\n'
 : > "$WC_MOCK_BROWSER_LOG"
 OUT=$("$PROBE" --method OpenURI --uri "https://example.org/a?b=c%20d" --wait-ms 8000 2>&1)
 has "https OpenURI -> Response 0" "RESPONSE 0" "$OUT"
+# OpenURI replies as soon as the browser is spawned; the browser logs its
+# argv asynchronously. Poll the log instead of racing it.
+i=0
+while [ $i -lt 200 ]; do
+    if grep -q 'ARG https://example.org/a?b=c%20d' "$WC_MOCK_BROWSER_LOG" 2>/dev/null; then
+        break
+    fi
+    i=$((i + 1))
+    sleep 0.05
+done
 has "browser got the URI verbatim as argv[1]" "ARG https://example.org/a?b=c%20d" "$(cat "$WC_MOCK_BROWSER_LOG")"
 N=$(grep -c '^ARG ' "$WC_MOCK_BROWSER_LOG")
 is  "browser argv has exactly 1 positional arg (no shell)" "1" "$N"

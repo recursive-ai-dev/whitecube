@@ -72,10 +72,6 @@ def bits_per_byte(loss):
     return loss / math.log(2) if finite_number(loss) else None
 
 
-def perplexity(loss):
-    return math.exp(min(loss, 700)) if finite_number(loss) else None
-
-
 def checkpoint_label(kind):
     match = re.match(r'^step(\d+)$', kind or '')
     return f'Step {int(match.group(1)):,}' if match else str(kind).capitalize()
@@ -442,14 +438,6 @@ class Trainer:
 
     def disk_usage(self, run_id):
         return directory_size(self.find_run(run_id)['directory'])
-
-    def throughput(self, size, device):
-        """Median tokens/second of earlier runs with this model size and device."""
-        rates = sorted(rate for run in self.list_runs()
-                       if run['size'] == size and run['meta'].get('device') == device
-                       for rate in [read_json(Path(run['directory']) / 'progress.json').get('tokens_per_second')]
-                       if finite_number(rate) and rate > 0)
-        return rates[len(rates) // 2] if rates else None
 
     def save_preview(self, run_id, record):
         run = self.find_run(run_id)

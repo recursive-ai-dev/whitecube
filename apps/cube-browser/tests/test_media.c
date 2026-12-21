@@ -5,7 +5,7 @@
 #include <string.h>
 
 int main(void){
-    struct cb_media_env e={800,600,0,0,1};
+    struct cb_media_env e={800,600,0,0,1,0};
     const char *matches[]={NULL,"","  ","all","screen","SCREEN","only screen",
         "not print","not unknown","(width:800px)","(min-width:800px)","(max-width:800px)",
         "screen and (min-width:50em) and (max-height:37.5rem)","(min-height:6e2px)",
@@ -34,6 +34,10 @@ int main(void){
     }
     assert(cb_media_matches("(hover:hover) and (pointer:fine) and (prefers-color-scheme:light)",&e));
     assert(!cb_media_matches("(pointer:coarse), (hover:none), (prefers-color-scheme:dark)",&e));
+    e.dark_scheme=1;
+    assert(cb_media_matches("(prefers-color-scheme:dark)",&e));
+    assert(!cb_media_matches("(prefers-color-scheme:light)",&e));
+    e.dark_scheme=0;
     assert(cb_media_matches("(resolution:96dpi) and (resolution:1dppx)",&e));
     assert(!cb_media_matches("not (hover:coarse), not (pointer:dark), (resolution:0x1p0dppx)",&e));
     e.resolution=2;assert(cb_media_matches("(min-resolution:192dpi) and (max-resolution:2dppx)",&e));

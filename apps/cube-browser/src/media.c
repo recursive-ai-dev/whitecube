@@ -72,12 +72,17 @@ static enum truth feature(struct parser *p,const char *start,const char *end){
     }
     if(compare)return UNKNOWN;
     if(!strcmp(name,"hover")||!strcmp(name,"any-hover")||!strcmp(name,"pointer")||!strcmp(name,"any-pointer")||!strcmp(name,"prefers-color-scheme")){
-        const char *positive=strstr(name,"hover")?"hover":strstr(name,"pointer")?"fine":"light";
-        if(!value)return !strcmp(name,"prefers-color-scheme")?NO:YES;
+        if(!strcmp(name,"prefers-color-scheme")){
+            if(!value)return YES;
+            if(!g_ascii_strcasecmp(value,"dark"))return p->env->dark_scheme?YES:NO;
+            if(!g_ascii_strcasecmp(value,"light"))return p->env->dark_scheme?NO:YES;
+            return UNKNOWN;
+        }
+        const char *positive=strstr(name,"hover")?"hover":"fine";
+        if(!value)return YES;
         if(!g_ascii_strcasecmp(value,positive))return YES;
         if(strstr(name,"hover")&&!g_ascii_strcasecmp(value,"none"))return NO;
         if(strstr(name,"pointer")&&(!g_ascii_strcasecmp(value,"none")||!g_ascii_strcasecmp(value,"coarse")))return NO;
-        if(!strcmp(name,"prefers-color-scheme")&&!g_ascii_strcasecmp(value,"dark"))return NO;
         return UNKNOWN;
     }
     if(!strcmp(name,"orientation")){

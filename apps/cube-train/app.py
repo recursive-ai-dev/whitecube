@@ -150,13 +150,16 @@ def format_bytes(value):
         value /= 1024
 
 
-def plan_estimate(steps, batch, accumulation, corpus_bytes=None, val_fraction=.05, tokens_per_second=None):
+def plan_estimate(steps, batch, accumulation, corpus_bytes=None, val_fraction=.05, tokens_per_second=None, prepared=False):
     """Describe the token budget, corpus passes and, from past runs, duration."""
     tokens = steps * batch * accumulation * 256
     parts = [f'{tokens:,} training tokens']
     if finite_number(corpus_bytes) and corpus_bytes > 0:
-        # Byte-level tokens: roughly one per source byte, less the validation share.
-        parts.append(f'about {tokens / max(1, corpus_bytes * (1 - val_fraction)):.2f} passes over the corpus')
+        # Byte-level tokens: roughly one per source byte. Raw corpora still lose
+        # the validation share at preparation time; a prepared folder reports
+        # its training tokens directly, so do not discount it a second time.
+        usable = corpus_bytes if prepared else corpus_bytes * (1 - val_fraction)
+        parts.append(f'about {tokens / max(1, usable):.2f} passes over the corpus')
     if finite_number(tokens_per_second) and tokens_per_second > 0:
         parts.append(f'about {format_duration(tokens / tokens_per_second)} at earlier speed')
     return ' · '.join(parts)
@@ -213,14 +216,10 @@ def comparison_summary(report):
     return f'{count} comparable runs' + (f' · Lowest validation loss: {best["name"]}' if best else '')
 
 
-def comparison_rows(report):
-    fields = ('id', 'name', 'model_size', 'device', 'status', 'step', 'parameters', 'val_loss',
-              'bits_per_byte', 'tokens_per_second', 'training_seconds', 'corpus_fingerprint')
-    return [{key: run.get(key) for key in fields} for run in report.get('runs', [])]
-
-
 def write_export(path, text):
     path = Path(path)
+    # A chooser or typed destination may name a folder that does not exist yet.
+    path.parent.mkdir(parents=True, exist_ok=True)
     descriptor, staging = tempfile.mkstemp(prefix=f'.{path.name}-', dir=path.parent)
     try:
         with os.fdopen(descriptor, 'w', encoding='utf-8', newline='') as handle:
@@ -239,19 +238,6 @@ def sparkline_points(metrics, limit=48):
         return points
     stride = len(points) / limit
     return [points[min(len(points) - 1, int(index * stride))] for index in range(limit)] + [points[-1]]
-
-
-def spark_metrics(path, limit=64_000):
-    """Recent loss records for a row sparkline; a shorter tail than the chart reads."""
-    result = []
-    for line in engine.tail_text(path, limit).splitlines():
-        try:
-            item = engine.strict_json(line)
-        except (ValueError, TypeError, RecursionError):
-            continue
-        if isinstance(item, dict):
-            result.append(item)
-    return result
 
 
 def loss_text(loss):
@@ -448,6 +434,7 @@ class TrainerWindow(Adw.ApplicationWindow):
         self.stop_requested = False
         self.throughput_cache = {}
         self.corpus_bytes = None
+        self.corpus_prepared = False
         self.chart_hover = None
         self.chart_geometry = None
         self.preview_result = None
@@ -1335,6 +1322,7 @@ class TrainerWindow(Adw.ApplicationWindow):
     def dataset_changed(self, *_):
         self.inspect_request += 1
         self.corpus_bytes = None
+        self.corpus_prepared = False
         if hasattr(self, 'corpus_selection'):
             self.corpus_selection.set_sensitive(True)
         if 'max_tokens' in self.form:
@@ -1396,7 +1384,10 @@ class TrainerWindow(Adw.ApplicationWindow):
                 self.dataset_info.set_text('; '.join(info['errors']) if info['errors'] else
                     f'Prepared corpus · {corpus.get("train_tokens", 0):,} training + {corpus.get("val_tokens", 0):,} validation tokens · '
                     f'{format_bytes(info["bytes"])}. Saved selection and splits will be reused and verified.')
+                # total_tokens counts train + val; the split is already made, so
+                # the plan estimate must not subtract the validation share again.
                 self.corpus_bytes = corpus.get('total_tokens')
+                self.corpus_prepared = True
                 self.update_batch_summary()
                 return False
             formats = ', '.join(f'{count} {suffix.lstrip(".").upper()}' for suffix, count in sorted(info['formats'].items()))
@@ -1405,6 +1396,7 @@ class TrainerWindow(Adw.ApplicationWindow):
                                        f'{len(info["empty_files"])} empty files. Full schema checks run before training.'
                                        + (' Parquet files are compressed, so pass estimates are approximate.' if '.parquet' in info['formats'] else ''))
             self.corpus_bytes = info['bytes'] if info['files'] else None
+            self.corpus_prepared = False
             self.update_batch_summary()
             if hasattr(self, 'probe_corpus_fields'):
                 self.probe_corpus_fields(info, request)
@@ -1436,7 +1428,8 @@ class TrainerWindow(Adw.ApplicationWindow):
         self.throughput_cache[size, device] = rates[len(rates) // 2] if rates else None
         self.plan_label.set_text('Plan: ' + plan_estimate(int(self.form['steps'].get_value()), batch, accumulation,
                                                           self.corpus_bytes, self.form['val_fraction'].get_value(),
-                                                          self.throughput_cache[size, device]))
+                                                          self.throughput_cache[size, device],
+                                                          prepared=getattr(self, 'corpus_prepared', False)))
 
     def apply_plan_preset(self):
         steps = PLAN_PRESETS[self.plan_preset.get_selected()][1]
@@ -2716,10 +2709,10 @@ class TrainerWindow(Adw.ApplicationWindow):
         run = self.current_run()
         if not run or not (kind or run['best'] or run['latest']):
             return
+        # Prefer Best, then Latest. The Preview tab's Best/Latest choice must
+        # not change what a run-level export silently writes.
         if not kind:
             kind = 'best' if run['best'] else 'latest'
-            if self.sample_kind.get_selected() == 1 and run['latest']:
-                kind = 'latest'
         chooser = Gtk.FileChooserNative(title=f'Export {engine.checkpoint_label(kind)} weights to a new folder', transient_for=self,
                                         action=Gtk.FileChooserAction.SAVE, accept_label='Export', cancel_label='Cancel')
         chooser.set_current_name(f'{run["id"]}-{kind}-safetensors')

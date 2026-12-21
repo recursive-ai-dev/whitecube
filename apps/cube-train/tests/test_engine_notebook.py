@@ -292,11 +292,9 @@ class EngineNotebookTests(unittest.TestCase):
         self.assertEqual(self.trainer.preferences()['recent_datasets'], [])
         self.assertNotIn('recent_datasets', engine.Trainer.defaults())
 
-    def test_bits_per_byte_perplexity_and_repair_hint(self):
+    def test_bits_per_byte_and_repair_hint(self):
         self.assertAlmostEqual(engine.bits_per_byte(1.3862943611198906), 2.0)
-        self.assertAlmostEqual(engine.perplexity(0), 1.0)
         self.assertIsNone(engine.bits_per_byte(float('nan')))
-        self.assertIsNotNone(engine.perplexity(10_000))
         self.assertEqual(engine.repair_hint("ModuleNotFoundError: No module named 'sympy.core.cache'", '/env/bin/python'),
                          '/env/bin/python -m pip install --force-reinstall sympy')
         self.assertEqual(engine.repair_hint('RuntimeError: CUDA error', '/p'), '')

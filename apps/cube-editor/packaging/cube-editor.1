@@ -1,4 +1,4 @@
-.TH CUBE-EDITOR 1 "November 2026" "Cube Editor 0.6.0" "User Commands"
+.TH CUBE-EDITOR 1 "November 2026" "Cube Editor 0.7.0" "User Commands"
 .SH NAME
 cube-editor-studio, cube-editor-cli \- customize and rebuild Linux live images
 .SH SYNOPSIS
@@ -34,6 +34,9 @@ Check workstation dependencies, GTK/libadwaita runtime, virtualization/UEFI read
 .B qemu-command \fIproject\fP \fI[--memory MB]\fP \fI[--uefi]\fP \fI[--disk PATH]\fP \fI[--installed]\fP \fI[--iso PATH]\fP
 Preview the QEMU test argv and shell command for a built ISO or installer disk without launching a VM.
 .TP
+.B guest-info \fIproject\fP \fI[--packages]\fP
+Inspect the extracted guest OS name, kernel versions, detected installer and package count (or full package inventory with \fB--packages\fP) as JSON without root privileges.
+.TP
 .B presets
 List built-in customization recipe presets as JSON.
 .TP
@@ -42,9 +45,10 @@ List valid recent project directories and metadata as JSON.
 .SH EXAMPLES
 .nf
 cube-editor-studio /path/to/project
-cube-editor --cli --version
+cube-editor-studio --cli --version
 cube-editor-cli dependencies
 cube-editor-cli inspect /path/to/source.iso
+cube-editor-cli guest-info /path/to/project
 cube-editor-cli plan /path/to/project build
 cube-editor-cli qemu-command /path/to/project --uefi --memory 4096
 .fi

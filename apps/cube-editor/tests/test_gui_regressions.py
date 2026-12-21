@@ -426,6 +426,53 @@ class GuiRegressions(unittest.TestCase):
         self.assertTrue(self.window.copy_sha_button.get_sensitive())
         self.window.copy_release_sha()
 
+    def test_standalone_mode_uses_neutral_defaults_without_auto_discovering_whitecube_deb(self):
+        out = self.path / 'home/Projects/whitecube/packaging/out'
+        out.mkdir(parents=True)
+        (out / 'whitecube-desktop_0.14.0_amd64.deb').write_bytes(b'placeholder')
+        with mock.patch.dict(os.environ, {'CUBE_EDITOR_STANDALONE': '1'}):
+            standalone_win = app.EditorWindow(self.application)
+            try:
+                self.assertEqual(standalone_win.get_title(), 'Cube Editor Studio')
+                self.assertEqual(standalone_win.entries['name'].get_text(), 'My Cube')
+                self.assertEqual(standalone_win.entries['volume_id'].get_text(), 'CUBE_EDITOR')
+                self.assertEqual(standalone_win.entries['output_name'].get_text(), 'my-cube.iso')
+                self.assertEqual(standalone_win.entries['desktop_deb'].get_text(), '')
+            finally:
+                standalone_win.destroy()
+                self.pump()
+
+    def test_log_tags_stay_high_contrast_and_ignore_package_name_substrings(self):
+        self.assertFalse(self.window.is_log_error('Unpacking libgpg-error0:amd64 (1.51-1) ...'))
+        self.assertFalse(self.window.is_log_error('Setting up liberror-perl ...'))
+        self.assertTrue(self.window.is_log_error('fixture error: failure'))
+        self.assertTrue(self.window.is_log_error('xorriso exited with status 1'))
+        self.assertEqual(self.window._log_tag_for_line('[12:00:00] $ xorriso -indev a.iso'), 'cmd')
+        for scheme in ('light', 'dark'):
+            self.application.apply_theme(scheme)
+            self.window._ensure_log_tags()
+            table = self.window.log_view.get_buffer().get_tag_table()
+            self.assertEqual(table.lookup('cmd').get_property('foreground_rgba').to_string(), 'rgb(144,202,249)')
+            self.assertEqual(table.lookup('ok').get_property('foreground_rgba').to_string(), 'rgb(129,199,132)')
+            self.assertEqual(table.lookup('err').get_property('foreground_rgba').to_string(), 'rgb(255,138,128)')
+        self.application.apply_theme('light')
+
+    def test_qualified_package_overlap_and_copy_qemu_command(self):
+        self.window.entries['install_packages'].set_text('curl:amd64')
+        self.window.entries['remove_packages'].set_text('curl')
+        errors = self.window.validate_fields()
+        self.assertIn('_recipe', errors)
+        self.assertTrue(self.window.package_hint.get_visible())
+        self.assertIn('curl', self.window.package_hint.get_text())
+        self.window.entries['remove_packages'].set_text('')
+        release, _ = self.release_fixture()
+        with mock.patch('app.shutil.which', return_value='/usr/bin/qemu-system-x86_64'), \
+             mock.patch('engine.shutil.which', return_value='/usr/bin/qemu-system-x86_64'):
+            self.window.refresh_buttons()
+            self.assertTrue(self.window.copy_qemu_button.get_sensitive())
+            self.window.copy_qemu_command()
+            self.assertTrue(any('QEMU command:' in line and str(release) in line for line in self.window.log_lines))
+
 
 def iter_children(container):
     child = container.get_first_child()

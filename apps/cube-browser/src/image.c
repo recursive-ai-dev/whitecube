@@ -279,6 +279,227 @@ static cairo_surface_t *decode_webp(const unsigned char *data,size_t length,char
     premultiply_rgba(surface,(uint32_t)features.width,(uint32_t)features.height);return surface;
 }
 
+static cairo_surface_t *decode_gif(const unsigned char *data, size_t length,
+                                   char *error, size_t error_size)
+{
+    if (length < 14 || (memcmp(data, "GIF87a", 6) && memcmp(data, "GIF89a", 6))) {
+        image_error(error, error_size, "Malformed GIF header");
+        return NULL;
+    }
+    uint32_t screen_w = (uint32_t)data[6] | ((uint32_t)data[7] << 8);
+    uint32_t screen_h = (uint32_t)data[8] | ((uint32_t)data[9] << 8);
+    if (!valid_size(screen_w, screen_h)) {
+        image_error(error, error_size, "GIF dimensions exceed the decoding budget");
+        return NULL;
+    }
+    unsigned char gpacked = data[10];
+    size_t pos = 13;
+    const unsigned char *gct = NULL;
+    size_t gct_entries = 0;
+    if (gpacked & 0x80) {
+        gct_entries = (size_t)1u << ((gpacked & 7u) + 1u);
+        if (pos + gct_entries * 3 > length) {
+            image_error(error, error_size, "Truncated GIF global color table");
+            return NULL;
+        }
+        gct = data + pos;
+        pos += gct_entries * 3;
+    }
+    bool has_trans = false;
+    unsigned char trans_idx = 0;
+    while (pos < length) {
+        unsigned char intro = data[pos++];
+        if (intro == 0x21) { /* Extension */
+            if (pos >= length) break;
+            unsigned char label = data[pos++];
+            if (label == 0xF9 && pos + 5 <= length && data[pos] >= 4) {
+                unsigned char gce_flags = data[pos + 1];
+                has_trans = (gce_flags & 1u) != 0;
+                trans_idx = data[pos + 4];
+            }
+            while (pos < length) {
+                unsigned char sub = data[pos++];
+                if (!sub) break;
+                if (sub > length - pos) {
+                    image_error(error, error_size, "Truncated GIF extension");
+                    return NULL;
+                }
+                pos += sub;
+            }
+            continue;
+        }
+        if (intro == 0x3B) break; /* Trailer */
+        if (intro != 0x2C) {
+            image_error(error, error_size, "Malformed GIF block");
+            return NULL;
+        }
+        if (pos + 9 > length) {
+            image_error(error, error_size, "Truncated GIF image descriptor");
+            return NULL;
+        }
+        uint32_t ix = (uint32_t)data[pos] | ((uint32_t)data[pos + 1] << 8);
+        uint32_t iy = (uint32_t)data[pos + 2] | ((uint32_t)data[pos + 3] << 8);
+        uint32_t iw = (uint32_t)data[pos + 4] | ((uint32_t)data[pos + 5] << 8);
+        uint32_t ih = (uint32_t)data[pos + 6] | ((uint32_t)data[pos + 7] << 8);
+        unsigned char ipacked = data[pos + 8];
+        pos += 9;
+        if (!iw || !ih || ix + iw > screen_w || iy + ih > screen_h) {
+            image_error(error, error_size, "Invalid GIF frame bounds");
+            return NULL;
+        }
+        const unsigned char *pal = gct;
+        size_t pal_entries = gct_entries;
+        if (ipacked & 0x80) {
+            pal_entries = (size_t)1u << ((ipacked & 7u) + 1u);
+            if (pos + pal_entries * 3 > length) {
+                image_error(error, error_size, "Truncated GIF local color table");
+                return NULL;
+            }
+            pal = data + pos;
+            pos += pal_entries * 3;
+        }
+        if (!pal || !pal_entries || pos >= length) {
+            image_error(error, error_size, "Missing GIF palette or LZW header");
+            return NULL;
+        }
+        unsigned min_code = data[pos++];
+        if (min_code < 2 || min_code > 8) {
+            image_error(error, error_size, "Invalid GIF LZW minimum code size");
+            return NULL;
+        }
+        /* Concatenate LZW sub-blocks. */
+        size_t stream_len = 0, scan = pos;
+        while (scan < length) {
+            unsigned char sub = data[scan++];
+            if (!sub) break;
+            if (sub > length - scan) {
+                image_error(error, error_size, "Truncated GIF LZW data");
+                return NULL;
+            }
+            stream_len += sub;
+            scan += sub;
+        }
+        unsigned char *stream = malloc(stream_len + 4);
+        if (!stream) {
+            image_error(error, error_size, "Cannot allocate GIF LZW buffer");
+            return NULL;
+        }
+        size_t copied = 0;
+        while (pos < length) {
+            unsigned char sub = data[pos++];
+            if (!sub) break;
+            memcpy(stream + copied, data + pos, sub);
+            copied += sub;
+            pos += sub;
+        }
+        memset(stream + copied, 0, 4);
+
+        size_t total_pixels = (size_t)iw * ih;
+        unsigned char *indices = malloc(total_pixels);
+        if (!indices) {
+            free(stream);
+            image_error(error, error_size, "Cannot allocate GIF pixel buffer");
+            return NULL;
+        }
+        uint16_t prefix[4096];
+        unsigned char suffix[4096], stack[4096];
+        unsigned clear_code = 1u << min_code;
+        unsigned eoi_code = clear_code + 1u;
+        unsigned code_size = min_code + 1u;
+        unsigned next_code = eoi_code + 1u;
+        unsigned prev_code = UINT32_MAX;
+        unsigned char first_char = 0;
+        for (unsigned i = 0; i < clear_code; i++) { prefix[i] = 0; suffix[i] = (unsigned char)i; }
+
+        size_t bit_pos = 0, total_bits = stream_len * 8, out_pos = 0;
+        bool ok = true;
+        while (out_pos < total_pixels && bit_pos + code_size <= total_bits) {
+            size_t byte_at = bit_pos >> 3;
+            uint32_t bits = (uint32_t)stream[byte_at] |
+                            ((uint32_t)stream[byte_at + 1] << 8) |
+                            ((uint32_t)stream[byte_at + 2] << 16);
+            unsigned code = (bits >> (bit_pos & 7u)) & ((1u << code_size) - 1u);
+            bit_pos += code_size;
+            if (code == clear_code) {
+                code_size = min_code + 1u;
+                next_code = eoi_code + 1u;
+                prev_code = UINT32_MAX;
+                continue;
+            }
+            if (code == eoi_code) break;
+            if (code > next_code || code >= 4096) { ok = false; break; }
+            unsigned stack_top = 0, cur = code;
+            if (cur == next_code) {
+                if (prev_code == UINT32_MAX) { ok = false; break; }
+                stack[stack_top++] = first_char;
+                cur = prev_code;
+            }
+            while (cur >= clear_code) {
+                if (stack_top >= 4096 || cur >= 4096) { ok = false; break; }
+                stack[stack_top++] = suffix[cur];
+                cur = prefix[cur];
+            }
+            if (!ok || stack_top >= 4096) { ok = false; break; }
+            first_char = suffix[cur];
+            stack[stack_top++] = first_char;
+            while (stack_top && out_pos < total_pixels)
+                indices[out_pos++] = stack[--stack_top];
+            if (prev_code != UINT32_MAX && next_code < 4096) {
+                prefix[next_code] = (uint16_t)prev_code;
+                suffix[next_code] = first_char;
+                next_code++;
+                if (next_code == (1u << code_size) && code_size < 12) code_size++;
+            }
+            prev_code = code;
+        }
+        free(stream);
+        if (!ok || out_pos == 0) {
+            free(indices);
+            image_error(error, error_size, "Malformed GIF LZW stream");
+            return NULL;
+        }
+        while (out_pos < total_pixels) indices[out_pos++] = 0;
+
+        cairo_surface_t *surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, (int)screen_w, (int)screen_h);
+        if (cairo_surface_status(surface) != CAIRO_STATUS_SUCCESS) {
+            free(indices);
+            cairo_surface_destroy(surface);
+            image_error(error, error_size, "Cannot allocate the GIF image surface");
+            return NULL;
+        }
+        unsigned char *pixels = cairo_image_surface_get_data(surface);
+        int stride = cairo_image_surface_get_stride(surface);
+        memset(pixels, 0, (size_t)stride * screen_h);
+
+        static const uint32_t interlace_start[4] = {0, 4, 2, 1};
+        static const uint32_t interlace_step[4] = {8, 8, 4, 2};
+        bool interlaced = (ipacked & 0x40) != 0;
+        size_t src_row = 0;
+        for (int pass = 0; pass < (interlaced ? 4 : 1); pass++) {
+            uint32_t y_start = interlaced ? interlace_start[pass] : 0;
+            uint32_t y_step = interlaced ? interlace_step[pass] : 1;
+            for (uint32_t y = y_start; y < ih && src_row < ih; y += y_step, src_row++) {
+                uint32_t dy = iy + y;
+                for (uint32_t x = 0; x < iw; x++) {
+                    unsigned char idx = indices[src_row * iw + x];
+                    if (has_trans && idx == trans_idx) continue;
+                    uint32_t color = UINT32_C(0xff000000);
+                    if (idx < pal_entries) {
+                        const unsigned char *rgb = pal + (size_t)idx * 3;
+                        color |= ((uint32_t)rgb[0] << 16) | ((uint32_t)rgb[1] << 8) | rgb[2];
+                    }
+                    memcpy(pixels + (size_t)dy * stride + (size_t)(ix + x) * 4, &color, sizeof(color));
+                }
+            }
+        }
+        free(indices);
+        cairo_surface_mark_dirty(surface);
+        return surface;
+    }
+    image_error(error, error_size, "GIF contains no image frames");
+    return NULL;
+}
+
 cairo_surface_t *cb_image_decode(const void *data, size_t length, const char *mime,
                                   char *error, size_t error_size)
 {
@@ -290,7 +511,8 @@ cairo_surface_t *cb_image_decode(const void *data, size_t length, const char *mi
     if (mime && !strcmp(mime, "image/png")) return decode_png(data, length, error, error_size);
     if (mime && !strcmp(mime, "image/jpeg")) return decode_jpeg(data, length, error, error_size);
     if (mime && !strcmp(mime, "image/webp")) return decode_webp(data, length, error, error_size);
+    if (mime && !strcmp(mime, "image/gif")) return decode_gif(data, length, error, error_size);
     if (mime && !strcmp(mime, "image/svg+xml")) return cb_svg_decode(data, length, error, error_size);
-    image_error(error, error_size, "Only PNG, JPEG, static WebP and static SVG are supported");
+    image_error(error, error_size, "Only PNG, JPEG, GIF, static WebP and static SVG are supported");
     return NULL;
 }

@@ -4,6 +4,8 @@
 #include "ipc.h"
 struct cb_dom;
 struct cb_dom *cb_dom_new(struct cb_page *page,int socket,const char *storage,int allow_eval);
+struct cb_dom *cb_dom_new_forced(struct cb_page *page,int socket,const char *storage,int allow_eval);
+void cb_dom_eval_repl(struct cb_dom *dom,const char *source);
 void cb_dom_free(struct cb_dom *dom);
 void cb_dom_tick(struct cb_dom *dom);
 void cb_dom_resource(struct cb_dom *dom);

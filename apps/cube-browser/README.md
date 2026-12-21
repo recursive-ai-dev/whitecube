@@ -85,48 +85,62 @@ also intended for this machine, rather than as a portable binary distribution.
 
 ## What works
 
-- Native windows, address/search bar, clipboard, desktop tabs, back/forward,
-  reload/stop, keyboard navigation, scrolling, zoom, find, anchors, local history
-  and persistent bookmarks.
-- Bounded HTML recovery, selectors, cascade, CSS variables, responsive media,
-  block/inline/flex, equal-column grids, tables, positioned blocks and clipping.
-- External CSS and PNG/JPEG/static SVG images, loaded through isolated workers.
-  Image URLs and local image files also open directly; bounded `data:` images
-  render inline, subject to image settings and Content Security Policy.
-- GET/POST forms, editable masked passwords, cookie sessions, origin storage,
-  conditional HTTP cache, private windows and data clearing.
-- Classic/deferred scripts, DOM text/tree/attribute changes, events and cancelled
-  defaults, bounded HTML fragment insertion, promises, timers, text/JSON fetch
-  and localStorage/sessionStorage.
-- Navigator metadata, media queries, scroll/resize events and viewport visibility
-  observers, with script-assigned image downloads for lazy-loading galleries.
-- Categorized native settings with editable preferences, persistent per-site script
-  choices, console/network diagnostics
-  and downloads with progress and cancellation.
-- Whitecube scaling, strong contrast and reduced-motion preferences; headless PNG
-  and text export using the same browser workers.
+- **In-window multi-tab browsing** (`Ctrl+T`/`Ctrl+W`/`Ctrl+Shift+T`/`Ctrl+Tab`/`Ctrl+1..9`),
+  native Wayland windows, address/search bar with **live autocomplete** (bookmarks, history,
+  built-in pages), optional **bookmarks bar** (`Ctrl+Shift+O`), **right-click context menu**,
+  **pointer hover URL preview** with dynamic cursors, **View Page Source** (`Ctrl+U` / `view-source:`),
+  **Reader Mode** (`Ctrl+Alt+R`), **Print to PDF** (`Ctrl+P` / `--pdf`), dark/light browser chrome,
+  back/forward, reload/stop, keyboard navigation, scrolling, zoom, find next/previous with match counts,
+  anchors, local history, and persistent bookmarks.
+- **Full `about:config` preference editor** (also `cube:config` and CLI `--list-prefs` / `--get-pref` /
+  `--set-pref` / `--reset-pref`): search, category filter, modified-only filter, inline typed editing,
+  one-click reset, and **arbitrary custom user preferences** across 60+ live-wired `browser.*`,
+  `network.*`, `javascript.*`, `content.*`, `layout.*`, `privacy.*`, `security.*`, and `devtools.*` keys.
+- Bounded HTML recovery, selectors (`:nth-child(An+B)`, `:first-of-type`, `:last-of-type`, `:empty`),
+  cascade, CSS variables, `hsl()`/`hsla()`, `calc()`/`min()`/`max()`/`clamp()`, `vw`/`vh`/`pt`/`ch`,
+  `border-radius`, individual border sides, `opacity`, `visibility`, `z-index`, `position: fixed|sticky`,
+  `text-transform`, `letter-spacing`, `<details>`/`<summary>`, `<ol>` numbering, responsive media
+  (including `prefers-color-scheme: dark|light`), block/inline/flex (including reverse directions),
+  mixed-track CSS Grid, tables, positioned blocks, and clipping.
+- External CSS and **PNG, JPEG, GIF (static/first-frame), static WebP, and external/inline SVG** images
+  loaded through isolated workers, plus `<img srcset>` fallback, direct image viewing, and bounded `data:` images.
+- GET/POST forms, editable masked passwords, cookie sessions (with configurable third-party cookie policy),
+  origin storage, conditional HTTP cache, private windows, and data clearing.
+- Classic/deferred scripts, inline event handlers (`onclick`, etc.), DOM text/tree/attribute changes,
+  events and cancelled defaults, bounded HTML fragment insertion, promises, timers, `fetch()` with
+  `GET`/`POST`/`PUT`/`DELETE`/`PATCH`/`HEAD`, custom headers & bodies, `XMLHttpRequest`, `URL`,
+  `URLSearchParams`, `Headers`, `FormData`, `TextEncoder`/`TextDecoder`, `atob`/`btoa`, `structuredClone`,
+  `crypto.getRandomValues`/`randomUUID`, `MutationObserver`, `ResizeObserver`, `IntersectionObserver`,
+  `DOMParser`, `document.cookie`, `history.pushState`/`replaceState`, and `localStorage`/`sessionStorage`.
+- Categorized native settings (`Ctrl+,`), **interactive DevTools Console JS REPL & Network inspector** (`F12`),
+  downloads with progress, history, optional auto-start, and cancellation (`Ctrl+S`/`Ctrl+J`).
+- Whitecube scaling, strong contrast, and reduced-motion preferences; headless PNG, **PDF**, and text export
+  using the same sandboxed browser workers.
 
-HTTPS uses certificate-verified TLS 1.3; HTTP uses HTTP/1.1, IPv4 and bounded
-redirects. Credential-bearing URLs and HTTPS downgrades are refused. The broker
-checks origins, cookie credentials and the supported CSP directives at each hop.
-Fetch implements a small CORS subset and refuses redirects that change origin.
+HTTPS supports certificate-verified TLS 1.2/1.3 (configurable via `network.tls.min_version`); HTTP uses
+HTTP/1.1 with **gzip/deflate decompression**, configurable redirects/timeouts, optional HTTP/HTTPS `CONNECT`
+proxy (`network.proxy.http`), custom DNS server (`network.dns.nameserver`), DNS TCP retry, custom
+`User-Agent`/`Accept-Language`/`Referer`/`DNT`/`Sec-GPC`. Credential-bearing URLs and HTTPS downgrades are
+refused. The broker checks origins, cookie credentials, CORS, and CSP directives at each hop.
 
 ## Controls
 
 | Keys | Action |
 | --- | --- |
-| Ctrl+L | Select address; enter a URL or search |
-| Ctrl+T / Ctrl+W | New desktop tab / close window |
-| Alt+Left / Alt+Right | Back / forward |
+| Ctrl+L / Ctrl+K / F6 | Select address; enter a URL or search (with autocomplete) |
+| Ctrl+T / Ctrl+W / Ctrl+Shift+T | New tab / close tab (or window) / reopen closed tab |
+| Ctrl+Tab / Ctrl+Shift+Tab / Ctrl+1..9 | Switch between open tabs |
+| Ctrl+N / Ctrl+Shift+P | New window / new private window |
+| Alt+Left / Alt+Right / Alt+Home | Back / forward / home |
 | Ctrl+R or F5 | Reload |
 | Ctrl+H | Local history (private windows show only the private history notice) |
-| Ctrl+D / Ctrl+Shift+B | Add/remove current bookmark / open bookmarks |
-| Ctrl+Shift+P | New private window |
-| Ctrl+F, then Enter; F3 | Find and advance |
+| Ctrl+D / Ctrl+Shift+B / Ctrl+Shift+O | Toggle bookmark / open bookmarks / toggle bookmarks bar |
+| Ctrl+F / F3 / Shift+F3 | Find in page (next / previous with match count) |
+| Ctrl+U / Ctrl+Alt+R / Ctrl+P | View page source / toggle Reader Mode / print to PDF |
 | Ctrl+plus / Ctrl+minus / Ctrl+0 | Zoom in / out / reset |
-| Ctrl+comma | Settings; arrows and Enter choose an action |
-| F12 or Ctrl+Shift+J | Console/network diagnostics; Tab switches list |
-| Ctrl+S / Ctrl+J | Download current HTTP(S) URL / show download status |
+| Ctrl+comma / `about:config` | Categorized settings / full `about:config` preference editor |
+| F12 or Ctrl+Shift+J | DevTools JS Console REPL & Network inspector (`Tab` switches) |
+| Ctrl+S / Ctrl+J | Download current HTTP(S) URL / show downloads & history |
 | Tab / Shift+Tab | Next / previous link or control |
 | Enter | Activate link/button or submit a text field |
 | Ctrl+A / Ctrl+C / Ctrl+X / Ctrl+V | Select all / copy / cut / paste in a field |
@@ -159,6 +173,20 @@ save_history=true
 clear_on_exit=false
 https_only=false
 download_directory=
+```
+
+Open `about:config` (or `cube:config`) in the address bar — or choose **Advanced preferences (about:config)**
+in Settings > Advanced — to inspect, search, filter by category or modified state, toggle, edit, reset, or
+create arbitrary custom preferences (`boolean`, `integer`, `float`, or `string`). All built-in preferences
+take effect immediately and persist with owner-only `0600` permissions in `$XDG_CONFIG_HOME/cube-browser/config`
+(preserving backward compatibility with legacy keys). You can also manage preferences from the CLI:
+
+```sh
+build/cube-browser --list-prefs
+build/cube-browser --get-pref network.http.useragent
+build/cube-browser --set-pref browser.ui.theme=dark
+build/cube-browser --set-pref my.custom.key=value
+build/cube-browser --reset-pref browser.ui.theme
 ```
 
 Open Menu, press Ctrl+comma, enter `cube:settings`, or launch with `--settings`.
@@ -212,7 +240,8 @@ output-scale protocols and input-method composition remain unsupported.
 ```sh
 build/cube-browser --check
 build/cube-browser --render cube:home build/home.png 1120x800
-build/cube-browser --render https://example.com build/example.png
+build/cube-browser --render about:config build/config.png 1120x800
+build/cube-browser --pdf https://example.com build/example.pdf
 build/cube-browser --console --dump https://example.com
 ```
 

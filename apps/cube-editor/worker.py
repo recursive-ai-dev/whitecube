@@ -29,7 +29,8 @@ import time
 
 from engine import (Project, CubeError, Cancelled, atomic_json, atomic_text, guest_destination,
                     inspect_iso, package_list, utcnow, validate_recipe, recipe_scripts,
-                    build_resources, storage_preflight, sha256_file, recovery_report)
+                    build_resources, storage_preflight, sha256_file, recovery_report,
+                    read_bounded_json, MAX_JSON_BYTES)
 from kernel import kernel_inventory, refresh_kernel
 
 
@@ -470,7 +471,9 @@ class Worker:
         for name in ('rootfs', 'iso', 'manifest.json'):
             if (point / name).is_symlink() or not (point / name).exists():
                 raise CubeError('Restore point is incomplete or contains an unsafe control path')
-        manifest = json.loads((point / 'manifest.json').read_text())
+        manifest = read_bounded_json(point / 'manifest.json', label='restore-point manifest')
+        if not isinstance(manifest, dict):
+            raise CubeError('Restore-point manifest must be a JSON object')
         validate_recipe(manifest.get('recipe', {}))
         self.check_storage('restore')
         staging = p.directory / '.restore.building'
@@ -512,7 +515,13 @@ class Worker:
         p = self.project
         report = recovery_report(p)
         journal = p.directory / '.guest-environment.json'
-        environment = json.loads(journal.read_text()) if journal.is_file() else {}
+        if journal.exists() or journal.is_symlink():
+            try:
+                environment = read_bounded_json(journal, label='guest environment journal')
+            except CubeError as error:
+                raise CubeError('Guest environment recovery journal is invalid; original backups have been retained') from error
+        else:
+            environment = {}
         if not isinstance(environment, dict) or any(key not in ('etc/resolv.conf', 'usr/sbin/policy-rc.d') or type(value) is not bool
                                                     for key, value in environment.items()):
             raise CubeError('Guest environment recovery journal is invalid; original backups have been retained')
@@ -567,7 +576,11 @@ class Worker:
                 self.quarantine(path)
         whiteouts = p.directory / '.whiteouts.json'
         if whiteouts.exists():
-            for relative in json.loads(whiteouts.read_text()):
+            entries = read_bounded_json(whiteouts, max_bytes=16 * MAX_JSON_BYTES, label='whiteout journal')
+            if not isinstance(entries, list) or any(not isinstance(item, str) or Path(item).is_absolute()
+                    or '..' in Path(item).parts or item in ('', '.') for item in entries):
+                raise CubeError('The interrupted whiteout journal contains an invalid entry')
+            for relative in entries:
                 path = guest_destination(p.rootfs, '/' + relative)
                 if path.exists():
                     info = path.lstat()
@@ -1002,7 +1015,7 @@ class Worker:
         p = self.project
         if len(p.data.get("inspection", {}).get("layer_chain", [])) <= 1:
             return []
-        baseline = json.loads((p.directory / "baseline-paths.json").read_text())
+        baseline = read_bounded_json(p.directory / "baseline-paths.json", max_bytes=32 * MAX_JSON_BYTES, label="baseline inventory")
         if not isinstance(baseline, list) or any(not isinstance(item, str) or Path(item).is_absolute()
                 or ".." in Path(item).parts or item in ("", ".") for item in baseline):
             raise CubeError("The project baseline inventory contains an unsafe path")

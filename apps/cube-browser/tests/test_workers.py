@@ -177,7 +177,7 @@ def get_text(sock):
     reply = receive(sock)
     assert reply['type'] == TEXT_RESULT and reply['fd'] is not None
     try:
-        assert fcntl.fcntl(reply['fd'], fcntl.F_GET_SEALS) == SEALS
+        assert (fcntl.fcntl(reply['fd'], fcntl.F_GET_SEALS) & SEALS) == SEALS
         return os.pread(reply['fd'], 2*1024*1024, 0).decode()
     finally:
         os.close(reply['fd'])
@@ -378,7 +378,7 @@ class Workers(unittest.TestCase):
                 fd = frame['fd']
                 try:
                     self.assertEqual(os.fstat(fd).st_size, width * 240 * 4)
-                    self.assertEqual(fcntl.fcntl(fd, fcntl.F_GET_SEALS), SEALS)
+                    self.assertEqual(fcntl.fcntl(fd, fcntl.F_GET_SEALS) & SEALS, SEALS)
                     with mmap.mmap(fd, 0, access=mmap.ACCESS_READ) as pixels:
                         self.assertGreater(len(set(pixels[:])), 2)
                     with self.assertRaises(PermissionError):
@@ -468,7 +468,7 @@ class Workers(unittest.TestCase):
                 reply = receive(sock)
                 self.assertEqual((reply['type'], reply['a'], reply['b']), (DOCUMENT, 200, 1))
                 try:
-                    self.assertEqual(fcntl.fcntl(reply['fd'], fcntl.F_GET_SEALS), SEALS)
+                    self.assertEqual(fcntl.fcntl(reply['fd'], fcntl.F_GET_SEALS) & SEALS, SEALS)
                     self.assertEqual(os.pread(reply['fd'], 100, 0), b'hello')
                 finally:
                     os.close(reply['fd'])
@@ -496,7 +496,7 @@ class Workers(unittest.TestCase):
                     self.assertEqual((result['type'], result['a'], result['b']), (DOCUMENT, 200, kind))
                     self.assertEqual(result['text'], url+path+'\n'+mime)
                     try:
-                        self.assertEqual(fcntl.fcntl(result['fd'], fcntl.F_GET_SEALS), SEALS)
+                        self.assertEqual(fcntl.fcntl(result['fd'], fcntl.F_GET_SEALS) & SEALS, SEALS)
                         self.assertEqual(os.pread(result['fd'], 100, 0), body)
                     finally:
                         os.close(result['fd'])

@@ -31,9 +31,9 @@ flock -n 9 || { echo 'build-deb: another package build is running' >&2; exit 1; 
 # Avoid changing an active desktop session: no privileged operations are used.
 if [[ $run_tests == 1 ]]; then
   if command -v gtk4-broadwayd >/dev/null && [[ -f $app_dir/tools/check.py ]]; then
-    /usr/bin/python3 -I "$app_dir/tools/check.py"
+    /usr/bin/python3 -I -B "$app_dir/tools/check.py"
   else
-    /usr/bin/python3 -I -m unittest discover -s "$app_dir/tests" -v
+    /usr/bin/python3 -I -B -m unittest discover -s "$app_dir/tests" -v
   fi
 fi
 stage=$(mktemp -d "$out_dir/.stage-XXXXXX")
@@ -98,8 +98,9 @@ Priority: optional
 Architecture: all
 Maintainer: Whitecube contributors <recursive-ai-dev@users.noreply.github.com>
 Installed-Size: $installed_size
-Depends: python3 (>= 3.10), python3-gi, python3-cairo, python3-gi-cairo, python3-yaml, gir1.2-gtk-4.0, gir1.2-adw-1 (>= 1.5), libadwaita-1-0 (>= 1.5), xorriso, squashfs-tools, sudo, util-linux, mount, coreutils, qterminal | gnome-terminal | konsole | xfce4-terminal | xterm | foot
+Depends: python3 (>= 3.10), python3-gi, python3-cairo, python3-gi-cairo, python3-yaml, gir1.2-gtk-4.0, gir1.2-adw-1 (>= 1.5), libadwaita-1-0 (>= 1.5), xorriso, squashfs-tools, sudo, util-linux, mount, coreutils, qterminal | gnome-terminal | ptyxis | konsole | xfce4-terminal | alacritty | kitty | xterm | foot
 Recommends: qemu-system-x86, qemu-utils, ovmf
+Suggests: gir1.2-vte-3.91
 Homepage: https://github.com/recursive-ai-dev/whitecube
 Description: Desktop studio for customizing Debian and Ubuntu live images
  Create persistent ISO projects, apply package recipes and payloads, save
@@ -107,6 +108,10 @@ Description: Desktop studio for customizing Debian and Ubuntu live images
  launch virtual machine tests. Includes an independent command-line API.
  The standalone launcher is cube-editor-studio and coexists with Whitecube.
 EOF
+if grep -qiE '^(Pre-Depends|Depends|Recommends|Suggests):.*whitecube' "$stage/DEBIAN/control"; then
+  echo 'build-deb: standalone control file must never pull in whitecube packages' >&2
+  exit 1
+fi
 # Standard desktop triggers refresh caches without running application code.
 cat > "$stage/DEBIAN/triggers" <<'EOF'
 activate-noawait /usr/share/applications

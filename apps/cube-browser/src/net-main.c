@@ -56,10 +56,13 @@ int main(int argc,char **argv){
     struct cb_message req;
     if(cb_recv(socket,&req)!=1){close(socket);return 1;}
     if(req.type==CB_HTTP_REQUEST){
-        alarm(25);char *payload=NULL;size_t length=0;
+        char *payload=NULL;size_t length=0;
         struct cb_response r={0};int ok=-1,download=0;
         if(req.fd>=0&&!req.a&&!req.b&&!req.c&&!req.text[0]&&!cb_read_document(req.fd,&payload,&length)&&length==sizeof(struct cb_http_request))
-            {download=((const struct cb_http_request *)payload)->download;ok=cb_fetch_request_progress((const struct cb_http_request *)payload,&r,socket);}
+            {const struct cb_http_request *hr=(const struct cb_http_request *)payload;
+             unsigned limit_s=hr->timeout_ms>=1000&&hr->timeout_ms<=120000?(hr->timeout_ms/1000u)+5u:25u;
+             alarm(limit_s);
+             download=hr->download;ok=cb_fetch_request_progress(hr,&r,socket);}
         else snprintf(r.error,sizeof r.error,"Invalid HTTP request payload");
         if(req.fd>=0)close(req.fd);
         free(payload);
@@ -67,7 +70,7 @@ int main(int argc,char **argv){
         if(ok)snprintf(reply.text,sizeof reply.text,"%s",r.error);
         else reply.fd=cb_document_fd((const char *)&r.headers,sizeof r.headers);
         int result=(!ok&&reply.fd<0)?-1:cb_send(socket,&reply);if(reply.fd>=0)close(reply.fd);
-        if(!ok&&!result){reply=(struct cb_message){.type=CB_DOCUMENT,.a=r.status,.fd=download?cb_blob_fd(r.body,r.length):cb_document_fd(r.body,r.length)};
+        if(!ok&&!result){reply=(struct cb_message){.type=CB_DOCUMENT,.a=r.status,.fd=download||r.length>2u*1024u*1024u?cb_blob_fd(r.body,r.length):cb_document_fd(r.body,r.length)};
             result=reply.fd<0?-1:cb_send(socket,&reply);if(reply.fd>=0)close(reply.fd);}
         cb_response_free(&r);close(socket);return result?1:0;
     }

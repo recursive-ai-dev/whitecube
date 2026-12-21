@@ -59,13 +59,27 @@ struct inline_flow cb_engine_flow_new(void) {
 }
 void cb_engine_flow_free(struct inline_flow *f) { g_string_free(f->text,TRUE);g_array_free(f->spans,TRUE); }
 void cb_engine_flow_append(struct inline_flow *f, const char *text, const struct style *s, const char *url, const struct node *origin) {
-    if(!text || f->text->len>=TEXT_LIMIT)return;
+    if(!text || f->text->len>=TEXT_LIMIT || s->visibility_hidden)return;
     guint begin=(guint)f->text->len;
-    for(const char *c=text;*c && f->text->len<TEXT_LIMIT;c++) {
+    char *transformed=NULL;
+    if(s->text_transform==1)transformed=g_utf8_strup(text,-1);
+    else if(s->text_transform==2)transformed=g_utf8_strdown(text,-1);
+    else if(s->text_transform==3){
+        GString *cap=g_string_new(NULL);int word_start=1;
+        for(const char *p=text;*p;p=g_utf8_next_char(p)){
+            gunichar ch=g_utf8_get_char(p);
+            if(g_unichar_isspace(ch)){word_start=1;g_string_append_unichar(cap,ch);}
+            else{g_string_append_unichar(cap,word_start?g_unichar_toupper(ch):ch);word_start=0;}
+        }
+        transformed=g_string_free(cap,FALSE);
+    }
+    const char *src=transformed?transformed:text;
+    for(const char *c=src;*c && f->text->len<TEXT_LIMIT;c++) {
         if(!s->pre && g_ascii_isspace(*c)) {
             if(f->text->len && !g_ascii_isspace(f->text->str[f->text->len-1]))g_string_append_c(f->text,' ');
         } else g_string_append_c(f->text,*c);
     }
+    g_free(transformed);
     /* Never hand Pango a truncated UTF-8 codepoint at the text budget. */
     const char *invalid=NULL;
     if(!g_utf8_validate(f->text->str+begin,f->text->len-begin,&invalid))g_string_truncate(f->text,(gsize)(invalid-f->text->str));
@@ -75,7 +89,7 @@ void cb_engine_flow_append(struct inline_flow *f, const char *text, const struct
     }
 }
 void cb_engine_collect_inline(struct cb_page *p, struct inline_flow *f, const struct node *n, const char *link) {
-    if(n->style.display==D_NONE || n->style.position==2)return;
+    if(n->style.display==D_NONE || n->style.position==2 || n->style.position==3)return;
     if(n->href)link=n->href;
     if(n->control) {
         if(n->control->kind==C_HIDDEN)return;
@@ -87,14 +101,13 @@ void cb_engine_collect_inline(struct cb_page *p, struct inline_flow *f, const st
     if(cb_engine_tag_is(n,"br")) {
         struct style pre=n->style;pre.pre=1;cb_engine_flow_append(f,"\n",&pre,link,n);return;
     }
-    if(cb_engine_tag_is(n,"img")) {
+    if(cb_engine_tag_is(n,"img") || (cb_engine_tag_is(n,"svg") && n->inline_image)) {
         {
             guint spans=f->spans->len;
             cb_engine_flow_append(f,"\357\277\274",&n->style,link,n);
             if(f->spans->len>spans)g_array_index(f->spans,struct span,f->spans->len-1).image=n;
             return;
         }
-
     }
     if(cb_engine_tag_is(n,"input") || cb_engine_tag_is(n,"select") || cb_engine_tag_is(n,"textarea")) {
         cb_engine_flow_append(f,"[Control limit]",&n->style,link,n);return;
@@ -244,7 +257,7 @@ double cb_engine_flush_flow(struct cb_page *p, struct inline_flow *f, double x, 
             PangoRectangle rect={0,-(int)(image_height*PANGO_SCALE),(int)(image_width*PANGO_SCALE),(int)(image_height*PANGO_SCALE)};
             cb_engine_add_attr(attrs,pango_attr_shape_new(&rect,&rect),begin,end);
         }
-        const char *family=s->family==1?"monospace":s->family==2?"serif":"sans-serif";
+        const char *family=cb_engine_font_family(p,s->family);
         cb_engine_add_attr(attrs,pango_attr_family_new(family),begin,end);
         cb_engine_add_attr(attrs,pango_attr_size_new_absolute((int)(s->font_size*p->zoom*PANGO_SCALE)),begin,end);
         cb_engine_add_attr(attrs,pango_attr_weight_new((PangoWeight)s->weight),begin,end);
@@ -252,6 +265,8 @@ double cb_engine_flush_flow(struct cb_page *p, struct inline_flow *f, double x, 
         cb_engine_add_attr(attrs,pango_attr_foreground_new((guint16)(s->color.r*65535),(guint16)(s->color.g*65535),(guint16)(s->color.b*65535)),begin,end);
         if(s->color.a<1)cb_engine_add_attr(attrs,pango_attr_foreground_alpha_new((guint16)(s->color.a*65535)),begin,end);
         if(s->underline)cb_engine_add_attr(attrs,pango_attr_underline_new(PANGO_UNDERLINE_SINGLE),begin,end);
+        if(s->strikethrough)cb_engine_add_attr(attrs,pango_attr_strikethrough_new(TRUE),begin,end);
+        if(fabs(s->letter_spacing)>0.01)cb_engine_add_attr(attrs,pango_attr_letter_spacing_new((int)(s->letter_spacing*p->zoom*PANGO_SCALE)),begin,end);
         if(s->background.a>0) {
             cb_engine_add_attr(attrs,pango_attr_background_new((guint16)(s->background.r*65535),(guint16)(s->background.g*65535),(guint16)(s->background.b*65535)),begin,end);
             cb_engine_add_attr(attrs,pango_attr_background_alpha_new((guint16)(s->background.a*65535)),begin,end);
@@ -282,20 +297,20 @@ static double layout_core(struct cb_page *p, struct node *n, double x, double y,
         double w,h;cb_engine_control_size(p,n->control,MAX(1,available-m[1]-m[3]),&w,&h);
         cb_engine_control_item(p,n->control,x+m[3],y+m[0],w,h);return MAX(0,m[0]+h+m[2]);
     }
-    if(cb_engine_tag_is(n,"img")) {
+    if(cb_engine_tag_is(n,"img") || (cb_engine_tag_is(n,"svg") && n->inline_image)) {
         double iw,ih;cb_engine_image_size(p,n,MAX(0,available-m[1]-m[3]-pad[1]-pad[3]-2*border),&iw,&ih);
         double outer_w=iw+pad[1]+pad[3]+2*border,outer_h=ih+pad[0]+pad[2]+2*border;
         double remaining=MAX(0,available-outer_w-m[1]-m[3]);
         if(s->margin[1].kind==L_AUTO && s->margin[3].kind==L_AUTO)m[3]=remaining/2;
         else if(s->margin[3].kind==L_AUTO)m[3]=remaining;
         x+=m[3];y+=m[0];
-        if(s->background.a>0 || border>0) {
+        if(!s->visibility_hidden && (s->background.a>0 || border>0)) {
             struct item *box=cb_engine_add_item(p);
-            if(box)*box=(struct item){.x=x,.y=y,.w=outer_w,.h=outer_h,.background=s->background,.border_color=s->border_color,.border=border};
+            if(box)*box=(struct item){.x=x,.y=y,.w=outer_w,.h=outer_h,.background=s->background,.border_color=s->border_color,.border=border,.border_radius=p->border_radius_enabled?s->border_radius*p->zoom:0,.opacity=p->opacity_enabled?s->opacity:1.0,.z_index=s->z_index};
         }
-        if(iw>0 && ih>0) {
+        if(!s->visibility_hidden && iw>0 && ih>0) {
             struct item *image=cb_engine_add_item(p);
-            if(image)image_item(p,image,n,x+pad[3]+border,y+pad[0]+border,iw,ih);
+            if(image){image_item(p,image,n,x+pad[3]+border,y+pad[0]+border,iw,ih);image->opacity=p->opacity_enabled?s->opacity:1.0;image->z_index=s->z_index;}
             const struct node *ancestor=n;while(ancestor && !ancestor->href)ancestor=ancestor->parent;
             if(ancestor && p->hit_count<ITEM_LIMIT) {
                 p->hits=g_realloc_n(p->hits,p->hit_count+1,sizeof *p->hits);
@@ -304,19 +319,27 @@ static double layout_core(struct cb_page *p, struct node *n, double x, double y,
         }
         cb_engine_node_box(n,x,y,outer_w,outer_h);return MAX(0,m[0]+outer_h+m[2]);
     }
+    double vw=p->width, vh=p->viewport_height;
     double w=MAX(1,available-m[1]-m[3]);
     /* All M0 widths use a border-box constraint, including explicit widths. */
-    if(s->width.kind!=L_AUTO)w=CLAMP(cb_engine_length_value(s->width,available,s->font_size,p->zoom)+(s->content_box?pad[1]+pad[3]+2*border:0),1,32767);
-    if(s->min_width.kind!=L_AUTO)w=MAX(w,cb_engine_length_value(s->min_width,available,s->font_size,p->zoom));
-    if(s->max_width.kind!=L_AUTO)w=MIN(w,MAX(1,cb_engine_length_value(s->max_width,available,s->font_size,p->zoom)));
+    if(s->width.kind!=L_AUTO)w=CLAMP(cb_engine_length_value_vp(s->width,available,s->font_size,p->zoom,vw,vh)+(s->content_box?pad[1]+pad[3]+2*border:0),1,32767);
+    if(s->min_width.kind!=L_AUTO)w=MAX(w,cb_engine_length_value_vp(s->min_width,available,s->font_size,p->zoom,vw,vh));
+    if(s->max_width.kind!=L_AUTO)w=MIN(w,MAX(1,cb_engine_length_value_vp(s->max_width,available,s->font_size,p->zoom,vw,vh)));
     double remaining=MAX(0,available-w-m[1]-m[3]);
     if(s->margin[1].kind==L_AUTO && s->margin[3].kind==L_AUTO){m[1]=remaining/2;m[3]=remaining/2;}
     else if(s->margin[3].kind==L_AUTO)m[3]=remaining;
     x+=m[3];y+=m[0];
     size_t box_index=SIZE_MAX;
-    if(s->background.a>0 || border>0) {
+    int has_side_border=s->border_sides[0]>0||s->border_sides[1]>0||s->border_sides[2]>0||s->border_sides[3]>0;
+    if(!s->visibility_hidden && (s->background.a>0 || border>0 || has_side_border)) {
         struct item *box=cb_engine_add_item(p);
-        if(box){box_index=p->item_count-1;*box=(struct item){.x=x,.y=y,.w=w,.background=s->background,.border_color=s->border_color,.border=border};}
+        if(box){
+            box_index=p->item_count-1;
+            *box=(struct item){.x=x,.y=y,.w=w,.background=s->background,.border_color=s->border_color,.border=border,
+                .border_radius=p->border_radius_enabled?s->border_radius*p->zoom:0,
+                .opacity=p->opacity_enabled?s->opacity:1.0,.z_index=s->z_index};
+            for(int i=0;i<4;i++){box->border_sides[i]=s->border_sides[i]*p->zoom;box->border_colors[i]=s->border_colors[i];}
+        }
     }
     double inner_x=x+pad[3]+border, inner_y=y+pad[0]+border;
     double inner_w=MAX(1,w-pad[1]-pad[3]-2*border);
@@ -331,14 +354,25 @@ static double layout_core(struct cb_page *p, struct node *n, double x, double y,
     }
     struct inline_flow flow=cb_engine_flow_new();
     if(n->text || cb_engine_tag_is(n,"img") || cb_engine_tag_is(n,"input"))cb_engine_collect_inline(p,&flow,n,n->href);
-    if(cb_engine_tag_is(n,"li"))cb_engine_flow_append(&flow,"• ",s,NULL,n);
+    if(cb_engine_tag_is(n,"li") && s->list_style!=-1) {
+        if(s->list_style==2) {
+            unsigned idx=1;
+            if(n->parent)for(const struct node *sib=n->parent->first;sib&&sib!=n;sib=sib->next)if(cb_engine_tag_is(sib,"li"))idx++;
+            char marker[24];snprintf(marker,sizeof marker,"%u. ",idx);
+            cb_engine_flow_append(&flow,marker,s,NULL,n);
+        } else cb_engine_flow_append(&flow,"• ",s,NULL,n);
+    }
+    if(cb_engine_tag_is(n,"summary")) {
+        int is_open=n->parent&&cb_engine_tag_is(n->parent,"details")&&n->parent->open;
+        cb_engine_flow_append(&flow,is_open?"▾ ":"▸ ",s,NULL,n);
+    }
     double flex_height=-1;
     if(s->display==D_GRID || s->display==D_FLEX)
         flex_height=cb_engine_layout_flex(p,n,inner_x,inner_y,inner_w);
     if(flex_height>=0)cursor+=flex_height;
     else {
         for(struct node *c=n->first;c;c=c->next) {
-            if(c->style.display==D_NONE || c->style.position==2)continue;
+            if(c->style.display==D_NONE || c->style.position==2 || c->style.position==3)continue;
             if(cb_engine_block_display(c->style.display)||s->display==D_FLEX) {
                 cursor+=cb_engine_flush_flow(p,&flow,inner_x,cursor,inner_w,s);
                 cursor+=cb_engine_layout_node(p,c,inner_x,cursor,inner_w);
@@ -349,19 +383,30 @@ static double layout_core(struct cb_page *p, struct node *n, double x, double y,
     cursor+=cb_engine_flush_flow(p,&flow,inner_x,cursor,inner_w,s);
     cb_engine_flow_free(&flow);
     double h=MAX(cursor-inner_y+pad[0]+pad[2]+2*border,
-                 cb_engine_length_value(s->min_height,available,s->font_size,p->zoom));
-    if(s->height.kind!=L_AUTO)h=MAX(0,cb_engine_length_value(s->height,available,s->font_size,p->zoom)+(s->content_box?pad[0]+pad[2]+2*border:0));
-    if(s->min_height.kind!=L_AUTO)h=MAX(h,cb_engine_length_value(s->min_height,available,s->font_size,p->zoom));
-    if(s->max_height.kind!=L_AUTO)h=MIN(h,MAX(0,cb_engine_length_value(s->max_height,available,s->font_size,p->zoom)));
+                 cb_engine_length_value_vp(s->min_height,available,s->font_size,p->zoom,vw,vh));
+    if(s->height.kind!=L_AUTO)h=MAX(0,cb_engine_length_value_vp(s->height,available,s->font_size,p->zoom,vw,vh)+(s->content_box?pad[0]+pad[2]+2*border:0));
+    if(s->min_height.kind!=L_AUTO)h=MAX(h,cb_engine_length_value_vp(s->min_height,available,s->font_size,p->zoom,vw,vh));
+    if(s->max_height.kind!=L_AUTO)h=MIN(h,MAX(0,cb_engine_length_value_vp(s->max_height,available,s->font_size,p->zoom,vw,vh)));
     h=MAX(h,0);
     if(box_index!=SIZE_MAX)p->items[box_index].h=h;
     cb_engine_node_box(n,x,y,w,h);
+    if(cb_engine_tag_is(n,"summary") && p->hit_count<ITEM_LIMIT) {
+        p->hits=g_realloc_n(p->hits,p->hit_count+1,sizeof *p->hits);
+        p->hits[p->hit_count++]=(struct hit){x,y,w,h,NULL,n};
+    }
     return MAX(0,m[0]+h+m[2]);
 }
 double cb_engine_layout_node(struct cb_page *p,struct node *n,double x,double y,double available) {
     size_t items=p->item_count,hits=p->hit_count;
     double height=layout_core(p,n,x,y,available);
-    for(size_t i=items;i<p->item_count;i++)if(!p->items[i].owner)p->items[i].owner=n;
+    for(size_t i=items;i<p->item_count;i++){
+        if(!p->items[i].owner)p->items[i].owner=n;
+        if(p->opacity_enabled && n->style.opacity<1.0){
+            double cur=p->items[i].opacity>0?p->items[i].opacity:1.0;
+            p->items[i].opacity=cur*n->style.opacity;
+        }
+        if(n->style.z_index!=0 && p->items[i].z_index==0)p->items[i].z_index=n->style.z_index;
+    }
     if(n->style.position==1){
         const struct style *s=&n->style;
         double dx=s->inset[3].kind!=L_AUTO?cb_engine_length_value(s->inset[3],available,s->font_size,p->zoom):-cb_engine_length_value(s->inset[1],available,s->font_size,p->zoom);
@@ -519,14 +564,17 @@ void cb_page_set_environment(struct cb_page *p,int height,int reduced_motion,int
 
 static void layout_positioned(struct cb_page *p,struct node *n){
     if(n->style.display==D_NONE)return;
-    if(n->style.position==2){
-        const struct node *containing=n->parent;
+    if(n->style.position==2 || n->style.position==3){
+        int is_fixed=n->style.position==3;
+        const struct node *containing=is_fixed?NULL:n->parent;
         while(containing&&containing->style.position==0)containing=containing->parent;
         double x=containing?containing->x:0,y=containing?containing->y:0;
         double width=containing?containing->w:p->width,height=containing?containing->h:p->viewport_height;
         struct style saved=n->style;const struct style *s=&saved;
-        double left=cb_engine_length_value(s->inset[3],width,s->font_size,p->zoom),right=cb_engine_length_value(s->inset[1],width,s->font_size,p->zoom);
-        double top=cb_engine_length_value(s->inset[0],height,s->font_size,p->zoom),bottom=cb_engine_length_value(s->inset[2],height,s->font_size,p->zoom);
+        double left=cb_engine_length_value_vp(s->inset[3],width,s->font_size,p->zoom,p->width,p->viewport_height);
+        double right=cb_engine_length_value_vp(s->inset[1],width,s->font_size,p->zoom,p->width,p->viewport_height);
+        double top=cb_engine_length_value_vp(s->inset[0],height,s->font_size,p->zoom,p->width,p->viewport_height);
+        double bottom=cb_engine_length_value_vp(s->inset[2],height,s->font_size,p->zoom,p->width,p->viewport_height);
         if(s->width.kind==L_AUTO&&s->inset[3].kind!=L_AUTO&&s->inset[1].kind!=L_AUTO)
             n->style.width=(struct length){MAX(1,width-left-right)/p->zoom,L_PX};
         if(s->height.kind==L_AUTO&&s->inset[0].kind!=L_AUTO&&s->inset[2].kind!=L_AUTO)
@@ -536,6 +584,7 @@ static void layout_positioned(struct cb_page *p,struct node *n){
         double dx=s->inset[3].kind==L_AUTO&&s->inset[1].kind!=L_AUTO?width-right-n->w:0;
         double dy=s->inset[0].kind==L_AUTO&&s->inset[2].kind!=L_AUTO?height-bottom-n->h:0;
         if(dx||dy)cb_engine_translate(p,n,items,p->item_count,hits,p->hit_count,dx,dy);
+        if(is_fixed)for(size_t i=items;i<p->item_count;i++)p->items[i].fixed=1;
     }
     for(struct node *c=n->first;c;c=c->next)layout_positioned(p,c);
 }
@@ -574,7 +623,9 @@ void cb_page_layout(struct cb_page *p, int width, double zoom) {
         p->context=pango_font_map_create_context(fontmap);
         pango_cairo_context_set_resolution(p->context,96);
     }
-    struct style defaults={.color={0.12,0.15,0.19,1},.font_size=16,.weight=400,.line_height=1.2};
+    double base_font=p->default_font_size>=8&&p->default_font_size<=48?p->default_font_size:16;
+    struct style defaults={.color=p->dark_scheme?(struct color){0.90,0.92,0.94,1}:(struct color){0.12,0.15,0.19,1},
+        .font_size=base_font,.weight=400,.line_height=1.2,.opacity=1.0};
     cb_engine_rebuild_rules(p);cb_engine_compute_style(p,p->root,&defaults);
     p->height=MAX(1,cb_engine_layout_node(p,p->root,0,0,p->width));
     for(size_t i=0;i<p->hit_count;i++)if(p->hits[i].node && p->hits[i].url) {
@@ -624,36 +675,95 @@ void cb_engine_paint_control(struct cb_page *p,cairo_t *cr,const struct item *it
     if(c->kind==C_SELECT){cb_engine_source_color(cr,cb_engine_rgb(0x53667a));cairo_move_to(cr,item->x+item->w-15*z,item->y+item->h/2-2*z);cairo_line_to(cr,item->x+item->w-7*z,item->y+item->h/2-2*z);cairo_line_to(cr,item->x+item->w-11*z,item->y+item->h/2+3*z);cairo_close_path(cr);cairo_fill(cr);}
 }
 
+static void rounded_rect_path(cairo_t *cr, double x, double y, double w, double h, double r) {
+    r=MIN(r,MIN(w,h)/2.0);
+    if(r<=0.5){cairo_rectangle(cr,x,y,w,h);return;}
+    cairo_new_sub_path(cr);
+    cairo_arc(cr,x+w-r,y+r,r,-G_PI/2,0);
+    cairo_arc(cr,x+w-r,y+h-r,r,0,G_PI/2);
+    cairo_arc(cr,x+r,y+h-r,r,G_PI/2,G_PI);
+    cairo_arc(cr,x+r,y+r,r,G_PI,3*G_PI/2);
+    cairo_close_path(cr);
+}
+static void paint_item(struct cb_page *p, cairo_t *cr, const struct item *item, double scroll, int viewport_height) {
+    double iy=item->fixed?item->y+scroll:item->y;
+    if(iy+item->h<scroll || iy>scroll+viewport_height)return;
+    cairo_save(cr);
+    if(item->fixed)cairo_translate(cr,0,scroll);
+    if(item->clipped){cairo_rectangle(cr,item->clip_x,item->clip_y,item->clip_w,item->clip_h);cairo_clip(cr);}
+    int use_alpha=p->opacity_enabled && item->opacity>0 && item->opacity<0.999;
+    if(p->opacity_enabled && item->opacity<=0.001 && (item->owner && item->owner->style.opacity<=0.001)){cairo_restore(cr);return;}
+    if(use_alpha)cairo_push_group(cr);
+    if(item->control)cb_engine_paint_control(p,cr,item);
+    else if(item->image) {
+        cairo_save(cr);
+        rounded_rect_path(cr,item->x,item->y,item->w,item->h,item->border_radius);cairo_clip(cr);
+        cairo_translate(cr,item->x,item->y);
+        cairo_scale(cr,item->w/cairo_image_surface_get_width(item->image),item->h/cairo_image_surface_get_height(item->image));
+        cairo_set_source_surface(cr,item->image,0,0);
+        cairo_pattern_set_filter(cairo_get_source(cr),CAIRO_FILTER_BILINEAR);
+        cairo_pattern_set_extend(cairo_get_source(cr),CAIRO_EXTEND_PAD);cairo_paint(cr);cairo_restore(cr);
+    } else if(item->layout) {
+        cairo_move_to(cr,item->x,item->y);
+        cairo_set_source_rgb(cr,0,0,0);
+        pango_cairo_show_layout(cr,item->layout);
+    } else {
+        if(item->background.a>0){
+            cb_engine_source_color(cr,item->background);
+            rounded_rect_path(cr,item->x,item->y,item->w,item->h,item->border_radius);
+            cairo_fill(cr);
+        }
+        int uniform_sides=fabs(item->border_sides[0]-item->border_sides[1])<0.01 &&
+                          fabs(item->border_sides[0]-item->border_sides[2])<0.01 &&
+                          fabs(item->border_sides[0]-item->border_sides[3])<0.01;
+        if(item->border>0 && (uniform_sides || item->border_radius>0.5)){
+            cb_engine_source_color(cr,item->border_color);cairo_set_line_width(cr,item->border);
+            rounded_rect_path(cr,item->x+item->border/2,item->y+item->border/2,MAX(0,item->w-item->border),MAX(0,item->h-item->border),MAX(0,item->border_radius-item->border/2));
+            cairo_stroke(cr);
+        } else {
+            double bt=item->border_sides[0],br=item->border_sides[1],bb=item->border_sides[2],bl=item->border_sides[3];
+            if(bt>0){cb_engine_source_color(cr,item->border_colors[0]);cairo_set_line_width(cr,bt);cairo_move_to(cr,item->x,item->y+bt/2);cairo_line_to(cr,item->x+item->w,item->y+bt/2);cairo_stroke(cr);}
+            if(br>0){cb_engine_source_color(cr,item->border_colors[1]);cairo_set_line_width(cr,br);cairo_move_to(cr,item->x+item->w-br/2,item->y);cairo_line_to(cr,item->x+item->w-br/2,item->y+item->h);cairo_stroke(cr);}
+            if(bb>0){cb_engine_source_color(cr,item->border_colors[2]);cairo_set_line_width(cr,bb);cairo_move_to(cr,item->x,item->y+item->h-bb/2);cairo_line_to(cr,item->x+item->w,item->y+item->h-bb/2);cairo_stroke(cr);}
+            if(bl>0){cb_engine_source_color(cr,item->border_colors[3]);cairo_set_line_width(cr,bl);cairo_move_to(cr,item->x+bl/2,item->y);cairo_line_to(cr,item->x+bl/2,item->y+item->h);cairo_stroke(cr);}
+        }
+    }
+    if(use_alpha){cairo_pop_group_to_source(cr);cairo_paint_with_alpha(cr,item->opacity);}
+    cairo_restore(cr);
+}
+
 void cb_page_paint(struct cb_page *p, cairo_t *cr, double scroll, int viewport_height) {
     if(!p || !cr)return;
     if(!isfinite(scroll))scroll=0;
     cairo_save(cr);
     cairo_rectangle(cr,0,0,p->width,MAX(0,viewport_height));cairo_clip(cr);
-    cairo_set_source_rgb(cr,1,1,1);cairo_paint(cr);
+    if(p->dark_scheme)cairo_set_source_rgb(cr,0.09,0.10,0.12);
+    else cairo_set_source_rgb(cr,1,1,1);
+    cairo_paint(cr);
     cairo_translate(cr,0,-scroll);
-    for(size_t i=0;i<p->item_count;i++) {
-        struct item *item=&p->items[i];
-        if(item->y+item->h<scroll || item->y>scroll+viewport_height)continue;
-        cairo_save(cr);
-        if(item->clipped){cairo_rectangle(cr,item->clip_x,item->clip_y,item->clip_w,item->clip_h);cairo_clip(cr);}
-        if(item->control)cb_engine_paint_control(p,cr,item);
-        else if(item->image) {
-            cairo_save(cr);
-            cairo_rectangle(cr,item->x,item->y,item->w,item->h);cairo_clip(cr);
-            cairo_translate(cr,item->x,item->y);
-            cairo_scale(cr,item->w/cairo_image_surface_get_width(item->image),item->h/cairo_image_surface_get_height(item->image));
-            cairo_set_source_surface(cr,item->image,0,0);
-            cairo_pattern_set_filter(cairo_get_source(cr),CAIRO_FILTER_BILINEAR);
-            cairo_pattern_set_extend(cairo_get_source(cr),CAIRO_EXTEND_PAD);cairo_paint(cr);cairo_restore(cr);
-        } else if(item->layout) {
-            cairo_move_to(cr,item->x,item->y);
-            cairo_set_source_rgb(cr,0,0,0);
-            pango_cairo_show_layout(cr,item->layout);
-        } else {
-            if(item->background.a>0){cb_engine_source_color(cr,item->background);cairo_rectangle(cr,item->x,item->y,item->w,item->h);cairo_fill(cr);}
-            if(item->border>0){cb_engine_source_color(cr,item->border_color);cairo_set_line_width(cr,item->border);cairo_rectangle(cr,item->x+item->border/2,item->y+item->border/2,MAX(0,item->w-item->border),MAX(0,item->h-item->border));cairo_stroke(cr);}
+    int has_z=0;
+    for(size_t i=0;i<p->item_count;i++)if(p->items[i].z_index!=0||p->items[i].fixed){has_z=1;break;}
+    if(!has_z){
+        for(size_t i=0;i<p->item_count;i++)paint_item(p,cr,&p->items[i],scroll,viewport_height);
+    }else{
+        /* Stable index sort by (fixed, z_index, original index) so higher z-index always paints on top. */
+        size_t *order=g_malloc_n(p->item_count,sizeof *order);
+        for(size_t i=0;i<p->item_count;i++)order[i]=i;
+        for(size_t i=1;i<p->item_count;i++){
+            size_t key=order[i];
+            int kf=p->items[key].fixed, kz=p->items[key].z_index;
+            size_t j=i;
+            while(j>0){
+                size_t prev=order[j-1];
+                int pf=p->items[prev].fixed, pz=p->items[prev].z_index;
+                if(pf<kf || (pf==kf && pz<=kz))break;
+                order[j]=prev;
+                j--;
+            }
+            order[j]=key;
         }
-        cairo_restore(cr);
+        for(size_t i=0;i<p->item_count;i++)paint_item(p,cr,&p->items[order[i]],scroll,viewport_height);
+        g_free(order);
     }
     if(p->focus && p->focus->href) {
         cb_engine_source_color(cr,cb_engine_rgb(0x2367c5));cairo_set_line_width(cr,1.5*p->zoom);
@@ -674,11 +784,15 @@ const char *cb_page_link_at(const struct cb_page *p, double x, double y) {
     }
     return NULL;
 }
-int cb_page_find(const struct cb_page *p, const char *query, double after_y, double *found_y) {
+int cb_page_find_dir(const struct cb_page *p, const char *query, double ref_y, int backward,
+                     double *found_y, unsigned *match_index, unsigned *match_total) {
+    if(match_index)*match_index=0;
+    if(match_total)*match_total=0;
     if(!p || !query || !*query || !found_y || !g_utf8_validate(query,-1,NULL))return 0;
     char *needle=g_utf8_casefold(query,-1);
+    double chosen=-1; unsigned total=0, chosen_idx=0;
     for(size_t i=0;i<p->item_count;i++) {
-        const struct item *item=&p->items[i];if(!item->layout || item->y+item->h<after_y)continue;
+        const struct item *item=&p->items[i];if(!item->layout)continue;
         const char *text=pango_layout_get_text(item->layout);
         char *folded=g_utf8_casefold(text,-1), *match=folded;
         while((match=strstr(match,needle))) {
@@ -692,12 +806,20 @@ int cb_page_find(const struct cb_page *p, const char *query, double after_y, dou
             PangoRectangle pos;
             pango_layout_index_to_pos(item->layout,(int)(original-text),&pos);
             double y=item->y+pos.y/(double)PANGO_SCALE;
-            if(y>=after_y){*found_y=y;g_free(folded);g_free(needle);return 1;}
+            total++;
+            if(!backward){if(chosen<0 && y>=ref_y){chosen=y;chosen_idx=total;}}
+            else{if(y<=ref_y){chosen=y;chosen_idx=total;}}
             match++;
         }
         g_free(folded);
     }
-    g_free(needle);return 0;
+    g_free(needle);
+    if(match_total)*match_total=total;
+    if(chosen>=0){*found_y=chosen;if(match_index)*match_index=chosen_idx;return 1;}
+    return 0;
+}
+int cb_page_find(const struct cb_page *p, const char *query, double after_y, double *found_y) {
+    return cb_page_find_dir(p,query,after_y,0,found_y,NULL,NULL);
 }
 
 void cb_engine_extract_text(const struct node *n, GString *out) {

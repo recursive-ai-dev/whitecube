@@ -15,4 +15,3 @@ Slice=session.slice
 
 [Install]
 WantedBy=default.target graphical-session.target
-Alias=xdg-desktop-portal.service

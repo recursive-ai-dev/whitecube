@@ -354,6 +354,38 @@ lifetime quota. Desktop input reports fine pointer/hover, the page's light color
 scheme, and resolution in dppx/dpi/dpcm using effective page zoom.
 
 Location getters read the native current URL, including same-document fragments,
-default ports and encoded file paths. Scripted navigation remains unsupported.
+default ports and encoded file paths. Scripted navigation (`location.assign`/`replace`/`reload`)
+can be enabled via `javascript.allow_navigation` in `about:config` (off by default).
 Images have a distinct HTMLImageElement prototype and CSS-pixel width/height,
 currentSrc, complete and natural dimension properties.
+
+## Full browser capabilities & `about:config`
+
+- **Preferences (`about:config` / `cube:config`)**: 60+ typed built-in preferences across
+  `browser.*`, `network.*`, `javascript.*`, `content.*`, `layout.*`, `privacy.*`, `security.*`,
+  and `devtools.*`, plus up to 256 arbitrary custom user preferences (`boolean`, `integer`,
+  `float`, `string`) persisted atomically with `0600` permissions in `$XDG_CONFIG_HOME/cube-browser/config`.
+  Also accessible headlessly via `--dump about:config`, `--render about:config`, and CLI flags
+  `--list-prefs`, `--get-pref`, `--set-pref`, and `--reset-pref`.
+- **Network**: HTTP/1.1 with bounded `zlib` gzip/deflate decompression (`network.http.accept_encoding_gzip`),
+  configurable TLS 1.2/1.3 minimum version (`network.tls.min_version`), HTTP/HTTPS `CONNECT` proxy
+  (`network.proxy.http`), custom IPv4 DNS resolver (`network.dns.nameserver`), DNS TCP retry on TC bit,
+  custom `User-Agent`, `Accept-Language`, `Referer` policy, `DNT`, `Sec-GPC`, configurable redirects
+  and timeouts, and extended HTTP methods (`GET`, `POST`, `PUT`, `DELETE`, `PATCH`, `HEAD`).
+- **HTML, CSS & Media**: `:nth-child(An+B)`, `:first-of-type`, `:last-of-type`, `:empty`; `hsl()`/`hsla()`,
+  space-separated `rgb()`/`hsl()`, `currentColor`, ~90 CSS named colors; `vw`/`vh`/`pt`/`ch` units and
+  `calc()`/`min()`/`max()`/`clamp()`; `border-radius`, per-side borders, `opacity`, `visibility`,
+  `z-index` sorted paint order, `position: fixed|sticky`, `text-transform`, `line-through`, `letter-spacing`,
+  `flex-direction: row-reverse|column-reverse`, mixed CSS Grid tracks, `<details>`/`<summary>` toggling,
+  `<ol>` numbering, `(prefers-color-scheme: dark|light)`, GIF87a/GIF89a decoder, inline `<svg>` rasterization,
+  and `<img srcset>` fallback.
+- **Web APIs**: `fetch()` with methods/headers/bodies, `XMLHttpRequest`, `Headers`, `URL`, `URLSearchParams`,
+  `FormData`, `TextEncoder`/`TextDecoder`, `atob`/`btoa`, `structuredClone`, `crypto.getRandomValues` &
+  `crypto.randomUUID`, `MutationObserver`, `ResizeObserver`, `DOMParser`, `document.cookie` (non-HttpOnly),
+  `history.pushState`/`replaceState`, HTML inline event handlers (`onclick`, etc. when CSP permits),
+  and configurable JS memory/turn/budget limits.
+- **Browser UX**: In-window multi-tab bar (`Ctrl+T`/`W`/`Shift+T`/`Tab`/`1..9`), address autocomplete,
+  toggleable bookmarks bar (`Ctrl+Shift+O`), right-click context menu, pointer hover URL preview & cursors,
+  View Page Source (`Ctrl+U` / `view-source:`), Reader Mode (`Ctrl+Alt+R`), paginated Print-to-PDF
+  (`Ctrl+P` / `--pdf`), Find Next/Prev with match counts, interactive DevTools JS Console REPL (`F12`),
+  download history & optional auto-start, and dark/light browser chrome theme (`browser.ui.theme`).

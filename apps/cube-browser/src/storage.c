@@ -132,7 +132,12 @@ static bool homepage_url(const char *url)
     if (!strcmp(url,"cube:home") || !strcmp(url,"cube:start") ||
         !strcmp(url,"cube:history") || !strcmp(url,"cube:bookmarks") ||
         !strcmp(url,"cube:about") || !strcmp(url,"cube:settings") ||
-        !strcmp(url,"cube:shortcuts")) return true;
+        !strcmp(url,"cube:shortcuts") || !strcmp(url,"cube:config") ||
+        !strcmp(url,"about:blank") || !strcmp(url,"about:home") ||
+        !strcmp(url,"about:config") || !strcmp(url,"about:about") ||
+        !strcmp(url,"about:settings") || !strcmp(url,"about:history") ||
+        !strcmp(url,"about:bookmarks") || !strcmp(url,"about:shortcuts") ||
+        !strcmp(url,"about:downloads")) return true;
     if (url[0] == '/' || !strncmp(url,"file:///",8)) return !strchr(url,'\\');
     struct cb_http_url parsed;
     return !cb_http_parse(url,&parsed);
@@ -419,8 +424,9 @@ sqlite3 *cb_storage_open(const char *name)
     sqlite3_exec(db,"PRAGMA trusted_schema=OFF; PRAGMA secure_delete=ON;",NULL,NULL,NULL);
     return db;
 }
-static sqlite3 *history_open(void)
+static sqlite3 *history_open_days(int retention_days)
 {
+    if (retention_days < 1 || retention_days > 3650) retention_days = 90;
     sqlite3 *db=cb_storage_open("history.sqlite3");if(!db)return NULL;
     const char *schema = "PRAGMA trusted_schema=OFF; PRAGMA secure_delete=ON;"
         "CREATE TABLE IF NOT EXISTS history (url TEXT PRIMARY KEY, title TEXT NOT NULL,"
@@ -435,12 +441,13 @@ static sqlite3 *history_open(void)
         sqlite3_close(db);
         return NULL;
     }
-    sqlite3_bind_int64(prune, 1, (sqlite3_int64)time(NULL) - CB_HISTORY_DAYS);
+    sqlite3_bind_int64(prune, 1, (sqlite3_int64)time(NULL) - (sqlite3_int64)retention_days * 86400);
     int result = sqlite3_step(prune);
     sqlite3_finalize(prune);
     if (result != SQLITE_DONE) { sqlite3_close(db); return NULL; }
     return db;
 }
+static sqlite3 *history_open(void) { return history_open_days(90); }
 
 static bool history_url(const char *url)
 {
@@ -448,12 +455,12 @@ static bool history_url(const char *url)
         (!strncmp(url, "https://", 8) || !strncmp(url, "http://", 7) || !strncmp(url, "file://", 7));
 }
 
-int cb_history_visit(const char *url, const char *title)
+int cb_history_visit_days(const char *url, const char *title, int retention_days)
 {
     if (!history_url(url)) return -1;
     if (!title || !*title) title = url;
     if (strnlen(title, 4096) >= 4096) return -1;
-    sqlite3 *db = history_open();
+    sqlite3 *db = history_open_days(retention_days);
     if (!db) return -1;
     sqlite3_stmt *statement = NULL;
     const char *query = "INSERT INTO history(url,title,visited_at) VALUES(?,?,?) "
@@ -470,6 +477,61 @@ int cb_history_visit(const char *url, const char *title)
                                "ORDER BY visited_at DESC LIMIT -1 OFFSET 10000)", NULL, NULL, NULL) != SQLITE_OK) result = -1;
     sqlite3_close(db);
     return result;
+}
+
+int cb_history_visit(const char *url, const char *title)
+{
+    return cb_history_visit_days(url, title, 90);
+}
+
+int cb_history_search(const char *query, struct cb_history_entry **items, size_t *count, size_t limit)
+{
+    if (!items || !count) return -1;
+    *items = NULL; *count = 0;
+    if (!limit) return 0;
+    if (limit > 32) limit = 32;
+    char path[CB_PATH_MAX];
+    int path_result = profile_read_path(path, sizeof(path), false, "history.sqlite3");
+    if (path_result) return path_result == 1 ? 0 : -1;
+    struct stat st;
+    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (fd < 0) return errno == ENOENT ? 0 : -1;
+    bool valid = !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_uid == getuid();
+    close(fd);
+    if (!valid) return -1;
+    sqlite3 *db = NULL;
+    if (sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, NULL) != SQLITE_OK) {
+        sqlite3_close(db);
+        return -1;
+    }
+    sqlite3_busy_timeout(db, 200);
+    sqlite3_exec(db, "PRAGMA trusted_schema=OFF", NULL, NULL, NULL);
+    sqlite3_stmt *stmt = NULL;
+    const char *sql = (query && *query)
+        ? "SELECT url,title FROM history WHERE instr(lower(url),lower(?1))>0 OR instr(lower(title),lower(?1))>0 ORDER BY visits DESC,visited_at DESC LIMIT ?2"
+        : "SELECT url,title FROM history ORDER BY visited_at DESC LIMIT ?2";
+    struct cb_history_entry *list = NULL;
+    size_t used = 0;
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK) {
+        if (query && *query) sqlite3_bind_text(stmt, 1, query, -1, SQLITE_TRANSIENT);
+        sqlite3_bind_int64(stmt, 2, (sqlite3_int64)limit);
+        list = calloc(limit, sizeof(*list));
+        if (list) {
+            while (used < limit && sqlite3_step(stmt) == SQLITE_ROW) {
+                const char *u = (const char *)sqlite3_column_text(stmt, 0);
+                const char *t = (const char *)sqlite3_column_text(stmt, 1);
+                if (!history_url(u) || !t) continue;
+                snprintf(list[used].url, sizeof(list[used].url), "%s", u);
+                snprintf(list[used].title, sizeof(list[used].title), "%s", t);
+                used++;
+            }
+        }
+    }
+    sqlite3_finalize(stmt);
+    sqlite3_close(db);
+    if (!used) { free(list); list = NULL; }
+    *items = list; *count = used;
+    return 0;
 }
 
 struct html_buffer { char *data; size_t used, capacity; };
