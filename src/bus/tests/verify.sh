@@ -65,7 +65,19 @@ dbus-update-activation-environment WHITECUBE_TEST=1 >/dev/null 2>&1; check $? "d
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 echo "--- 6. independent wire test: alignment, a{sv}, SCM_RIGHTS, match filtering ---"
-python3 "$HERE/wire_test.py" "$SOCK"; check $? "raw wire conformance"
+python3 "$HERE/wire_test.py" "$SOCK"; check $? "raw wire conformance (monitor disabled)"
+
+echo "--- 7. BecomeMonitor with --allow-monitor ---"
+MON_SOCK="$DIR/bus-mon"
+"$BIN" ${EXTRA_ARGS:-} --socket "$MON_SOCK" --allow-monitor --allow 'org.whitecube.*' >>"$LOG" 2>&1 &
+MPID=$!
+for _ in $(seq 1 100); do [ -S "$MON_SOCK" ] && break; sleep 0.05; done
+if [ -S "$MON_SOCK" ]; then
+  python3 "$HERE/wire_test.py" "$MON_SOCK" --allow-monitor; check $? "raw wire conformance (--allow-monitor)"
+else
+  check 1 "monitor-enabled broker did not start"
+fi
+kill "$MPID" 2>/dev/null; wait "$MPID" 2>/dev/null
 
 echo
 [ $fail = 0 ] && echo "ALL CHECKS PASSED" || echo "SOME CHECKS FAILED"

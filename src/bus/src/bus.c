@@ -50,9 +50,10 @@ typedef struct Conn {
     char uniq[24];
     uid_t uid; pid_t pid;
     int state;
-    bool authed, await_data, fd_ok, registered, closing, monitor, monitor_filtered;
+    bool authed, await_data, fd_ok, registered, closing, monitor, monitor_filtered, epoll_out;
     int auth_fails;
     Buf in;
+    size_t in_off;
     OutMsg *out_head, *out_tail;
     size_t out_bytes;
     int infds[WC_MAX_FDS_CONN]; int n_infds;
@@ -66,10 +67,12 @@ struct Bus {
     Options opt;
     int lfd, epfd;
     uid_t uid; pid_t pid;
-    Conn *conns; int n_conns;
+    Conn *conns; int n_conns, n_monitors;
     Name names[WC_MAX_NAMES]; int n_names;
     uint32_t next_id, next_serial;
     char guid[33], machine[33];
+    bool destroying;
+    Buf tx_buf, fld_buf;
 };
 
 /* ---------------- forward declarations ---------------- */
@@ -115,11 +118,14 @@ static void audit_note(Bus *b, const char *fmt, ...)
 static void conn_arm(Conn *c)
 {
     if (c->closing) return;
+    bool want = c->out_head != NULL;
+    if (want == c->epoll_out) return;
     struct epoll_event ev;
     memset(&ev, 0, sizeof ev);
-    ev.events = EPOLLIN | (c->out_head ? EPOLLOUT : 0);
+    ev.events = EPOLLIN | (want ? EPOLLOUT : 0);
     ev.data.ptr = c;
-    epoll_ctl(c->bus->epfd, EPOLL_CTL_MOD, c->fd, &ev);
+    if (epoll_ctl(c->bus->epfd, EPOLL_CTL_MOD, c->fd, &ev) == 0)
+        c->epoll_out = want;
 }
 
 static void conn_shutdown(Conn *c)
@@ -158,6 +164,7 @@ static void conn_free(Bus *b, Conn *c)
         }
     }
     if (c->registered) name_owner_changed(b, c->uniq, c->uniq, "");
+    if (c->monitor && b->n_monitors > 0) b->n_monitors--;
 
     OutMsg *o = c->out_head;
     while (o) { OutMsg *n = o->next; outmsg_free(o); o = n; }
@@ -188,21 +195,65 @@ static bool conn_queue(Conn *c, const uint8_t *p, size_t len, const int *fds, in
         conn_shutdown(c);
         return false;
     }
+    /* Fast path: empty output queue — write directly with zero allocations or fd dups. */
+    size_t sent = 0;
+    bool fds_sent = false;
+    if (!c->out_head) {
+        for (;;) {
+            ssize_t n;
+            if (nfds == 0) {
+                n = sendto(c->fd, p + sent, len - sent, MSG_NOSIGNAL, NULL, 0);
+            } else {
+                union { char buf[CMSG_SPACE(sizeof(int) * WC_MAX_FDS_MSG)]; struct cmsghdr align; } ctl;
+                struct iovec iov = { .iov_base = (void *)(p + sent), .iov_len = len - sent };
+                struct msghdr mh;
+                memset(&mh, 0, sizeof mh);
+                mh.msg_iov = &iov;
+                mh.msg_iovlen = 1;
+                if (!fds_sent) {
+                    memset(ctl.buf, 0, sizeof ctl.buf);
+                    mh.msg_control = ctl.buf;
+                    mh.msg_controllen = CMSG_SPACE(sizeof(int) * (size_t)nfds);
+                    struct cmsghdr *cm = CMSG_FIRSTHDR(&mh);
+                    cm->cmsg_level = SOL_SOCKET;
+                    cm->cmsg_type = SCM_RIGHTS;
+                    cm->cmsg_len = CMSG_LEN(sizeof(int) * (size_t)nfds);
+                    memcpy(CMSG_DATA(cm), fds, sizeof(int) * (size_t)nfds);
+                }
+                n = sendmsg(c->fd, &mh, MSG_NOSIGNAL);
+            }
+            if (n > 0) {
+                if (nfds > 0) fds_sent = true;
+                sent += (size_t)n;
+                if (sent == len) return true;
+                continue;
+            }
+            if (n < 0 && errno == EINTR) continue;
+            if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+            conn_shutdown(c);
+            return false;
+        }
+    }
+    size_t rem = len - sent;
     OutMsg *o = calloc(1, sizeof *o);
     if (!o) return false;
-    o->p = malloc(len);
+    o->p = malloc(rem);
     if (!o->p) { free(o); return false; }
-    memcpy(o->p, p, len);
-    o->len = len;
-    for (int i = 0; i < nfds; i++) {
-        int nd = fcntl(fds[i], F_DUPFD_CLOEXEC, 3);
-        if (nd < 0) { outmsg_free(o); return false; }
-        o->fds[o->nfds++] = nd;
+    memcpy(o->p, p + sent, rem);
+    o->len = rem;
+    o->fds_sent = fds_sent;
+    if (!fds_sent) {
+        for (int i = 0; i < nfds; i++) {
+            int nd = fcntl(fds[i], F_DUPFD_CLOEXEC, 3);
+            if (nd < 0) { outmsg_free(o); return false; }
+            o->fds[o->nfds++] = nd;
+        }
     }
     if (c->out_tail) c->out_tail->next = o; else c->out_head = o;
     c->out_tail = o;
-    c->out_bytes += len;
-    conn_flush(c);
+    c->out_bytes += rem;
+    if (sent == 0 && c->out_head == o && c->out_head != NULL) conn_arm(c);
+    else conn_flush(c);
     return true;
 }
 
@@ -360,6 +411,11 @@ static void auth_process(Bus *b, Conn *c)
             return;
         }
         size_t llen = (size_t)(nl - c->in.p);
+        if (llen > WC_AUTH_LINE_MAX || memchr(c->in.p, 0, llen)) {
+            audit_note(b, "invalid or oversized SASL line from pid %ld", (long)c->pid);
+            conn_shutdown(c);
+            return;
+        }
         char line[WC_AUTH_LINE_MAX + 1];
         memcpy(line, c->in.p, llen);
         line[llen] = 0;
@@ -381,6 +437,17 @@ static Conn *resolve(Bus *b, const char *name)
 {
     if (!name) return NULL;
     if (name[0] == ':') {
+        if (name[1] == '1' && name[2] == '.' && name[3] >= '0' && name[3] <= '9') {
+            uint64_t v = 0;
+            const char *q = name + 3;
+            while (*q >= '0' && *q <= '9' && v <= UINT32_MAX) { v = v * 10 + (uint64_t)(*q - '0'); q++; }
+            if (*q == 0 && v <= UINT32_MAX) {
+                uint32_t id = (uint32_t)v;
+                for (Conn *c = b->conns; c; c = c->next)
+                    if (c->registered && !c->closing && c->id == id) return c;
+                return NULL;
+            }
+        }
         for (Conn *c = b->conns; c; c = c->next)
             if (c->registered && !c->closing && strcmp(c->uniq, name) == 0) return c;
         return NULL;
@@ -392,6 +459,7 @@ static Conn *resolve(Bus *b, const char *name)
 
 static void name_owner_changed(Bus *b, const char *name, const char *old, const char *neu)
 {
+    if (b->destroying) return;
     Buf body; memset(&body, 0, sizeof body);
     bld_s(&body, name); bld_s(&body, old); bld_s(&body, neu);
     drv_signal(b, "NameOwnerChanged", "sss", &body, NULL);
@@ -641,10 +709,9 @@ static bool conn_add_match(Conn *c, Match *r)
 static void deliver(Bus *b, Conn *from, const char *sender, Msg *m, const uint8_t *raw,
                     int *fds, int nfds)
 {
-    Buf out; memset(&out, 0, sizeof out);
-    if (!wire_rebuild(raw, m, sender, &out)) {
+    b->tx_buf.len = 0; b->tx_buf.err = false;
+    if (!wire_rebuild_scratch(raw, m, sender, &b->tx_buf, &b->fld_buf)) {
         audit_note(b, "re-marshal failed (oom)");
-        buf_free(&out);
         return;
     }
     if (m->dest && *m->dest) {
@@ -655,18 +722,20 @@ static void deliver(Bus *b, Conn *from, const char *sender, Msg *m, const uint8_
                     drv_error(b, from, m, "org.freedesktop.DBus.Error.InvalidArgs",
                               "recipient did not negotiate unix fd passing");
             } else {
-                conn_queue(d, out.p, out.len, fds, nfds);
+                conn_queue(d, b->tx_buf.p, b->tx_buf.len, fds, nfds);
             }
         } else if (m->type == T_CALL && !(m->flags & 0x01) && from) {
             drv_error(b, from, m, "org.freedesktop.DBus.Error.ServiceUnknown",
                       "name is not owned; service activation is disabled in whitecube-bus");
         }
-        for (Conn *c = b->conns; c; c = c->next) {
-            if (!c->monitor || c->closing || c == from) continue;
-            bool hit = !c->monitor_filtered;
-            for (int i = 0; i < c->n_match && !hit; i++)
-                hit = match_hit(b, c->match[i], from, sender, m, raw);
-            if (hit) conn_queue(c, out.p, out.len, fds, nfds);
+        if (b->n_monitors > 0) {
+            for (Conn *c = b->conns; c; c = c->next) {
+                if (!c->monitor || c->closing || c == from) continue;
+                bool hit = !c->monitor_filtered;
+                for (int i = 0; i < c->n_match && !hit; i++)
+                    hit = match_hit(b, c->match[i], from, sender, m, raw);
+                if (hit && (!nfds || c->fd_ok)) conn_queue(c, b->tx_buf.p, b->tx_buf.len, fds, nfds);
+            }
         }
     } else {
         for (Conn *c = b->conns; c; c = c->next) {
@@ -674,10 +743,9 @@ static void deliver(Bus *b, Conn *from, const char *sender, Msg *m, const uint8_
             bool hit = c->monitor && !c->monitor_filtered;
             for (int i = 0; i < c->n_match && !hit; i++)
                 hit = match_hit(b, c->match[i], from, sender, m, raw);
-            if (hit) conn_queue(c, out.p, out.len, fds, nfds);
+            if (hit && (!nfds || c->fd_ok)) conn_queue(c, b->tx_buf.p, b->tx_buf.len, fds, nfds);
         }
     }
-    buf_free(&out);
 }
 
 static void route(Bus *b, Conn *c, Msg *m, const uint8_t *raw, int *fds, int nfds)
@@ -925,6 +993,10 @@ void whitecube_driver(Bus *b, Conn *c, Msg *m, const uint8_t *raw)
         return;
     }
     if (ifc && !strcmp(ifc, DRIVER ".Monitoring") && !strcmp(mem, "BecomeMonitor")) {
+        if (!b->opt.allow_monitor) {
+            drv_error(b, c, m, "org.freedesktop.DBus.Error.AccessDenied", "BecomeMonitor is disabled");
+            return;
+        }
         if (!m->sig || strcmp(m->sig, "asu")) {
             drv_error(b, c, m, "org.freedesktop.DBus.Error.InvalidArgs", "expected (asu)");
             return;
@@ -972,6 +1044,7 @@ void whitecube_driver(Bus *b, Conn *c, Msg *m, const uint8_t *raw)
                 return;
             }
         }
+        if (!c->monitor) b->n_monitors++;
         c->monitor = true;
         c->monitor_filtered = (np > 0);
         for (int i = 0; i < b->n_names; i++) {
@@ -1232,11 +1305,12 @@ void whitecube_driver(Bus *b, Conn *c, Msg *m, const uint8_t *raw)
 /* ---------------- inbound ---------------- */
 static void active_process(Bus *b, Conn *c)
 {
-    for (;;) {
-        if (c->in.len == 0) return;
+    while (c->in_off < c->in.len) {
+        size_t avail = c->in.len - c->in_off;
+        const uint8_t *cur = c->in.p + c->in_off;
         Msg m; size_t need = 0;
-        WireResult r = wire_parse(c->in.p, c->in.len, &m, &need);
-        if (r == WIRE_NEED_MORE) return;
+        WireResult r = wire_parse(cur, avail, &m, &need);
+        if (r == WIRE_NEED_MORE) break;
         if (r == WIRE_BAD) {
             audit_note(b, "malformed message from %s (pid %ld) - disconnecting",
                        c->registered ? c->uniq : "-", (long)c->pid);
@@ -1256,10 +1330,19 @@ static void active_process(Bus *b, Conn *c)
         if (c->n_infds > 0)
             memmove(c->infds, c->infds + want, (size_t)c->n_infds * sizeof(int));
 
-        route(b, c, &m, c->in.p, fds, nfds);
+        route(b, c, &m, cur, fds, nfds);
         for (int i = 0; i < nfds; i++) close(fds[i]);
-        consume(c, m.total);
+        c->in_off += m.total;
         if (c->closing) return;
+    }
+    if (c->in_off > 0) {
+        if (c->in_off >= c->in.len) {
+            c->in.len = 0;
+        } else {
+            memmove(c->in.p, c->in.p + c->in_off, c->in.len - c->in_off);
+            c->in.len -= c->in_off;
+        }
+        c->in_off = 0;
     }
 }
 
@@ -1270,7 +1353,7 @@ static void conn_read(Bus *b, Conn *c)
     for (;;) {
         size_t room = WC_MAX_MESSAGE - c->in.len;
         if (!room) { conn_shutdown(c); return; }
-        size_t chunk = room < 16384 ? room : 16384;
+        size_t chunk = room < 65536 ? room : 65536;
         if (!buf_reserve(&c->in, chunk)) { conn_shutdown(c); return; }
 
         struct iovec iov;
@@ -1285,6 +1368,12 @@ static void conn_read(Bus *b, Conn *c)
         mh.msg_controllen = sizeof ctl.buf;
 
         ssize_t n = recvmsg(c->fd, &mh, MSG_DONTWAIT | MSG_CMSG_CLOEXEC);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            if (errno != EAGAIN && errno != EWOULDBLOCK) conn_shutdown(c);
+            return;
+        }
+        if (n == 0) { conn_shutdown(c); return; }
         int got = 0;
         for (struct cmsghdr *cm = CMSG_FIRSTHDR(&mh); cm; cm = CMSG_NXTHDR(&mh, cm)) {
             if (cm->cmsg_level != SOL_SOCKET || cm->cmsg_type != SCM_RIGHTS) continue;
@@ -1292,16 +1381,13 @@ static void conn_read(Bus *b, Conn *c)
             int *arr = (int *)CMSG_DATA(cm);
             for (size_t i = 0; i < cnt; i++) {
                 got++;
-                if (c->n_infds < WC_MAX_FDS_CONN) c->infds[c->n_infds++] = arr[i];
-                else close(arr[i]);
+                if (!c->fd_ok || c->state != ST_ACTIVE || c->n_infds >= WC_MAX_FDS_CONN) {
+                    close(arr[i]);
+                    conn_shutdown(c);
+                } else c->infds[c->n_infds++] = arr[i];
             }
         }
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            if (errno != EAGAIN && errno != EWOULDBLOCK) conn_shutdown(c);
-            return;
-        }
-        if (n == 0) { conn_shutdown(c); return; }
+        if (c->closing) return;
         c->in.len += (size_t)n;
         if ((mh.msg_flags & MSG_CTRUNC) || got > WC_MAX_FDS_MSG) {
             audit_note(b, "control message truncated from pid %ld", (long)c->pid);
@@ -1425,9 +1511,16 @@ int bus_loop(Bus *b, volatile sig_atomic_t *stop)
 void bus_destroy(Bus *b)
 {
     if (!b) return;
-    Conn *c = b->conns;
-    while (c) { Conn *n = c->next; conn_free(b, c); c = n; }
+    b->destroying = true;
+    for (Conn *c = b->conns; c; c = c->next) c->closing = true;
+    while (b->conns) {
+        Conn *c = b->conns;
+        b->conns = c->next;
+        conn_free(b, c);
+    }
     for (int i = 0; i < b->n_names; i++) free(b->names[i].name);
+    buf_free(&b->tx_buf);
+    buf_free(&b->fld_buf);
     if (b->epfd >= 0) close(b->epfd);
     free(b);
 }

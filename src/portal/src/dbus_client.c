@@ -309,7 +309,7 @@ void wc_bus_close(wc_bus *b)
     free(b->in);
     free(b->out);
     b->in = b->out = NULL;
-    b->in_len = b->in_cap = b->out_len = b->out_cap = b->out_sent = 0;
+    b->in_off = b->in_len = b->in_cap = b->out_len = b->out_cap = b->out_sent = 0;
     b->dead = true;
 }
 
@@ -526,6 +526,15 @@ int wc_bus_recv(wc_bus *b)
 
     if (b->dead)
         return -1;
+    if (b->in_off > 0) {
+        if (b->in_off >= b->in_len) {
+            b->in_len = 0;
+        } else {
+            memmove(b->in, b->in + b->in_off, b->in_len - b->in_off);
+            b->in_len -= b->in_off;
+        }
+        b->in_off = 0;
+    }
     for (;;) {
         n = recv(b->fd, chunk, sizeof chunk, 0);
         if (n > 0) {
@@ -661,21 +670,26 @@ int wc_bus_next(wc_bus *b, wc_msg *out)
     uint8_t *raw;
     wc_msg m;
 
-    memset(out, 0, sizeof *out);
-    if (b->in_len < 16)
-        return 0;
+    size_t avail;
+    const uint8_t *cur;
 
-    if (b->in[0] != 'l' && b->in[0] != 'B') {
+    memset(out, 0, sizeof *out);
+    avail = b->in_len - b->in_off;
+    if (avail < 16)
+        return 0;
+    cur = b->in + b->in_off;
+
+    if (cur[0] != 'l' && cur[0] != 'B') {
         wc_err("bad endianness byte from bus");
         return -1;
     }
-    if (b->in[3] != 1) {
-        wc_err("unsupported protocol version %u", b->in[3]);
+    if (cur[3] != 1) {
+        wc_err("unsupported protocol version %u", cur[3]);
         return -1;
     }
-    body_len = rd32(b->in + 4, b->in[0] == 'B');
-    serial = rd32(b->in + 8, b->in[0] == 'B');
-    fields_len = rd32(b->in + 12, b->in[0] == 'B');
+    body_len = rd32(cur + 4, cur[0] == 'B');
+    serial = rd32(cur + 8, cur[0] == 'B');
+    fields_len = rd32(cur + 12, cur[0] == 'B');
     if (body_len > WC_MAX_MESSAGE || fields_len > WC_MAX_MESSAGE) {
         wc_err("oversized message rejected (body=%u fields=%u)",
                body_len, fields_len);
@@ -685,13 +699,13 @@ int wc_bus_next(wc_bus *b, wc_msg *out)
     total = header_len + body_len;
     if (total > WC_MAX_MESSAGE)
         return -1;
-    if (b->in_len < total)
+    if (avail < total)
         return 0;
 
     raw = (uint8_t *)malloc(total ? total : 1);
     if (!raw)
         return -1;
-    memcpy(raw, b->in, total);
+    memcpy(raw, cur, total);
 
     memset(&m, 0, sizeof m);
     m.raw = raw;
@@ -702,17 +716,17 @@ int wc_bus_next(wc_bus *b, wc_msg *out)
     m.serial = serial;
     m.body_len = body_len;
 
+    b->in_off += total;
+    if (b->in_off >= b->in_len) {
+        b->in_off = 0;
+        b->in_len = 0;
+    }
     if (!parse_header(&m) || m.type < 1 || m.type > 4) {
         wc_err("malformed message header dropped");
         free(raw);
-        /* consume it so we do not loop forever */
-        memmove(b->in, b->in + total, b->in_len - total);
-        b->in_len -= total;
         return -1;
     }
 
-    memmove(b->in, b->in + total, b->in_len - total);
-    b->in_len -= total;
     *out = m;
     return 1;
 }

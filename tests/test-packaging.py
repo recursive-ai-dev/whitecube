@@ -93,11 +93,15 @@ class Tree(unittest.TestCase):
         unit = (self.stage / 'usr/lib/systemd/system/whitecube-network.service').read_text()
         self.assertIn('ExecStart=/usr/bin/cube-net run', unit)
         bus_unit = (self.stage / 'usr/lib/systemd/user/whitecube-bus.service').read_text()
-        self.assertIn('ExecStart=/usr/bin/whitecube-bus', bus_unit)
+        self.assertIn('ExecStart=/usr/libexec/whitecube/bus-launcher', bus_unit)
+        bus_launcher = self.stage / 'usr/libexec/whitecube/bus-launcher'
+        self.assertTrue(os.access(bus_launcher, os.X_OK))
+        self.assertIn('/usr/bin/whitecube-bus', bus_launcher.read_text())
+        self.assertTrue((self.stage / 'etc/whitecube/bus.conf').is_file())
         portal_unit = (self.stage / 'usr/lib/systemd/user/whitecube-portal.service').read_text()
         self.assertIn('ExecStart=/usr/bin/whitecube-portal', portal_unit)
-        self.assertEqual((self.stage / 'usr/lib/systemd/user/dbus.service').readlink(), Path('whitecube-bus.service'))
-        self.assertEqual((self.stage / 'usr/lib/systemd/user/xdg-desktop-portal.service').readlink(), Path('whitecube-portal.service'))
+        self.assertFalse((self.stage / 'usr/lib/systemd/user/dbus.service').exists())
+        self.assertFalse((self.stage / 'usr/lib/systemd/user/xdg-desktop-portal.service').exists())
         self.assertTrue((self.stage / 'usr/share/xdg-desktop-portal/portals/whitecube.portal').is_file())
 
     def test_network_lockdown_is_packaged_with_boot_ordering_and_conffile(self):

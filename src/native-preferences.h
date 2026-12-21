@@ -1,15 +1,69 @@
 /* Shared, typed dconf overrides. Legacy files remain the inheritance layer. */
 #ifndef WC_NATIVE_PREFERENCES_H
 #define WC_NATIVE_PREFERENCES_H
+#include <fcntl.h>
 #include <gio/gio.h>
+#include <stdbool.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #define WC_PREF_SCHEMA "org.whitecube.desktop"
 static GSettings *wc_prefs;
 static GSettingsSchema *wc_schema;
 static char **wc_pref_keys;
+
+struct wc_dconf_stamp {
+    bool exists;
+    dev_t dev;
+    ino_t ino;
+    off_t size;
+    struct timespec mtim;
+    unsigned char flag;
+};
+
+static inline bool wc_dconf_stamp_read(const char *path, bool read_flag, struct wc_dconf_stamp *out) {
+    struct stat st;
+    memset(out, 0, sizeof(*out));
+    if (stat(path, &st) != 0) return false;
+    out->exists = true;
+    out->dev = st.st_dev;
+    out->ino = st.st_ino;
+    out->size = st.st_size;
+    out->mtim = st.st_mtim;
+    if (read_flag && S_ISREG(st.st_mode)) {
+        int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+        if (fd >= 0) {
+            unsigned char b = 0;
+            if (read(fd, &b, 1) == 1) out->flag = b;
+            close(fd);
+        }
+    }
+    return true;
+}
+
+static inline bool wc_dconf_stamp_eq(const struct wc_dconf_stamp *a, const struct wc_dconf_stamp *b) {
+    if (a->exists != b->exists) return false;
+    if (!a->exists) return true;
+    return a->dev == b->dev && a->ino == b->ino && a->size == b->size &&
+           a->mtim.tv_sec == b->mtim.tv_sec && a->mtim.tv_nsec == b->mtim.tv_nsec &&
+           a->flag == b->flag;
+}
+
+static inline gboolean wc_prefs_dconf_paths(char *cfg_buf, size_t cfg_cap, char *shm_buf, size_t shm_cap) {
+    const char *backend = getenv("GSETTINGS_BACKEND");
+    if (backend && *backend && strcmp(backend, "dconf") != 0) return FALSE;
+    const char *profile = getenv("DCONF_PROFILE");
+    if (profile && *profile) return FALSE;
+    const char *cfg_dir = g_get_user_config_dir();
+    const char *run_dir = g_get_user_runtime_dir();
+    if (!cfg_dir || cfg_dir[0] != '/' || !run_dir || run_dir[0] != '/') return FALSE;
+    int nc = snprintf(cfg_buf, cfg_cap, "%s/dconf/user", cfg_dir);
+    int ns = snprintf(shm_buf, shm_cap, "%s/dconf/user", run_dir);
+    return nc > 0 && (size_t)nc < cfg_cap && ns > 0 && (size_t)ns < shm_cap;
+}
 
 static inline gboolean wc_prefs_init(void) {
     if (wc_prefs) return TRUE;
@@ -56,10 +110,8 @@ static inline char *wc_pref_text(GVariant *value) {
     if (g_variant_is_of_type(value, G_VARIANT_TYPE_BOOLEAN)) return g_strdup(g_variant_get_boolean(value) ? "1" : "0");
     return g_variant_print(value, FALSE);
 }
-/* Return only explicit overrides: resetting restores the user's original file. */
-static inline char *wc_pref_override(const char *config) {
-    char key[64]; wc_pref_name(config, key, sizeof(key));
-    if (!wc_pref_known(config)) return NULL;
+/* Internal helper for an already-known hyphenated schema key. */
+static inline char *wc_pref_override_key(const char *key) {
     GVariant *value = g_settings_get_user_value(wc_prefs, key);
     if (!value) return NULL;
     GSettingsSchemaKey *schema_key = g_settings_schema_get_key(wc_schema, key);
@@ -80,26 +132,79 @@ static inline char *wc_pref_override(const char *config) {
     }
     return text;
 }
+/* Return only explicit overrides: resetting restores the user's original file. */
+static inline char *wc_pref_override(const char *config) {
+    char key[64]; wc_pref_name(config, key, sizeof(key));
+    if (!wc_prefs_init() || !g_settings_schema_has_key(wc_schema, key)) return NULL;
+    return wc_pref_override_key(key);
+}
 typedef void (*wc_pref_visitor)(const char *, const char *, void *);
 static inline void wc_prefs_visit(wc_pref_visitor visitor, void *data) {
     if (!wc_prefs_init()) return;
     while (g_main_context_iteration(NULL, FALSE)) {}
     for (char **key = wc_pref_keys; *key; key++) {
-        char config[64]; g_strlcpy(config, *key, sizeof(config));
-        for (char *p = config; *p; p++) if (*p == '-') *p = '_';
-        char *value = wc_pref_override(config);
-        if (value) { visitor(config, value, data); g_free(value); }
+        char *value = wc_pref_override_key(*key);
+        if (value) {
+            char config[64]; g_strlcpy(config, *key, sizeof(config));
+            for (char *p = config; *p; p++) if (*p == '-') *p = '_';
+            visitor(config, value, data);
+            g_free(value);
+        }
     }
 }
 static inline gboolean wc_prefs_changed(void) {
     static char *previous;
+    static bool have_stat;
+    static struct wc_dconf_stamp prev_cfg, prev_shm;
     if (!wc_prefs_init()) return FALSE;
-    while (g_main_context_iteration(NULL, FALSE)) {}
-    GString *state = g_string_new(NULL);
-    for (char **key = wc_pref_keys; *key; key++) {
-        char *value = wc_pref_override(*key);
-        g_string_append_printf(state, "%s=%zu:%s\n", *key, value ? strlen(value) : 0, value ? value : "");
-        g_free(value);
+    gboolean dispatched = FALSE;
+    while (g_main_context_iteration(NULL, FALSE)) dispatched = TRUE;
+    char cfg_path[512], shm_path[512];
+    bool use_stat = wc_prefs_dconf_paths(cfg_path, sizeof(cfg_path), shm_path, sizeof(shm_path));
+    struct wc_dconf_stamp pre_cfg, pre_shm;
+    if (use_stat) {
+        wc_dconf_stamp_read(cfg_path, false, &pre_cfg);
+        wc_dconf_stamp_read(shm_path, true, &pre_shm);
+        if (previous && !dispatched && have_stat &&
+            pre_shm.flag == 0 &&
+            wc_dconf_stamp_eq(&pre_cfg, &prev_cfg) &&
+            wc_dconf_stamp_eq(&pre_shm, &prev_shm)) {
+            return FALSE;
+        }
+    }
+    GString *state = NULL;
+    bool stable = false;
+    struct wc_dconf_stamp post_cfg, post_shm;
+    for (int pass = 0; pass < 2; pass++) {
+        if (pass > 0 && use_stat) {
+            wc_dconf_stamp_read(cfg_path, false, &pre_cfg);
+            wc_dconf_stamp_read(shm_path, true, &pre_shm);
+        }
+        if (state) g_string_truncate(state, 0);
+        else state = g_string_new(NULL);
+        for (char **key = wc_pref_keys; *key; key++) {
+            char *value = wc_pref_override_key(*key);
+            g_string_append_printf(state, "%s=%zu:%s\n", *key, value ? strlen(value) : 0, value ? value : "");
+            g_free(value);
+        }
+        if (!use_stat) break;
+        wc_dconf_stamp_read(cfg_path, false, &post_cfg);
+        wc_dconf_stamp_read(shm_path, true, &post_shm);
+        if (post_shm.flag == 0 &&
+            wc_dconf_stamp_eq(&pre_cfg, &post_cfg) &&
+            wc_dconf_stamp_eq(&pre_shm, &post_shm)) {
+            stable = true;
+            break;
+        }
+    }
+    if (use_stat) {
+        if (stable) {
+            have_stat = true;
+            prev_cfg = post_cfg;
+            prev_shm = post_shm;
+        } else {
+            have_stat = false;
+        }
     }
     gboolean changed = g_strcmp0(previous, state->str) != 0;
     g_free(previous); previous = g_string_free(state, FALSE);

@@ -75,7 +75,7 @@ struct table {
 	bool loading, loaded; char err[256]; double stamp;
 };
 enum { T_NET, T_SCAN, T_POWER, T_SOUND, T_SYS, T_DISKS, T_USERS, T_UPDATES, T_ZONES,
-	T_LAYOUTS, T_VARIANTS, T_SERVICES, T_FW, T_PRIVACY, T_COUNT };
+	T_LAYOUTS, T_VARIANTS, T_SERVICES, T_FW, T_PRIVACY, T_BUS, T_COUNT };
 static struct table tables[T_COUNT];
 
 static void table_set(struct table *t, const char *out) {
@@ -153,7 +153,7 @@ static bool g_have_password;
 
 struct pending {
 	bool used; char label[96]; enum priv priv; enum chain chain;
-	char args[6][256]; int nargs; char input[12288];
+	char args[8][256]; int nargs; char input[12288];
 };
 
 static void toast(const char *fmt, ...);
@@ -238,9 +238,9 @@ static bool job_launch(int table, const char *label, enum priv priv, enum chain 
 // Load a helper read into a table (no-op while one is already running).
 static void load(int table, enum priv priv, int nargs, ...) {
 	if (job_running(table)) return;
-	char args[6][256] = {{0}};
+	char args[8][256] = {{0}};
 	va_list ap; va_start(ap, nargs);
-	for (int i = 0; i < nargs && i < 6; i++) copy(args[i], 256, va_arg(ap, const char *));
+	for (int i = 0; i < nargs && i < 8; i++) copy(args[i], 256, va_arg(ap, const char *));
 	va_end(ap);
 	job_launch(table, "", priv, C_NONE, NULL, nargs, args);
 }
@@ -273,7 +273,7 @@ static void action(const char *label, enum priv priv, int nargs, ...) {
 	struct pending p = {0};
 	p.used = true; p.priv = priv; copy(p.label, sizeof(p.label), label);
 	va_list ap; va_start(ap, nargs);
-	for (int i = 0; i < nargs && i < 6; i++) copy(p.args[i], 256, va_arg(ap, const char *));
+	for (int i = 0; i < nargs && i < 8; i++) copy(p.args[i], 256, va_arg(ap, const char *));
 	va_end(ap);
 	p.nargs = nargs;
 	run_pending(&p);
@@ -288,7 +288,7 @@ static struct pending make_pending(const char *label, enum priv priv, int nargs,
 	struct pending p = {0};
 	p.used = true; p.priv = priv; copy(p.label, sizeof(p.label), label);
 	va_list ap; va_start(ap, nargs);
-	for (int i = 0; i < nargs && i < 6; i++) copy(p.args[i], 256, va_arg(ap, const char *));
+	for (int i = 0; i < nargs && i < 8; i++) copy(p.args[i], 256, va_arg(ap, const char *));
 	va_end(ap);
 	p.nargs = nargs;
 	return p;
@@ -745,7 +745,8 @@ static struct {
 	struct wl_seat *seat; struct wl_keyboard *kbd; struct wl_pointer *ptr;
 	struct wl_surface *surface; struct xdg_surface *xsurf; struct xdg_toplevel *top;
 	struct wl_cursor_theme *cursor_theme; struct wl_surface *cursor_surface;
-	int w, h, pending_w, pending_h; bool configured, closed, dirty;
+	bool cursor_ready; int cursor_hx, cursor_hy;
+	int w, h, pending_w, pending_h, opaque_w, opaque_h; bool configured, closed, dirty;
 	struct buffer bufs[2];
 	struct xkb_context *xkb; struct xkb_keymap *keymap; struct xkb_state *xstate;
 	struct xkb_compose_state *compose;
@@ -772,7 +773,7 @@ static struct buffer *get_buffer(void) {
 			if (b->data == MAP_FAILED) { b->data = NULL; close(fd); return NULL; }
 			struct wl_shm_pool *pool = wl_shm_create_pool(g.shm, fd, (int32_t)size);
 			if (!pool) { munmap(b->data, size); b->data = NULL; close(fd); return NULL; }
-			b->wb = wl_shm_pool_create_buffer(pool, 0, g.w, g.h, stride, WL_SHM_FORMAT_ARGB8888);
+			b->wb = wl_shm_pool_create_buffer(pool, 0, g.w, g.h, stride, WL_SHM_FORMAT_XRGB8888);
 			wl_shm_pool_destroy(pool); close(fd);
 			if (!b->wb) { munmap(b->data, size); b->data = NULL; return NULL; }
 			wl_buffer_add_listener(b->wb, &buffer_listener, b);
@@ -786,11 +787,11 @@ static struct buffer *get_buffer(void) {
 // ------------------------------------------------------------------ UI core
 
 enum page { PG_NETWORK, PG_DISPLAY, PG_APPEARANCE, PG_KEYBOARD, PG_SOUND, PG_POWER,
-	PG_PRIVACY, PG_FIREWALL, PG_SERVICES, PG_USERS, PG_UPDATES, PG_SYSTEM, PG_POINTER, PG_ADVANCED, PG_COUNT };
+	PG_PRIVACY, PG_FIREWALL, PG_SERVICES, PG_USERS, PG_UPDATES, PG_SYSTEM, PG_POINTER, PG_BUS, PG_ADVANCED, PG_COUNT };
 static const char *page_names[PG_COUNT] = { "Network", "Display", "Appearance", "Keyboard", "Sound",
-	"Power", "Privacy", "Firewall", "Services", "Users", "Updates", "System", "Mouse & touchpad", "Advanced" };
+	"Power", "Privacy", "Firewall", "Services", "Users", "Updates", "System", "Mouse & touchpad", "Bus", "Advanced" };
 static const char *page_keys[PG_COUNT] = { "network", "display", "appearance", "keyboard", "sound",
-	"power", "privacy", "firewall", "services", "users", "updates", "system", "pointer", "advanced" };
+	"power", "privacy", "firewall", "services", "users", "updates", "system", "pointer", "bus", "advanced" };
 
 enum hit_kind { H_BUTTON, H_FIELD, H_SLIDER, H_SIDEBAR };
 struct hit { double x, y, w, h; int id; enum hit_kind kind; };
@@ -801,7 +802,7 @@ static struct {
 	double scroll[PG_COUNT], content_h, view_top, view_h, sidebar_scroll;
 	int privacy_section;
 	char toast[256]; double toast_until;
-	cairo_t *cr; bool focus_visible;
+	cairo_t *cr; PangoLayout *layout; double frame_h; bool focus_visible;
 	double cx, cy, cw; // flow cursor for the page content
 	double row_x, row_h; bool in_row;
 } ui = { .focus = -1, .clicked = -1, .submit = -1, .active = -1, .released = -1 };
@@ -889,17 +890,27 @@ static void fonts_free(void) {
 // Draw (or just measure, when color is NULL) text; returns height; *w_out gets width.
 static double text_ex(double x, double y, const char *s, double px, bool bold, bool mono, const double *color,
 		      double maxw, bool wrap, double *w_out) {
-	PangoLayout *l = pango_cairo_create_layout(ui.cr);
+	bool owned = ui.layout == NULL;
+	PangoLayout *l = owned ? pango_cairo_create_layout(ui.cr) : ui.layout;
 	pango_layout_set_font_description(l, font_for(px, bold, mono));
 	pango_layout_set_text(l, s ? s : "", -1);
 	if (maxw > 0) {
 		pango_layout_set_width(l, (int)(maxw * PANGO_SCALE));
-		if (wrap) pango_layout_set_wrap(l, PANGO_WRAP_WORD_CHAR);
-		else pango_layout_set_ellipsize(l, PANGO_ELLIPSIZE_END);
+		if (wrap) {
+			pango_layout_set_ellipsize(l, PANGO_ELLIPSIZE_NONE);
+			pango_layout_set_wrap(l, PANGO_WRAP_WORD_CHAR);
+		} else {
+			pango_layout_set_ellipsize(l, PANGO_ELLIPSIZE_END);
+		}
+	} else {
+		pango_layout_set_width(l, -1);
+		pango_layout_set_ellipsize(l, PANGO_ELLIPSIZE_NONE);
 	}
 	int w, h; pango_layout_get_pixel_size(l, &w, &h);
-	if (color) { set_rgb(color); cairo_move_to(ui.cr, x, y); pango_cairo_show_layout(ui.cr, l); }
-	g_object_unref(l);
+	if (color && (ui.frame_h <= 0 || (y + h >= 0 && y <= ui.frame_h))) {
+		set_rgb(color); cairo_move_to(ui.cr, x, y); pango_cairo_show_layout(ui.cr, l);
+	}
+	if (owned) g_object_unref(l);
 	if (w_out) *w_out = w;
 	return h;
 }
@@ -910,9 +921,11 @@ static double text_w(const char *s, double px, bool bold) {
 	double w; text_ex(0, 0, s, px, bold, false, NULL, 0, false, &w); return w;
 }
 static void rect(double x, double y, double w, double h, const double c[3]) {
+	if (ui.frame_h > 0 && (y + h < 0 || y > ui.frame_h)) return;
 	set_rgb(c); cairo_rectangle(ui.cr, x, y, w, h); cairo_fill(ui.cr);
 }
 static void frame_rect(double x, double y, double w, double h, const double c[3], double lw) {
+	if (ui.frame_h > 0 && (y + h + lw < 0 || y - lw > ui.frame_h)) return;
 	set_rgb(c); cairo_set_line_width(ui.cr, lw);
 	cairo_rectangle(ui.cr, x + lw / 2, y + lw / 2, w - lw, h - lw); cairo_stroke(ui.cr);
 }
@@ -1141,6 +1154,7 @@ static void refresh_page(bool force) {
 	case PG_USERS: if (force || !tables[T_USERS].loaded) load(T_USERS, P_USER, 1, "users"); break;
 	case PG_UPDATES: if (force || !tables[T_UPDATES].loaded) load(T_UPDATES, P_USER, 1, "updates"); break;
 	case PG_KEYBOARD: if (!tables[T_LAYOUTS].loaded) load(T_LAYOUTS, P_USER, 1, "layouts"); break;
+	case PG_BUS: if (force || !tables[T_BUS].loaded) load(T_BUS, P_USER, 1, "bus"); break;
 	case PG_SYSTEM:
 		if (STALE(T_SYS)) load(T_SYS, P_USER, 1, "system");
 		if (force || !tables[T_DISKS].loaded) load(T_DISKS, P_USER, 1, "disks");
@@ -1543,6 +1557,69 @@ static const char *pref_origin(const char *key) {
 	for (int i = 0; i < ncfg_sys; i++) if (!strcmp(cfg_sys[i].key, key)) return "System Whitecube config file";
 	return "Built-in / input-device default";
 }
+// ---------------------------------------------------------------- bus page
+static void bus_field(const char *label, struct field *f, const char *placeholder, bool *submit) {
+	flow_newline();
+	ui.cy += 4 * S;
+	text(ui.cx, ui.cy, label, F(), false, C_MUTED, ui.cw);
+	ui.cy += F() * 1.25 + 6 * S;
+	*submit |= textfield(f, placeholder, fmin(ui.cw, 460 * S), false);
+	flow_newline();
+}
+
+static void page_bus(void) {
+	static struct {
+		char *raw;
+		struct field socket, allow_file, allows, file_patterns;
+		int audit, seccomp, insecure;
+	} bs;
+	struct table *t = &tables[T_BUS];
+	status_line(T_BUS);
+	if (t->loaded && t->data && (!bs.raw || strcmp(bs.raw, t->data))) {
+		for (int i = 0; i < t->n; i++) {
+			struct row *r = &t->rows[i];
+			if (r->n < 2 || strcmp(r->f[0], "bus")) continue;
+			if (!strcmp(r->f[1], "config") && r->n >= 7) {
+				copy(bs.socket.buf, sizeof(bs.socket.buf), r->f[2]);
+				bs.audit = atoi(r->f[3]) ? 1 : 0;
+				bs.seccomp = !strcmp(r->f[4], "errno") ? 1 : !strcmp(r->f[4], "off") ? 2 : 0;
+				bs.insecure = atoi(r->f[5]) ? 1 : 0;
+				copy(bs.allow_file.buf, sizeof(bs.allow_file.buf), r->f[6]);
+				copy(bs.allows.buf, sizeof(bs.allows.buf), r->n > 7 ? r->f[7] : "");
+			} else if (!strcmp(r->f[1], "allow-file-patterns") && r->n >= 2) {
+				copy(bs.file_patterns.buf, sizeof(bs.file_patterns.buf), r->n > 2 ? r->f[2] : "");
+			}
+		}
+		free(bs.raw); bs.raw = strdup(t->data);
+	}
+	heading("Session bus");
+	para("whitecube-bus is the active session bus, started by the whitecube-bus user service. Saving restarts it.", NULL);
+	heading("Connection");
+	bool submit = false;
+	bus_field("Socket path (empty = $XDG_RUNTIME_DIR/bus)", &bs.socket, "/run/user/1000/bus", &submit);
+	bus_field("Allow-file path", &bs.allow_file, "/etc/whitecube/bus-allow.conf", &submit);
+	heading("Security");
+	if (toggle("Audit routing log", bs.audit, true)) bs.audit = !bs.audit;
+	const char *modes[3] = { "kill", "errno", "off" };
+	const char *descs[3] = { "kill process on policy violation (recommended)", "return errno (default)", "no syscall filter" };
+	for (int i = 0; i < 3; i++)
+		if (list_row(modes[i], descs[i], bs.seccomp == i, NULL)) bs.seccomp = i;
+	if (toggle("Allow insecure socket directory (testing only)", bs.insecure, true)) bs.insecure = !bs.insecure;
+	heading("Name allowlists");
+	para("Well-known D-Bus names these patterns permit, space separated. 'foo.*' matches the foo prefix.", NULL);
+	bus_field("Extra --allow patterns", &bs.allows, "org.example.*", &submit);
+	bus_field("Allow-file patterns", &bs.file_patterns, "org.chromium.Chromium.*", &submit);
+	row_end();
+	if (button_ex("Save bus settings", true, false, true) || submit) {
+		char audit[2], insecure[2];
+		snprintf(audit, sizeof(audit), "%d", bs.audit);
+		snprintf(insecure, sizeof(insecure), "%d", bs.insecure);
+		action("Save bus settings", P_PASS, 8, "bus-set", bs.socket.buf, audit, modes[bs.seccomp], insecure,
+		       bs.allow_file.buf, bs.allows.buf, bs.file_patterns.buf);
+		toast("Saving bus settings…");
+	}
+}
+
 static void page_advanced(void) {
 	if (!wc_prefs_init()) { para("The Whitecube settings schema is missing. Reinstall the Whitecube bundle.", C_BAD); return; }
 	para("Whitecube preferences. Changes apply live in the updated desktop. Reset removes only the selected override and restores the inherited config or device default.", NULL);
@@ -1552,8 +1629,12 @@ static void page_advanced(void) {
 	}
 	if (toggle("Only my overrides", advanced.modified_only, true)) { advanced.modified_only = !advanced.modified_only; advanced.offset = 0; }
 	row_end();
-	gsize count = g_strv_length(wc_pref_keys);
-	qsort(wc_pref_keys, count, sizeof(char *), pref_compare);
+	static bool keys_sorted;
+	if (!keys_sorted) {
+		gsize count = g_strv_length(wc_pref_keys);
+		qsort(wc_pref_keys, count, sizeof(char *), pref_compare);
+		keys_sorted = true;
+	}
 	int matches = 0;
 	for (char **key = wc_pref_keys; *key; key++) {
 		GSettingsSchemaKey *sk = g_settings_schema_get_key(wc_schema, *key);
@@ -2033,7 +2114,8 @@ static void draw_modal(double W, double H) {
 }
 
 static void draw(cairo_t *cr, double W, double H) {
-	ui.cr = cr; ui.idc = 0; ui.nhits = 0; ui.edit = NULL; ui.modal_first = 1 << 30;
+	ui.cr = cr; ui.frame_h = H; ui.layout = pango_cairo_create_layout(cr);
+	ui.idc = 0; ui.nhits = 0; ui.edit = NULL; ui.modal_first = 1 << 30;
 	settings_palette();
 	rect(0, 0, W, H, C_BG);
 	// Sidebar
@@ -2101,6 +2183,7 @@ static void draw(cairo_t *cr, double W, double H) {
 	case PG_UPDATES: page_updates(); break;
 	case PG_SYSTEM: page_system(); break;
 	case PG_POINTER: page_pointer(); break;
+	case PG_BUS: page_bus(); break;
 	case PG_ADVANCED: page_advanced(); break;
 	default: break;
 	}
@@ -2122,13 +2205,23 @@ static void draw(cairo_t *cr, double W, double H) {
 	}
 	if (modal.kind != M_NONE) draw_modal(W, H);
 	ui.clicked = ui.submit = ui.released = -1; ui.key_step = 0;
+	if (ui.layout) { g_object_unref(ui.layout); ui.layout = NULL; }
 }
 
 static void redraw(void) {
 	if (!g.configured || g.closed || !g.surface) return;
 	struct buffer *b = get_buffer();
 	if (!b) return; // both busy; the release will trigger another frame
-	cairo_surface_t *cs = cairo_image_surface_create_for_data(b->data, CAIRO_FORMAT_ARGB32, g.w, g.h, g.w * 4);
+	if (g.compositor && (g.opaque_w != g.w || g.opaque_h != g.h)) {
+		struct wl_region *opaque = wl_compositor_create_region(g.compositor);
+		if (opaque) {
+			wl_region_add(opaque, 0, 0, g.w, g.h);
+			wl_surface_set_opaque_region(g.surface, opaque);
+			wl_region_destroy(opaque);
+			g.opaque_w = g.w; g.opaque_h = g.h;
+		}
+	}
+	cairo_surface_t *cs = cairo_image_surface_create_for_data(b->data, CAIRO_FORMAT_RGB24, g.w, g.h, g.w * 4);
 	cairo_t *cr = cairo_create(cs);
 	if (cairo_surface_status(cs) != CAIRO_STATUS_SUCCESS || cairo_status(cr) != CAIRO_STATUS_SUCCESS) {
 		cairo_destroy(cr); cairo_surface_destroy(cs);
@@ -2298,15 +2391,19 @@ static void kb_repeat(void *d, struct wl_keyboard *k, int32_t rate, int32_t dela
 static const struct wl_keyboard_listener kb_listener = { kb_keymap, kb_enter, kb_leave, kb_key, kb_mods, kb_repeat };
 
 static void set_cursor(uint32_t serial) {
-	if (!g.cursor_theme) return;
-	struct wl_cursor *c = wl_cursor_theme_get_cursor(g.cursor_theme, "left_ptr");
-	if (!c) c = wl_cursor_theme_get_cursor(g.cursor_theme, "default");
-	if (!c || !c->image_count) return;
-	struct wl_cursor_image *img = c->images[0];
-	wl_surface_attach(g.cursor_surface, wl_cursor_image_get_buffer(img), 0, 0);
-	wl_surface_damage_buffer(g.cursor_surface, 0, 0, img->width, img->height);
-	wl_surface_commit(g.cursor_surface);
-	wl_pointer_set_cursor(g.ptr, serial, g.cursor_surface, img->hotspot_x, img->hotspot_y);
+	if (!g.cursor_theme || !g.cursor_surface) return;
+	if (!g.cursor_ready) {
+		struct wl_cursor *c = wl_cursor_theme_get_cursor(g.cursor_theme, "left_ptr");
+		if (!c) c = wl_cursor_theme_get_cursor(g.cursor_theme, "default");
+		if (!c || !c->image_count) return;
+		struct wl_cursor_image *img = c->images[0];
+		wl_surface_attach(g.cursor_surface, wl_cursor_image_get_buffer(img), 0, 0);
+		wl_surface_damage_buffer(g.cursor_surface, 0, 0, img->width, img->height);
+		wl_surface_commit(g.cursor_surface);
+		g.cursor_hx = (int)img->hotspot_x; g.cursor_hy = (int)img->hotspot_y;
+		g.cursor_ready = true;
+	}
+	wl_pointer_set_cursor(g.ptr, serial, g.cursor_surface, g.cursor_hx, g.cursor_hy);
 }
 static void ptr_enter(void *d, struct wl_pointer *p, uint32_t serial, struct wl_surface *s, wl_fixed_t x, wl_fixed_t y) {
 	g.px = wl_fixed_to_double(x); g.py = wl_fixed_to_double(y); set_cursor(serial);
@@ -2464,6 +2561,34 @@ static void cleanup_settings(void) {
 	if (g.display) { wl_display_disconnect(g.display); g.display = NULL; }
 }
 
+struct settings_file_stamp { bool known, exists; dev_t dev; ino_t ino; off_t size; struct timespec mtim; };
+static bool settings_stamp_changed(const char *path, struct settings_file_stamp *sp) {
+	struct stat st;
+	bool exists = path && path[0] && stat(path, &st) == 0;
+	bool changed = !sp->known || exists != sp->exists ||
+		(exists && (st.st_dev != sp->dev || st.st_ino != sp->ino || st.st_size != sp->size ||
+		            st.st_mtim.tv_sec != sp->mtim.tv_sec || st.st_mtim.tv_nsec != sp->mtim.tv_nsec));
+	sp->known = true; sp->exists = exists;
+	if (exists) { sp->dev = st.st_dev; sp->ino = st.st_ino; sp->size = st.st_size; sp->mtim = st.st_mtim; }
+	return changed;
+}
+static bool poll_external_settings(void) {
+	static struct settings_file_stamp stamps[3];
+	char user_cfg[512], acc_path[512];
+	user_config_path(user_cfg, sizeof(user_cfg));
+	state_path(acc_path, sizeof(acc_path), "accessibility.json");
+	bool cfg_dirty = settings_stamp_changed(user_cfg, &stamps[0]);
+	cfg_dirty |= settings_stamp_changed("/etc/whitecube/config", &stamps[1]);
+	cfg_dirty |= wc_prefs_changed();
+	if (cfg_dirty) cfg_load();
+	bool acc_dirty = false;
+	if (ui.active < 0) {
+		acc_dirty = settings_stamp_changed(acc_path, &stamps[2]);
+		if (acc_dirty) { acc_load(); S = acc.ui_scale / 100.0; }
+	}
+	return cfg_dirty || acc_dirty;
+}
+
 static void settings_usage(FILE *out) {
 	fprintf(out, "usage: cube-settings [--help] [--version] [--page NAME] [--section overview|desktop|activity|devices|browser] | [--section NAME] --render NAME FILE.png [WxH]\npages:");
 	for (int k = 0; k < PG_COUNT; k++) fprintf(out, " %s", page_keys[k]);
@@ -2583,6 +2708,7 @@ int main(int argc, char **argv) {
 		sfd = signalfd(-1, &sigmask, SFD_NONBLOCK | SFD_CLOEXEC);
 	struct itimerspec tick = { {2, 0}, {2, 0} };
 	timerfd_settime(tick_fd, 0, &tick, NULL);
+	poll_external_settings();
 	refresh_page(true);
 
 	while (!g.closed) {
@@ -2609,9 +2735,8 @@ int main(int argc, char **argv) {
 		wl_display_dispatch_pending(g.display);
 		uint64_t ticks;
 		if (fds[1].revents & POLLIN && read(tick_fd, &ticks, sizeof(ticks)) > 0) {
-			cfg_load();
-			if (ui.active < 0) { acc_load(); S = acc.ui_scale / 100.0; }
-			refresh_page(false); request_redraw();
+			if (poll_external_settings()) request_redraw();
+			refresh_page(false);
 			if (ui.toast[0] && now_s() >= ui.toast_until) { ui.toast[0] = 0; request_redraw(); }
 		}
 		if (fds[2].revents & POLLIN && read(g.repeat_fd, &ticks, sizeof(ticks)) > 0 && g.repeat_key)

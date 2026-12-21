@@ -62,18 +62,33 @@ static const struct rule RULES[] = {
 #define COS_DWELL_S 22.0
 #define COS_FINAL_DWELL_S 40.0
 #define COS_REWIND_S 12.0
+#define CUBE_CACHE_MAX_R 128
+struct cube_sprite_cache {
+	int r, sw, sh, ox, oy;
+	uint16_t row_lo[2 * CUBE_CACHE_MAX_R + 3], row_hi[2 * CUBE_CACHE_MAX_R + 3];
+	uint8_t row_solid[2 * CUBE_CACHE_MAX_R + 3];
+	uint32_t *pix; // 9 * sw * sh
+};
+struct cos_planet_px {
+	uint32_t off, col_aux;
+	uint16_t lon_u16;
+	uint8_t my, shade_u8, pf2_u8, ice_u8, cloud_k_u8, gy_frac;
+};
 struct cosmos_star { float x, y, mag; double born; };
 struct cosmos {
 	bool on, want_on, auto_zoom;
 	double zoom, speed, t, dwell, uni_t;
 	int dir, target, obs;
 	unsigned seed; // fixed for a cosmos session so rule changes do not redraw the continents
-	float *dens, *hmap, *cmap, dmean, dscale;
+	unsigned noise_seed;
+	float *dens, *hmap, *cmap, *cont_map, dmean, dscale;
 	int dw, dh;
 	uint32_t *layer; size_t layer_n;
 	float *gas; size_t gas_n;
+	struct cos_planet_px *planet_px; size_t planet_n, planet_cap;
+	int planet_w, planet_h, planet_r, planet_step;
 	struct cosmos_star stars[COS_STARS]; int nstars, star_next;
-	float *wx, *wy, *wb, nodex[36], nodey[36]; int nnodes, nedges, edge_a[72], edge_b[72];
+	float *wx, *wy, *wb, *wdist, nodex[36], nodey[36]; int nnodes, nedges, edge_a[72], edge_b[72];
 	uint64_t last_ms;
 };
 
@@ -114,9 +129,14 @@ struct ca {
 	char control_path[108];
 	bool volume, paused, edit, manual, pressure, reduced_motion, on_battery, spin, idle;
 	int thermal;
-	int depth, slice, draw_button, effective_fps;
+	int depth, slice, draw_button, effective_fps, armed_fps;
 	double yaw, pointer_x, pointer_y;
-	uint64_t last_pressure_ms;
+	uint64_t last_pressure_ms, last_sysfs_scan_ms;
+	char state_dir[512]; bool state_dir_checked;
+	struct timespec acc_mtime; off_t acc_size; ino_t acc_ino; bool acc_have_stat;
+	char thermal_paths[32][128]; int n_thermal;
+	char power_paths[16][128]; uint8_t power_kind[16]; int n_power; // 1=sys battery, 2=mains/usb
+	struct cube_sprite_cache sprite;
 	// outputs: the one this process draws, or all of them when supervising
 	struct output_ref outs[MAX_OUTPUTS]; int nouts;
 	struct wl_output *target, *entered;
@@ -315,16 +335,36 @@ static void reseed(struct ca *c) { reseed_from(c, rnd(c)); }
 
 // A true periodic volume: each cell reads all 26 surrounding voxels. B5/S4,5.
 static void sim_step_volume(struct ca *c) {
-	for (int z = 0; z < c->depth; z++) for (int y = 0; y < c->rows; y++) for (int x = 0; x < c->cols; x++) {
-		int n = 0;
-		for (int dz = -1; dz <= 1; dz++) for (int dy = -1; dy <= 1; dy++) for (int dx = -1; dx <= 1; dx++) {
-			if (!dx && !dy && !dz) continue;
-			int zz = (z + dz + c->depth) % c->depth, yy = (y + dy + c->rows) % c->rows, xx = (x + dx + c->cols) % c->cols;
-			n += c->grid[(zz * c->rows + yy) * c->cols + xx];
+	int D = c->depth, R = c->rows, C = c->cols;
+	size_t stride_z = (size_t)R * C;
+	const uint8_t *restrict grid = c->grid;
+	uint8_t *restrict next = c->next;
+	uint8_t *restrict age = c->age;
+	for (int z = 0; z < D; z++) {
+		int zm = z ? z - 1 : D - 1, zp = z + 1 < D ? z + 1 : 0;
+		const uint8_t *gz0 = grid + (size_t)zm * stride_z;
+		const uint8_t *gz1 = grid + (size_t)z * stride_z;
+		const uint8_t *gz2 = grid + (size_t)zp * stride_z;
+		uint8_t *nz = next + (size_t)z * stride_z;
+		uint8_t *az = age + (size_t)z * stride_z;
+		for (int y = 0; y < R; y++) {
+			int ym = y ? y - 1 : R - 1, yp = y + 1 < R ? y + 1 : 0;
+			size_t r0 = (size_t)ym * C, r1 = (size_t)y * C, r2 = (size_t)yp * C;
+			const uint8_t *s00 = gz0 + r0, *s01 = gz0 + r1, *s02 = gz0 + r2;
+			const uint8_t *s10 = gz1 + r0, *s11 = gz1 + r1, *s12 = gz1 + r2;
+			const uint8_t *s20 = gz2 + r0, *s21 = gz2 + r1, *s22 = gz2 + r2;
+			uint8_t *nr = nz + r1, *ar = az + r1;
+			for (int x = 0; x < C; x++) {
+				int xm = x ? x - 1 : C - 1, xp = x + 1 < C ? x + 1 : 0;
+				int n = s00[xm] + s00[x] + s00[xp] + s01[xm] + s01[x] + s01[xp] + s02[xm] + s02[x] + s02[xp]
+				      + s10[xm] + s10[x] + s10[xp] + s11[xm]          + s11[xp] + s12[xm] + s12[x] + s12[xp]
+				      + s20[xm] + s20[x] + s20[xp] + s21[xm] + s21[x] + s21[xp] + s22[xm] + s22[x] + s22[xp];
+				uint8_t alive = s11[x];
+				uint8_t out = (uint8_t)(n == 5 || (alive && n == 4));
+				nr[x] = out;
+				ar[x] = out ? (uint8_t)(ar[x] < 255 ? ar[x] + 1 : 255) : 0;
+			}
 		}
-		int i = (z * c->rows + y) * c->cols + x;
-		c->next[i] = n == 5 || (c->grid[i] && n == 4);
-		c->age[i] = c->next[i] ? (c->age[i] < 255 ? c->age[i] + 1 : 255) : 0;
 	}
 	uint8_t *swap = c->grid; c->grid = c->next; c->next = swap; c->tick++;
 }
@@ -332,21 +372,52 @@ static void sim_step(struct ca *c) {
 	if (c->volume) { sim_step_volume(c); return; }
 	const struct rule *r = rule_of(c);
 	int cols = c->cols, rows = c->rows;
-	for (int y = 0; y < rows; y++) {
-		int yu = (y - 1 + rows) % rows, yd = (y + 1) % rows;
-		for (int x = 0; x < cols; x++) {
-			int xl = (x - 1 + cols) % cols, xr = (x + 1) % cols;
-			int n = c->grid[yu*cols+xl] + c->grid[yu*cols+x] + c->grid[yu*cols+xr]
-			      + c->grid[y*cols+xl]  + c->grid[y*cols+xr]
-			      + c->grid[yd*cols+xl] + c->grid[yd*cols+x] + c->grid[yd*cols+xr];
-			int alive = c->grid[y*cols+x];
-			int out = alive ? ((r->surv >> n) & 1) : ((r->birth >> n) & 1);
-			c->next[y*cols+x] = out;
-			if (out) {
-				int a = c->age[y*cols+x];
-				c->age[y*cols+x] = a < 255 ? a + 1 : 255;
-			} else {
-				c->age[y*cols+x] = 0;
+	uint16_t birth = r->birth, surv = r->surv;
+	const uint8_t *restrict grid = c->grid;
+	uint8_t *restrict next = c->next;
+	uint8_t *restrict age = c->age;
+	if (cols < 3) {
+		for (int y = 0; y < rows; y++) {
+			int yu = y ? y - 1 : rows - 1, yd = y + 1 < rows ? y + 1 : 0;
+			for (int x = 0; x < cols; x++) {
+				int xl = x ? x - 1 : cols - 1, xr = x + 1 < cols ? x + 1 : 0;
+				int n = grid[yu*cols+xl] + grid[yu*cols+x] + grid[yu*cols+xr]
+				      + grid[y*cols+xl]  + grid[y*cols+xr]
+				      + grid[yd*cols+xl] + grid[yd*cols+x] + grid[yd*cols+xr];
+				int alive = grid[y*cols+x];
+				uint8_t out = (uint8_t)(((alive ? surv : birth) >> n) & 1);
+				next[y*cols+x] = out;
+				age[y*cols+x] = out ? (uint8_t)(age[y*cols+x] < 255 ? age[y*cols+x] + 1 : 255) : 0;
+			}
+		}
+	} else {
+		for (int y = 0; y < rows; y++) {
+			int yu = y ? y - 1 : rows - 1, yd = y + 1 < rows ? y + 1 : 0;
+			const uint8_t *up = grid + (size_t)yu * cols;
+			const uint8_t *md = grid + (size_t)y * cols;
+			const uint8_t *dn = grid + (size_t)yd * cols;
+			uint8_t *nx = next + (size_t)y * cols;
+			uint8_t *ag = age + (size_t)y * cols;
+			{
+				int n = up[cols-1] + up[0] + up[1] + md[cols-1] + md[1] + dn[cols-1] + dn[0] + dn[1];
+				uint8_t out = (uint8_t)(((md[0] ? surv : birth) >> n) & 1);
+				nx[0] = out;
+				ag[0] = out ? (uint8_t)(ag[0] < 255 ? ag[0] + 1 : 255) : 0;
+			}
+			for (int x = 1; x < cols - 1; x++) {
+				int n = up[x-1] + up[x] + up[x+1]
+				      + md[x-1]         + md[x+1]
+				      + dn[x-1] + dn[x] + dn[x+1];
+				uint8_t out = (uint8_t)(((md[x] ? surv : birth) >> n) & 1);
+				nx[x] = out;
+				ag[x] = out ? (uint8_t)(ag[x] < 255 ? ag[x] + 1 : 255) : 0;
+			}
+			{
+				int last = cols - 1;
+				int n = up[last-1] + up[last] + up[0] + md[last-1] + md[0] + dn[last-1] + dn[last] + dn[0];
+				uint8_t out = (uint8_t)(((md[last] ? surv : birth) >> n) & 1);
+				nx[last] = out;
+				ag[last] = out ? (uint8_t)(ag[last] < 255 ? ag[last] + 1 : 255) : 0;
 			}
 		}
 	}
@@ -382,29 +453,122 @@ static uint32_t mix_rgb(uint32_t a, uint32_t b, int t) { // t: 0..256 towards b
 }
 // Newborn (white), then eight steps that cool toward steel blue as a cell survives: still lifes read differently from churn.
 static int age_level(int age) { return age < 3 ? 0 : age >= 59 ? 8 : 1 + (age - 3) / 8; }
-// Scanline-filled convex quadrilateral. All three cube faces share vertices.
-static void quad(struct ca *c, uint32_t *p, const int x[4], const int y[4], uint32_t col) {
-	int top = y[0], bot = y[0];
-	for (int i = 1; i < 4; i++) { if (y[i] < top) top = y[i]; if (y[i] > bot) bot = y[i]; }
+// Scanline-filled convex quadrilateral into an arbitrary stride buffer.
+static void quad_buf(uint32_t *p, int W, int H, const int x[4], const int y[4], uint32_t col) {
+	int top = y[0], bot = y[0], min_x = x[0], max_x = x[0];
+	for (int i = 1; i < 4; i++) {
+		if (y[i] < top) top = y[i];
+		if (y[i] > bot) bot = y[i];
+		if (x[i] < min_x) min_x = x[i];
+		if (x[i] > max_x) max_x = x[i];
+	}
+	if (bot < 0 || top >= H || max_x < 0 || min_x >= W) return;
 	if (top < 0) top = 0;
-	if (bot >= c->H) bot = c->H - 1;
+	if (bot >= H) bot = H - 1;
+	struct { int y0, y1; int64_t x_cur, dx_step; } edges[4];
+	int ne = 0;
+	for (int i = 0; i < 4; i++) {
+		int j = (i + 1) & 3;
+		int ya = y[i], yb = y[j], xa = x[i], xb = x[j];
+		int dy = yb - ya;
+		if (!dy) continue;
+		if (dy < 0) { int t = ya; ya = yb; yb = t; t = xa; xa = xb; xb = t; dy = -dy; }
+		if (yb < top || ya > bot) continue;
+		int64_t step = ((int64_t)(xb - xa) * 65536LL) / dy;
+		int start_y = ya < top ? top : ya;
+		edges[ne].y0 = ya;
+		edges[ne].y1 = yb;
+		edges[ne].dx_step = step;
+		edges[ne].x_cur = (int64_t)xa * 65536LL + 32768LL + (int64_t)(start_y - ya) * step;
+		ne++;
+	}
 	for (int py = top; py <= bot; py++) {
 		int left = INT_MAX, right = INT_MIN;
-		for (int i = 0; i < 4; i++) {
-			int j = (i + 1) % 4;
-			if (y[i] == y[j]) continue;
-			if (py < (y[i] < y[j] ? y[i] : y[j]) || py > (y[i] > y[j] ? y[i] : y[j])) continue;
-			int px = x[i] + (py - y[i]) * (x[j] - x[i]) / (y[j] - y[i]);
+		for (int i = 0; i < ne; i++) {
+			if (py < edges[i].y0 || py > edges[i].y1) continue;
+			int px = (int)(edges[i].x_cur >> 16);
+			edges[i].x_cur += edges[i].dx_step;
 			if (px < left) left = px;
 			if (px > right) right = px;
 		}
+		if (left > right) continue;
 		if (left < 0) left = 0;
-		if (right >= c->W) right = c->W - 1;
-		for (int px = left; px <= right; px++) p[(size_t)py * c->W + px] = col;
+		if (right >= W) right = W - 1;
+		uint32_t *row = p + (size_t)py * W;
+		for (int px = left; px <= right; px++) row[px] = col;
 	}
 }
+static void quad(struct ca *c, uint32_t *p, const int x[4], const int y[4], uint32_t col) {
+	quad_buf(p, c->W, c->H, x, y, col);
+}
+static void cube_cache_free(struct ca *c) {
+	free(c->sprite.pix);
+	c->sprite.pix = NULL;
+	c->sprite.r = 0;
+}
+static bool cube_cache_prepare(struct ca *c, int r) {
+	if (c->sprite.r == r && c->sprite.pix) return true;
+	int q = r / 2, h = r;
+	int sw = 2 * r + 1, sh = 2 * q + h + 1;
+	size_t plane = (size_t)sw * (size_t)sh;
+	uint32_t *pix = calloc(9 * plane, sizeof(uint32_t));
+	if (!pix) return false;
+	free(c->sprite.pix);
+	c->sprite.pix = pix;
+	c->sprite.r = r; c->sprite.sw = sw; c->sprite.sh = sh; c->sprite.ox = r; c->sprite.oy = q;
+	int cx = r, cy = q;
+	for (int lv = 0; lv < 9; lv++) {
+		uint32_t *dst = pix + (size_t)lv * plane;
+		uint32_t top = lv ? mix_rgb(0xFFF2F6FC, 0xFFAFC3E2, (lv - 1) * 256 / 7) : 0xFFFFFFFF;
+		quad_buf(dst, sw, sh, (int[]){cx-r,cx,cx,cx-r}, (int[]){cy,cy+q,cy+q+h,cy+h}, mix_rgb(0xFF9CADC5, 0xFF6C7FA2, lv * 32));
+		quad_buf(dst, sw, sh, (int[]){cx,cx+r,cx+r,cx}, (int[]){cy+q,cy,cy+h,cy+q+h}, mix_rgb(0xFFD4DFED, 0xFF9AAED0, lv * 32));
+		quad_buf(dst, sw, sh, (int[]){cx,cx+r,cx,cx-r}, (int[]){cy-q,cy,cy+q,cy}, top);
+	}
+	const uint32_t *ref = pix;
+	for (int ry = 0; ry < sh; ry++) {
+		const uint32_t *row = ref + (size_t)ry * sw;
+		int lo = sw, hi = -1;
+		for (int rx = 0; rx < sw; rx++) if (row[rx]) { if (rx < lo) lo = rx; hi = rx; }
+		if (lo > hi) { c->sprite.row_lo[ry] = (uint16_t)sw; c->sprite.row_hi[ry] = 0; c->sprite.row_solid[ry] = 0; continue; }
+		uint8_t solid = 1;
+		for (int rx = lo; rx <= hi; rx++) if (!row[rx]) { solid = 0; break; }
+		c->sprite.row_lo[ry] = (uint16_t)lo;
+		c->sprite.row_hi[ry] = (uint16_t)hi;
+		c->sprite.row_solid[ry] = solid;
+	}
+	return true;
+}
 static void cube(struct ca *c, uint32_t *p, int x, int y, int r, int age) {
-	int q = r / 2, h = r, lv = age_level(age);
+	if (r <= 0) return;
+	int lv = age_level(age);
+	if (r <= CUBE_CACHE_MAX_R && cube_cache_prepare(c, r)) {
+		const struct cube_sprite_cache *sc = &c->sprite;
+		int bx = x - sc->ox, by = y - sc->oy;
+		if (bx >= c->W || by >= c->H || bx + sc->sw <= 0 || by + sc->sh <= 0) return;
+		int ry0 = by < 0 ? -by : 0;
+		int ry1 = by + sc->sh > c->H ? c->H - by : sc->sh;
+		const uint32_t *src = sc->pix + (size_t)lv * (size_t)sc->sw * (size_t)sc->sh;
+		for (int ry = ry0; ry < ry1; ry++) {
+			int lo = sc->row_lo[ry], hi = sc->row_hi[ry];
+			if (lo > hi) continue;
+			int dx0 = bx + lo, dx1 = bx + hi;
+			if (dx1 < 0 || dx0 >= c->W) continue;
+			if (dx0 < 0) dx0 = 0;
+			if (dx1 >= c->W) dx1 = c->W - 1;
+			uint32_t *dst_row = p + (size_t)(by + ry) * c->W;
+			const uint32_t *src_row = src + (size_t)ry * sc->sw;
+			if (sc->row_solid[ry]) {
+				memcpy(dst_row + dx0, src_row + (dx0 - bx), (size_t)(dx1 - dx0 + 1) * sizeof(uint32_t));
+			} else {
+				for (int px = dx0; px <= dx1; px++) {
+					uint32_t v = src_row[px - bx];
+					if (v) dst_row[px] = v;
+				}
+			}
+		}
+		return;
+	}
+	int q = r / 2, h = r;
 	uint32_t top = lv ? mix_rgb(0xFFF2F6FC, 0xFFAFC3E2, (lv - 1) * 256 / 7) : 0xFFFFFFFF;
 	quad(c, p, (int[]){x-r,x,x,x-r}, (int[]){y,y+q,y+q+h,y+h}, mix_rgb(0xFF9CADC5, 0xFF6C7FA2, lv * 32));
 	quad(c, p, (int[]){x,x+r,x+r,x}, (int[]){y+q,y,y+h,y+q+h}, mix_rgb(0xFFD4DFED, 0xFF9AAED0, lv * 32));
@@ -437,11 +601,6 @@ static bool make_stars(struct ca *c) {
 #undef STAR
 	return true;
 }
-struct projected_cell { int x, y, radius, age; double depth; };
-static int compare_cell(const void *a, const void *b) {
-	double d = ((const struct projected_cell *)a)->depth - ((const struct projected_cell *)b)->depth;
-	return (d > 0) - (d < 0);
-}
 static void render_volume(struct ca *c, uint32_t *p) {
 	if (c->slice >= 0) {
 		int cell = (c->W < c->H ? c->W : c->H) / 20;
@@ -453,17 +612,29 @@ static void render_volume(struct ca *c, uint32_t *p) {
 		}
 		return;
 	}
-	struct projected_cell cells[18 * 18 * 18]; int count = 0;
 	double angle = c->yaw, co = cos(angle), si = sin(angle);
 	double scale = (c->W < c->H ? c->W : c->H) / 39.0;
-	for (int z = 0; z < c->depth; z++) for (int y = 0; y < c->rows; y++) for (int x = 0; x < c->cols; x++) {
-		int i = (z * c->rows + y) * c->cols + x; if (!c->grid[i]) continue;
-		double xx = x - (c->cols - 1) / 2.0, yy = y - (c->rows - 1) / 2.0, zz = z - (c->depth - 1) / 2.0;
-		double rx = xx * co - zz * si, rz = xx * si + zz * co;
-		cells[count++] = (struct projected_cell){(int)(c->W / 2 + rx * scale), (int)(c->H / 2 + (yy * .86 - rz * .5) * scale), (int)(scale * .42), c->age[i], rz + yy * .5};
+	int radius = (int)(scale * .42);
+	double hx = (c->cols - 1) / 2.0, hy = (c->rows - 1) / 2.0, hz = (c->depth - 1) / 2.0;
+	double cx = c->W / 2.0, cy = c->H / 2.0;
+	int z_start = co >= 0 ? 0 : c->depth - 1, z_end = co >= 0 ? c->depth : -1, z_step = co >= 0 ? 1 : -1;
+	int x_start = si >= 0 ? 0 : c->cols - 1, x_end = si >= 0 ? c->cols : -1, x_step = si >= 0 ? 1 : -1;
+	// Depth = xx*sin(yaw) + yy*0.5 + zz*cos(yaw): iterating axes in sign order gives exact painter's order with zero sorting.
+	for (int z = z_start; z != z_end; z += z_step) {
+		double zz = z - hz, z_rx = -zz * si, z_rz = zz * co;
+		size_t z_off = (size_t)z * c->rows;
+		for (int y = 0; y < c->rows; y++) {
+			double yy_off = (y - hy) * .86;
+			size_t zy_off = (z_off + (size_t)y) * c->cols;
+			for (int x = x_start; x != x_end; x += x_step) {
+				size_t i = zy_off + (size_t)x;
+				if (!c->grid[i]) continue;
+				double xx = x - hx;
+				double rx = xx * co + z_rx, rz = xx * si + z_rz;
+				cube(c, p, (int)(cx + rx * scale), (int)(cy + (yy_off - rz * .5) * scale), radius, c->age[i]);
+			}
+		}
 	}
-	qsort(cells, count, sizeof(cells[0]), compare_cell);
-	for (int i = 0; i < count; i++) cube(c, p, cells[i].x, cells[i].y, cells[i].radius, cells[i].age);
 }
 static bool cosmos_control(struct ca *c, const char *verb, const char *arg);
 #include "cube-cosmos.h"
@@ -573,15 +744,61 @@ static void maybe_advance(struct ca *c) {
 	if (live == 0 || c->still_count >= 2) { start_fade(c); if (c->volume) reseed(c); else advance_rule(c); }
 }
 
-static long hottest_zone(void) {
-	glob_t paths = {0}; long hottest = 0;
+static bool read_small_file(const char *path, char *out, size_t size) {
+	int fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0) return false;
+	ssize_t n = read(fd, out, size - 1);
+	close(fd);
+	if (n <= 0) return false;
+	out[n] = 0;
+	out[strcspn(out, "\r\n")] = 0;
+	return true;
+}
+static bool read_line(const char *dir, const char *name, char *out, size_t size) {
+	char path[PATH_MAX];
+	if (snprintf(path, sizeof(path), "%s/%s", dir, name) >= (int)sizeof(path)) return false;
+	return read_small_file(path, out, size);
+}
+static void scan_sysfs_sensors(struct ca *c) {
+	c->n_thermal = 0;
+	glob_t paths = {0};
 	if (!glob("/sys/class/thermal/thermal_zone*/temp", 0, NULL, &paths)) {
-		for (size_t i = 0; i < paths.gl_pathc; i++) {
-			FILE *f = fopen(paths.gl_pathv[i], "r"); long temp = 0;
-			if (f) { if (fscanf(f, "%ld", &temp) == 1 && temp > hottest && temp < 150000) hottest = temp; fclose(f); }
+		for (size_t i = 0; i < paths.gl_pathc && c->n_thermal < 32; i++) {
+			if (strlen(paths.gl_pathv[i]) < sizeof(c->thermal_paths[0]))
+				snprintf(c->thermal_paths[c->n_thermal++], sizeof(c->thermal_paths[0]), "%s", paths.gl_pathv[i]);
 		}
 	}
-	globfree(&paths); return hottest;
+	globfree(&paths);
+	c->n_power = 0;
+	glob_t g = {0};
+	if (!glob("/sys/class/power_supply/*", GLOB_ONLYDIR, NULL, &g)) {
+		for (size_t i = 0; i < g.gl_pathc && c->n_power < 16; i++) {
+			char type[32], value[32];
+			if (!read_line(g.gl_pathv[i], "type", type, sizeof(type))) continue;
+			if (!strcmp(type, "Battery")) {
+				if (!read_line(g.gl_pathv[i], "scope", value, sizeof(value)) || strcmp(value, "Device")) {
+					if (strlen(g.gl_pathv[i]) < sizeof(c->power_paths[0])) {
+						snprintf(c->power_paths[c->n_power], sizeof(c->power_paths[0]), "%s", g.gl_pathv[i]);
+						c->power_kind[c->n_power++] = 1;
+					}
+				}
+			} else if (!strcmp(type, "Mains") || !strncmp(type, "USB", 3)) {
+				if (snprintf(c->power_paths[c->n_power], sizeof(c->power_paths[0]), "%s/online", g.gl_pathv[i]) < (int)sizeof(c->power_paths[0]))
+					c->power_kind[c->n_power++] = 2;
+			}
+		}
+	}
+	globfree(&g);
+}
+static long hottest_zone(struct ca *c) {
+	long hottest = 0; char buf[32];
+	for (int i = 0; i < c->n_thermal; i++) {
+		if (read_small_file(c->thermal_paths[i], buf, sizeof(buf))) {
+			char *end = NULL; long temp = strtol(buf, &end, 10);
+			if (end != buf && temp > hottest && temp < 150000) hottest = temp;
+		}
+	}
+	return hottest;
 }
 // 0 cool, 1 warm (half speed), 2 hot (2 ticks/s). Stepping down takes 5 C of cooling, so the speed does not flutter.
 static int thermal_level(long millidegrees, int previous) {
@@ -595,36 +812,42 @@ static bool runtime_hint_set(const char *runtime, const char *name) {
 	if (fd >= 0) { set = read(fd, &v, 1) == 1 && v == '1'; close(fd); }
 	return set;
 }
-static bool read_line(const char *dir, const char *name, char *out, size_t size) {
-	char path[PATH_MAX];
-	if (snprintf(path, sizeof(path), "%s/%s", dir, name) >= (int)sizeof(path)) return false;
-	FILE *f = fopen(path, "r"); if (!f) return false;
-	bool ok = fgets(out, size, f) != NULL; fclose(f);
-	if (ok) out[strcspn(out, "\n")] = 0;
-	return ok;
-}
 // A system battery present and no mains or USB supply online. Mice and headsets (scope Device) do not count.
-static bool on_battery(void) {
-	glob_t g = {0}; bool battery = false, mains = false;
-	if (!glob("/sys/class/power_supply/*", GLOB_ONLYDIR, NULL, &g)) for (size_t i = 0; i < g.gl_pathc; i++) {
-		char type[32], value[32];
-		if (!read_line(g.gl_pathv[i], "type", type, sizeof(type))) continue;
-		if (!strcmp(type, "Battery")) { if (!read_line(g.gl_pathv[i], "scope", value, sizeof(value)) || strcmp(value, "Device")) battery = true; }
-		else if ((!strcmp(type, "Mains") || !strncmp(type, "USB", 3)) && read_line(g.gl_pathv[i], "online", value, sizeof(value)) && atoi(value) > 0) mains = true;
+static bool on_battery(struct ca *c) {
+	bool battery = false, mains = false; char value[32];
+	for (int i = 0; i < c->n_power; i++) {
+		if (c->power_kind[i] == 1) battery = true;
+		else if (c->power_kind[i] == 2 && read_small_file(c->power_paths[i], value, sizeof(value)) && atoi(value) > 0) mains = true;
 	}
-	globfree(&g);
 	return battery && !mains;
 }
 static int adaptive_fps(struct ca *c) {
 	uint64_t now = now_ms();
 	if (now - c->last_pressure_ms > 2000 || !c->last_pressure_ms) {
-		c->last_pressure_ms = now; c->thermal = thermal_level(hottest_zone(), c->thermal);
-		c->pressure = c->thermal == 2; c->on_battery = on_battery();
-		char directory[512];
-		if (wc_state_directory(directory, sizeof(directory))) {
-			char path[600]; snprintf(path, sizeof(path), "%s/accessibility.json", directory);
-			struct wc_accessibility settings;
-			if (wc_accessibility_load(path, &settings)) c->reduced_motion = settings.reduced_motion;
+		c->last_pressure_ms = now;
+		if (!c->last_sysfs_scan_ms || now - c->last_sysfs_scan_ms >= 60000) {
+			c->last_sysfs_scan_ms = now;
+			scan_sysfs_sensors(c);
+		}
+		c->thermal = thermal_level(hottest_zone(c), c->thermal);
+		c->pressure = c->thermal == 2; c->on_battery = on_battery(c);
+		if (!c->state_dir_checked) {
+			c->state_dir_checked = true;
+			if (!wc_state_directory(c->state_dir, sizeof(c->state_dir))) c->state_dir[0] = 0;
+		}
+		if (c->state_dir[0]) {
+			char path[600]; snprintf(path, sizeof(path), "%s/accessibility.json", c->state_dir);
+			struct stat st;
+			if (!stat(path, &st)) {
+				if (!c->acc_have_stat || st.st_ino != c->acc_ino || st.st_size != c->acc_size ||
+				    st.st_mtim.tv_sec != c->acc_mtime.tv_sec || st.st_mtim.tv_nsec != c->acc_mtime.tv_nsec) {
+					struct wc_accessibility settings;
+					if (wc_accessibility_load(path, &settings)) c->reduced_motion = settings.reduced_motion;
+					c->acc_ino = st.st_ino; c->acc_size = st.st_size; c->acc_mtime = st.st_mtim; c->acc_have_stat = true;
+				}
+			} else {
+				c->acc_have_stat = false;
+			}
 		}
 		const char *runtime = getenv("XDG_RUNTIME_DIR");
 		if (runtime) {
@@ -639,9 +862,12 @@ static int adaptive_fps(struct ca *c) {
 }
 static void arm_timer(struct ca *c) {
 	if (c->parked) return; // the next frame callback re-arms
+	int fps = adaptive_fps(c);
+	c->effective_fps = fps;
+	if (fps == c->armed_fps) return;
+	c->armed_fps = fps;
 	struct itimerspec ts = {0};
-	c->effective_fps = adaptive_fps(c);
-	long ns = 1000000000L / c->effective_fps;
+	long ns = 1000000000L / fps;
 	ts.it_value.tv_sec = ns / 1000000000L;
 	ts.it_value.tv_nsec = ns % 1000000000L;
 	ts.it_interval = ts.it_value;
@@ -650,7 +876,7 @@ static void arm_timer(struct ca *c) {
 static void frame_done(void *data, struct wl_callback *cb, uint32_t ms) {
 	struct ca *c = data;
 	wl_callback_destroy(cb); c->frame_cb = NULL; c->waiting_frame = false;
-	if (c->parked) { c->parked = false; arm_timer(c); }
+	if (c->parked) { c->parked = false; c->armed_fps = 0; arm_timer(c); }
 }
 static const struct wl_callback_listener frame_listener = { frame_done };
 static void present(struct ca *c) {
@@ -676,7 +902,7 @@ static void on_tick(struct ca *c) {
 	if (read(c->tfd, &exp, sizeof(exp)) != sizeof(exp)) return;
 	if (!c->configured) return;
 	if (c->waiting_frame) { // the last frame is not on screen yet (hidden, covered or output off): sleep until it is
-		struct itimerspec off = {0}; timerfd_settime(c->tfd, 0, &off, NULL); c->parked = true; return;
+		struct itimerspec off = {0}; timerfd_settime(c->tfd, 0, &off, NULL); c->parked = true; c->armed_fps = 0; return;
 	}
 	uint64_t now = now_ms(), gap = c->last_tick_ms ? now - c->last_tick_ms : 0;
 	c->last_tick_ms = now;
@@ -892,7 +1118,7 @@ done:
 	return 0;
 }
 
-static void cosmos_offscreen_free(struct ca *c) { cos_free(c); free(c->b[0].px); free(c->stars); free(c->grid); free(c->next); free(c->age); free(c->state); }
+static void cosmos_offscreen_free(struct ca *c) { cos_free(c); cube_cache_free(c); free(c->b[0].px); free(c->stars); free(c->grid); free(c->next); free(c->age); free(c->state); }
 // Offscreen cosmos surface for tests and previews: a warmed-up field, star background, no Wayland.
 static bool cosmos_offscreen(struct ca *c, int w, int h, unsigned seed, int warm) {
 	memset(c, 0, sizeof(*c));
@@ -958,6 +1184,27 @@ static int cosmos_self_test(void) {
 	if (!env_on || !file_off) return 15;
 	return 0;
 }
+static int write_ppm_rgb(const char *path, const uint32_t *px, int W, int H) {
+	FILE *f = fopen(path, "wb");
+	if (!f) { perror(path); return 1; }
+	unsigned char *row = malloc((size_t)W * 3);
+	if (!row) { fclose(f); return 1; }
+	fprintf(f, "P6\n%d %d\n255\n", W, H);
+	bool ok = true;
+	for (int y = 0; y < H && ok; y++) {
+		const uint32_t *src = px + (size_t)y * W;
+		unsigned char *dst = row;
+		for (int x = 0; x < W; x++) {
+			uint32_t v = src[x];
+			*dst++ = (unsigned char)(v >> 16);
+			*dst++ = (unsigned char)(v >> 8);
+			*dst++ = (unsigned char)v;
+		}
+		if (fwrite(row, 1, (size_t)W * 3, f) != (size_t)W * 3) ok = false;
+	}
+	free(row);
+	return (fclose(f) != 0 || !ok) ? 1 : 0;
+}
 static int preview_zoom(const char *path, double zoom) {
 	struct ca c; if (!cosmos_offscreen(&c, 1440, 900, 0x1234567, 400)) return 1;
 	c.cs.zoom = zoom; c.cs.t = 40; c.cs.uni_t = 30;
@@ -969,10 +1216,8 @@ static int preview_zoom(const char *path, double zoom) {
 		uint64_t t0 = now_ms(); for (int i = 0; i < 20; i++) { c.cs.t += .05; memcpy(c.b[0].px, c.stars, (size_t)c.W * c.H * 4); render_cosmos(&c, c.b[0].px); }
 		fprintf(stderr, "zoom %.2f: %.1f ms/frame\n", zoom, (now_ms() - t0) / 20.0);
 	}
-	FILE *f = fopen(path, "wb"); if (!f) { perror(path); cosmos_offscreen_free(&c); return 1; }
-	fprintf(f, "P6\n%d %d\n255\n", c.W, c.H);
-	for (int i = 0; i < c.W * c.H; i++) { uint32_t v = ((uint32_t *)c.b[0].px)[i]; unsigned char rgb[3] = {v >> 16, v >> 8, v}; if (fwrite(rgb, 1, 3, f) != 3) { fclose(f); cosmos_offscreen_free(&c); return 1; } }
-	int rc = fclose(f); cosmos_offscreen_free(&c); return rc != 0;
+	int rc = write_ppm_rgb(path, (const uint32_t *)c.b[0].px, c.W, c.H);
+	cosmos_offscreen_free(&c); return rc;
 }
 // Incremental frames must match a full repaint pixel for pixel, and the damage must cover every change.
 static int render_self_test(void) {
@@ -1007,6 +1252,7 @@ static int render_self_test(void) {
 	if (!rc && !c.fade_px) rc = 5;
 	if (!rc) { c.fade_start_ms = now_ms() - FADE_MS / 2; memset(c.b[1].px, 0xFF, n * 4); blend_fade(&c, c.b[1].px); uint32_t v = ((uint32_t *)c.b[1].px)[0] & 0xFF;
 		if (v < 64 || v > 192) rc = 6; }
+	cube_cache_free(&c);
 	free(c.fade_px); free(full); free(before); free(c.b[0].px); free(c.b[1].px); free(c.b[0].shown); free(c.b[1].shown);
 	free(c.state); free(c.stars); free(c.grid); free(c.next); free(c.age);
 	return rc;
@@ -1070,17 +1316,9 @@ static int preview(const char *path, bool volume) {
 	c.b[0].px = malloc((size_t)c.W*c.H*4);
 	if (!c.b[0].px) { cosmos_offscreen_free(&c); return 1; }
 	render(&c, 0);
-	FILE *f = fopen(path, "wb");
-	if (!f) { perror(path); cosmos_offscreen_free(&c); return 1; }
-	fprintf(f, "P6\n%d %d\n255\n", c.W, c.H);
-	for (int i = 0; i < c.W*c.H; i++) {
-		uint32_t v = ((uint32_t *)c.b[0].px)[i];
-		unsigned char rgb[3] = {v>>16, v>>8, v};
-		if (fwrite(rgb, 1, 3, f) != 3) { fclose(f); cosmos_offscreen_free(&c); return 1; }
-	}
-	int rc = fclose(f);
+	int rc = write_ppm_rgb(path, (const uint32_t *)c.b[0].px, c.W, c.H);
 	cosmos_offscreen_free(&c);
-	return rc != 0;
+	return rc;
 }
 #ifndef WHITECUBE_VERSION
 #define WHITECUBE_VERSION "dev"
@@ -1207,7 +1445,7 @@ int main(int argc, char **argv) {
 		if (idx_ctl >= 0 && (fds[idx_ctl].revents & POLLIN)) receive_control(&c);
 		if (fds[1].revents & POLLIN) on_tick(&c);
 	}
-	free_buffers(&c); free(c.stars); free(c.grid); free(c.next); free(c.age); free(c.state); free(c.fade_px); cos_free(&c);
+	free_buffers(&c); cube_cache_free(&c); free(c.stars); free(c.grid); free(c.next); free(c.age); free(c.state); free(c.fade_px); cos_free(&c);
 	for (int i = 0; i < 2; i++) free(c.b[i].shown);
 	if (sigfd >= 0) close(sigfd);
 	close(c.tfd);

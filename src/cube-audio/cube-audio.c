@@ -142,23 +142,20 @@ static bool mixer_find(const struct mixer *m, const char *name, struct ctl_elem 
 }
 
 static int elem_read(const struct mixer *m, const struct ctl_elem *e, long *vals) {
-	struct snd_ctl_elem_value *v = calloc(1, sizeof *v);
-	if (!v) return -ENOMEM;
-	v->id = e->id;
-	int r = ioctl(m->fd, SNDRV_CTL_IOCTL_ELEM_READ, v) < 0 ? -errno : 0;
-	if (!r) for (unsigned i = 0; i < e->count && i < 128; i++) vals[i] = v->value.integer.value[i];
-	free(v);
+	struct snd_ctl_elem_value v;
+	memset(&v, 0, sizeof v);
+	v.id = e->id;
+	int r = ioctl(m->fd, SNDRV_CTL_IOCTL_ELEM_READ, &v) < 0 ? -errno : 0;
+	if (!r) for (unsigned i = 0; i < e->count && i < 128; i++) vals[i] = v.value.integer.value[i];
 	return r;
 }
 
 static int elem_write_all(const struct mixer *m, const struct ctl_elem *e, long val) {
-	struct snd_ctl_elem_value *v = calloc(1, sizeof *v);
-	if (!v) return -ENOMEM;
-	v->id = e->id;
-	for (unsigned i = 0; i < e->count && i < 128; i++) v->value.integer.value[i] = val;
-	int r = ioctl(m->fd, SNDRV_CTL_IOCTL_ELEM_WRITE, v) < 0 ? -errno : 0;
-	free(v);
-	return r;
+	struct snd_ctl_elem_value v;
+	memset(&v, 0, sizeof v);
+	v.id = e->id;
+	for (unsigned i = 0; i < e->count && i < 128; i++) v.value.integer.value[i] = val;
+	return ioctl(m->fd, SNDRV_CTL_IOCTL_ELEM_WRITE, &v) < 0 ? -errno : 0;
 }
 
 // The dB description of a volume control, if the driver publishes one (TLV).
@@ -284,18 +281,22 @@ static bool volume_match(const struct mixer *m, const char *ctl, const char *dir
 	return true;
 }
 
-static bool volume_bind_control(struct volume *v, int card, bool input, const char *control) {
-	if (mixer_open(&v->mx, card) < 0) return false;
+static bool volume_bind_on_mixer(struct volume *v, const struct mixer *mx, bool input, const char *control) {
+	memset(v, 0, sizeof *v);
+	v->mx = *mx;
 	const char *dir = input ? "Capture" : "Playback";
-	if (control && *control) {
-		if (volume_match(&v->mx, control, dir, v)) return true;
-		mixer_close(&v->mx);
-		return false;
-	}
+	if (control && *control) return volume_match(&v->mx, control, dir, v);
 	for (const char *const *b = input ? IN_CONTROLS : OUT_CONTROLS; *b; b++) {
 		if (volume_match(&v->mx, *b, dir, v)) return true;
 	}
-	mixer_close(&v->mx);
+	return false;
+}
+
+static bool volume_bind_control(struct volume *v, int card, bool input, const char *control) {
+	struct mixer mx;
+	if (mixer_open(&mx, card) < 0) return false;
+	if (volume_bind_on_mixer(v, &mx, input, control)) return true;
+	mixer_close(&mx);
 	return false;
 }
 
@@ -724,12 +725,21 @@ static int cmd_play(struct target t, const char *path) {
 	size_t filled = 0;      // output frames waiting in out
 	size_t out_cap = bufn / 2, flush_at = pcm.period;
 	int rc = 0;
+	bool passthrough_s16 = (w.fmt == 1 && w.bits == 16 && w.channels == 2 && cv.same_rate);
 	while (w.data_left >= w.align && !g_stop && !rc) {
 		size_t want = chunk_frames * w.align;
 		if (want > w.data_left) want = (size_t)w.data_left;
 		size_t got = fread(in, 1, want - want % w.align, w.f);
 		if (!got) break;
 		w.data_left -= got;
+#if __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+		if (passthrough_s16) {
+			rc = pcm_write(&pcm, (const int16_t *)in, got / 4);
+			continue;
+		}
+#else
+		(void)passthrough_s16;
+#endif
 		for (size_t off = 0; off + w.align <= got && !rc; off += w.align) {
 			float l, rr;
 			wav_frame(&w, in + off, &l, &rr);
@@ -758,21 +768,21 @@ static const char *volume_backend(const struct volume *v, char *buf, size_t n) {
 }
 
 static int cmd_status(struct target t, const char *control, bool json) {
-	struct volume v;
+	struct mixer mx;
+	bool opened = mixer_open(&mx, t.card) == 0;
+	struct volume v, iv;
 	char be[96];
-	bool has_out = volume_bind_control(&v, t.card, false, control);
+	bool has_out = opened && volume_bind_on_mixer(&v, &mx, false, control);
 	int out_vol = has_out ? volume_get(&v) : -1;
 	int out_mute = has_out ? volume_muted(&v) : -1;
 	bool out_db = has_out ? v.db.ok : false;
 	if (has_out) volume_backend(&v, be, sizeof be);
 	else snprintf(be, sizeof be, "no volume control on card %d", t.card);
-	if (has_out) mixer_close(&v.mx);
 
-	struct volume iv;
-	bool has_in = volume_bind_control(&iv, t.card, true, control);
+	bool has_in = opened && volume_bind_on_mixer(&iv, &mx, true, control);
 	int in_vol = has_in ? volume_get(&iv) : -1;
 	int in_mute = has_in ? volume_muted(&iv) : -1;
-	if (has_in) mixer_close(&iv.mx);
+	if (opened) mixer_close(&mx);
 
 	if (json) {
 		printf("{\"device\":\"%d,%d\",\"volume\":%s", t.card, t.dev, has_out && out_vol >= 0 ? "" : "null");

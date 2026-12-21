@@ -17,60 +17,150 @@ static inline float cos_lerp(float a, float b, float t) { return a + (b - a) * t
 static inline uint32_t cos_rgb(float r, float g, float b) {
 	return 0xFF000000u | ((unsigned)cos_clamp(r, 0, 255) << 16) | ((unsigned)cos_clamp(g, 0, 255) << 8) | (unsigned)cos_clamp(b, 0, 255);
 }
-static inline uint32_t cos_mix(uint32_t a, uint32_t b, float t) {
-	return cos_rgb(cos_lerp((a >> 16) & 255, (b >> 16) & 255, t), cos_lerp((a >> 8) & 255, (b >> 8) & 255, t), cos_lerp(a & 255, b & 255, t));
+static inline uint32_t cos_mix_i(uint32_t a, uint32_t b, int t256) {
+	if (t256 <= 0) return a;
+	if (t256 >= 256) return b;
+	int inv = 256 - t256;
+	uint32_t rb = (((a & 0x00FF00FFu) * (uint32_t)inv + (b & 0x00FF00FFu) * (uint32_t)t256) >> 8) & 0x00FF00FFu;
+	uint32_t g  = (((a & 0x0000FF00u) * (uint32_t)inv + (b & 0x0000FF00u) * (uint32_t)t256) >> 8) & 0x0000FF00u;
+	return 0xFF000000u | rb | g;
 }
-static float cos_hash(int x, int y, unsigned s) {
+static inline uint32_t cos_mix(uint32_t a, uint32_t b, float t) {
+	return cos_mix_i(a, b, (int)(t * 256.0f));
+}
+static inline uint32_t cos_scale_rgb(uint32_t col, int s256) {
+	if (s256 <= 0) return 0xFF000000u;
+	unsigned r = (((col >> 16) & 255u) * (unsigned)s256) >> 8;
+	unsigned g = (((col >> 8)  & 255u) * (unsigned)s256) >> 8;
+	unsigned b = ((col         & 255u) * (unsigned)s256) >> 8;
+	return 0xFF000000u | ((r > 255u ? 255u : r) << 16) | ((g > 255u ? 255u : g) << 8) | (b > 255u ? 255u : b);
+}
+static inline uint32_t cos_sat_add_px(uint32_t a, uint32_t b) {
+	uint32_t rb = (a & 0x00FF00FFu) + (b & 0x00FF00FFu);
+	uint32_t g  = (a & 0x0000FF00u) + (b & 0x0000FF00u);
+	uint32_t c_rb = rb & 0x01000100u;
+	uint32_t c_g  = g  & 0x00010000u;
+	rb |= c_rb - (c_rb >> 8);
+	g  |= c_g  - (c_g  >> 8);
+	return 0xFF000000u | (rb & 0x00FF00FFu) | (g & 0x0000FF00u);
+}
+static inline uint32_t cos_sat_add_rgb(uint32_t o, unsigned dr, unsigned dg, unsigned db) {
+	return cos_sat_add_px(o, (dr << 16) | (dg << 8) | db);
+}
+static inline uint32_t cos_scale_px_256(uint32_t l, uint32_t w256) {
+	uint32_t rb = (((l & 0x00FF00FFu) * w256) >> 8) & 0x00FF00FFu;
+	uint32_t g  = (((l & 0x0000FF00u) * w256) >> 8) & 0x0000FF00u;
+	return rb | g;
+}
+static inline int cos_ifloor(float x) {
+	int i = (int)x;
+	return i - (x < (float)i);
+}
+static inline float cos_hash(int x, int y, unsigned s) {
 	unsigned h = (unsigned)x * 374761393u + (unsigned)y * 668265263u + s * 2246822519u;
 	h = (h ^ (h >> 13)) * 1274126177u; h ^= h >> 16;
-	return (h & 0xFFFFFF) / 16777216.0f;
+	return (float)(h & 0xFFFFFFu) * (1.0f / 16777216.0f);
 }
 static float cos_vnoise(float x, float y, unsigned s, int per) {
-	int xi = (int)floorf(x), yi = (int)floorf(y); float fx = x - xi, fy = y - yi;
-	fx = fx * fx * (3 - 2 * fx); fy = fy * fy * (3 - 2 * fy);
-	int x0 = ((xi % per) + per) % per, x1 = (x0 + 1) % per, y0 = ((yi % per) + per) % per, y1 = (y0 + 1) % per;
+	int xi = cos_ifloor(x), yi = cos_ifloor(y); float fx = x - (float)xi, fy = y - (float)yi;
+	fx = fx * fx * (3.0f - 2.0f * fx); fy = fy * fy * (3.0f - 2.0f * fy);
+	int x0 = xi % per; if (x0 < 0) x0 += per;
+	int y0 = yi % per; if (y0 < 0) y0 += per;
+	int x1 = x0 + 1 == per ? 0 : x0 + 1, y1 = y0 + 1 == per ? 0 : y0 + 1;
 	float a = cos_hash(x0, y0, s), b = cos_hash(x1, y0, s), c = cos_hash(x0, y1, s), d = cos_hash(x1, y1, s);
 	return cos_lerp(cos_lerp(a, b, fx), cos_lerp(c, d, fx), fy);
 }
 static float cos_fbm(float x, float y, unsigned s, int per) {
 	float amp = .5f, sum = 0;
-	for (int o = 0; o < 4; o++) { sum += amp * cos_vnoise(x, y, s + o * 17, per); x *= 2; y *= 2; per *= 2; amp *= .5f; }
-	return sum / .9375f;
+	for (int o = 0; o < 4; o++) { sum += amp * cos_vnoise(x, y, s + (unsigned)o * 17u, per); x *= 2.0f; y *= 2.0f; per *= 2; amp *= .5f; }
+	return sum * (1.0f / .9375f);
 }
 
 // --- layer primitives (the layer starts black; everything composites additively) ---
 static inline void cos_add(struct ca *c, uint32_t *p, int x, int y, uint32_t rgb, float a) {
-	if (x < 0 || y < 0 || x >= c->W || y >= c->H || a <= 0) return;
-	if (a > 1) a = 1;
-	int ia = (int)(a * 256); uint32_t *d = &p[(size_t)y * c->W + x]; uint32_t o = *d;
-	unsigned r = (o >> 16 & 255) + (((rgb >> 16) & 255) * ia >> 8), g = (o >> 8 & 255) + (((rgb >> 8) & 255) * ia >> 8), b = (o & 255) + ((rgb & 255) * ia >> 8);
-	*d = 0xFF000000u | ((r > 255 ? 255 : r) << 16) | ((g > 255 ? 255 : g) << 8) | (b > 255 ? 255 : b);
+	if ((unsigned)x >= (unsigned)c->W || (unsigned)y >= (unsigned)c->H || a <= 0.0f) return;
+	if (a > 1.0f) a = 1.0f;
+	unsigned ia = (unsigned)(a * 256.0f);
+	uint32_t *d = &p[(size_t)y * c->W + x];
+	*d = cos_sat_add_rgb(*d, (((rgb >> 16) & 255u) * ia) >> 8, (((rgb >> 8) & 255u) * ia) >> 8, ((rgb & 255u) * ia) >> 8);
 }
 static void cos_glow(struct ca *c, uint32_t *p, double cx, double cy, double radius, uint32_t rgb, float intensity) {
+	if (intensity <= 0.0f) return;
 	if (radius < .6) { cos_add(c, p, (int)cx, (int)cy, rgb, intensity); return; }
-	if (radius > 90) radius = 90;
-	int x0 = (int)floor(cx - radius), x1 = (int)ceil(cx + radius), y0 = (int)floor(cy - radius), y1 = (int)ceil(cy + radius);
-	for (int y = y0; y <= y1; y++) for (int x = x0; x <= x1; x++) {
-		double d = hypot(x - cx, y - cy) / radius; if (d >= 1) continue;
-		float f = (float)((1 - d) * (1 - d)); cos_add(c, p, x, y, rgb, f * intensity);
+	if (radius > 90.0) radius = 90.0;
+	int y0 = (int)floor(cy - radius), y1 = (int)ceil(cy + radius);
+	if (y1 < 0 || y0 >= c->H) return;
+	if (y0 < 0) y0 = 0;
+	if (y1 >= c->H) y1 = c->H - 1;
+	int x_lo = (int)floor(cx - radius), x_hi = (int)ceil(cx + radius);
+	if (x_hi < 0 || x_lo >= c->W) return;
+	float fcx = (float)cx, fcy = (float)cy, fr = (float)radius;
+	float r2 = fr * fr, inv_r = 1.0f / fr, scale256 = intensity * 256.0f;
+	unsigned rr = (rgb >> 16) & 255u, gg = (rgb >> 8) & 255u, bb = rgb & 255u;
+	int W = c->W;
+	for (int y = y0; y <= y1; y++) {
+		float dy = (float)y - fcy, dy2 = dy * dy;
+		if (dy2 >= r2) continue;
+		float dx_max = sqrtf(r2 - dy2);
+		int x0 = (int)ceilf(fcx - dx_max), x1 = (int)floorf(fcx + dx_max);
+		if (x0 < 0) x0 = 0;
+		if (x1 >= W) x1 = W - 1;
+		uint32_t *row = p + (size_t)y * W;
+		for (int x = x0; x <= x1; x++) {
+			float dx = (float)x - fcx;
+			float d = sqrtf(dx * dx + dy2) * inv_r;
+			if (d >= 1.0f) continue;
+			float f = 1.0f - d;
+			unsigned ia = (unsigned)(f * f * scale256);
+			if (!ia) continue;
+			if (ia > 256u) ia = 256u;
+			row[x] = cos_sat_add_rgb(row[x], (rr * ia) >> 8, (gg * ia) >> 8, (bb * ia) >> 8);
+		}
 	}
 }
 static void cos_line(struct ca *c, uint32_t *p, double x0, double y0, double x1, double y1, uint32_t rgb, float a) {
+	if (a <= 0.0f) return;
 	double dx = x1 - x0, dy = y1 - y0, len = fmax(fabs(dx), fabs(dy));
-	if (len > 4000) return;
+	if (len > 4000.0) return;
+	if (a > 1.0f) a = 1.0f;
+	unsigned ia = (unsigned)(a * 256.0f);
+	unsigned dr = (((rgb >> 16) & 255u) * ia) >> 8;
+	unsigned dg = (((rgb >> 8)  & 255u) * ia) >> 8;
+	unsigned db = ((rgb         & 255u) * ia) >> 8;
 	int n = (int)len + 1;
-	for (int i = 0; i <= n; i++) { double t = n ? (double)i / n : 0; cos_add(c, p, (int)(x0 + dx * t), (int)(y0 + dy * t), rgb, a); }
+	double sx = dx / n, sy = dy / n, fx = x0, fy = y0;
+	unsigned W = (unsigned)c->W, H = (unsigned)c->H;
+	for (int i = 0; i <= n; i++) {
+		int ix = (int)fx, iy = (int)fy;
+		if ((unsigned)ix < W && (unsigned)iy < H) {
+			uint32_t *d = &p[(size_t)iy * W + ix];
+			*d = cos_sat_add_rgb(*d, dr, dg, db);
+		}
+		fx += sx; fy += sy;
+	}
 }
 
 // --- state upkeep ---
-static void cos_free(struct ca *c) { free(c->cs.dens); free(c->cs.hmap); free(c->cs.cmap); free(c->cs.layer); free(c->cs.wx); free(c->cs.wy); free(c->cs.wb); free(c->cs.gas);
-	c->cs.gas = NULL; c->cs.gas_n = 0; c->cs.dens = NULL; c->cs.hmap = NULL; c->cs.cmap = NULL; c->cs.layer = NULL; c->cs.wx = c->cs.wy = c->cs.wb = NULL; c->cs.dw = c->cs.dh = 0; c->cs.layer_n = 0; }
+static void cos_free(struct ca *c) {
+	free(c->cs.dens); free(c->cs.hmap); free(c->cs.cmap); free(c->cs.cont_map);
+	free(c->cs.layer); free(c->cs.wx); free(c->cs.wy); free(c->cs.wb); free(c->cs.wdist);
+	free(c->cs.gas); free(c->cs.planet_px);
+	c->cs.gas = NULL; c->cs.gas_n = 0;
+	c->cs.dens = NULL; c->cs.hmap = NULL; c->cs.cmap = NULL; c->cs.cont_map = NULL;
+	c->cs.layer = NULL; c->cs.wx = c->cs.wy = c->cs.wb = c->cs.wdist = NULL;
+	c->cs.planet_px = NULL; c->cs.planet_n = c->cs.planet_cap = 0; c->cs.planet_r = 0;
+	c->cs.dw = c->cs.dh = 0; c->cs.layer_n = 0; c->cs.noise_seed = 0;
+}
 
 static float cos_dens_at(const struct cosmos *cs, float u, float v) { // bilinear, wrapped; u,v in turns
 	if (!cs->dens || cs->dw < 2 || cs->dh < 2) return 0;
-	float x = (u - floorf(u)) * cs->dw, y = (v - floorf(v)) * cs->dh;
-	int x0 = (int)x % cs->dw, y0 = (int)y % cs->dh, x1 = (x0 + 1) % cs->dw, y1 = (y0 + 1) % cs->dh; float fx = x - floorf(x), fy = y - floorf(y);
-	return cos_lerp(cos_lerp(cs->dens[y0 * cs->dw + x0], cs->dens[y0 * cs->dw + x1], fx), cos_lerp(cs->dens[y1 * cs->dw + x0], cs->dens[y1 * cs->dw + x1], fx), fy);
+	float x = (u - (float)cos_ifloor(u)) * (float)cs->dw, y = (v - (float)cos_ifloor(v)) * (float)cs->dh;
+	int x0 = (int)x; if (x0 >= cs->dw) x0 = 0;
+	int y0 = (int)y; if (y0 >= cs->dh) y0 = 0;
+	int x1 = x0 + 1 == cs->dw ? 0 : x0 + 1, y1 = y0 + 1 == cs->dh ? 0 : y0 + 1;
+	float fx = x - (float)x0, fy = y - (float)y0;
+	const float *r0 = cs->dens + (size_t)y0 * cs->dw, *r1 = cs->dens + (size_t)y1 * cs->dw;
+	return cos_lerp(cos_lerp(r0[x0], r0[x1], fx), cos_lerp(r1[x0], r1[x1], fx), fy);
 }
 static float cos_dens_norm(const struct cosmos *cs, float u, float v) { // 0..1, centred on the field's own average
 	float d = cos_dens_at(cs, u, v);
@@ -81,20 +171,36 @@ static void cos_build_maps(struct ca *c) {
 	struct cosmos *cs = &c->cs;
 	if (!cs->hmap) cs->hmap = malloc(sizeof(float) * COS_MAP_W * COS_MAP_H);
 	if (!cs->cmap) cs->cmap = malloc(sizeof(float) * COS_MAP_W * COS_MAP_H);
-	if (!cs->hmap || !cs->cmap) return;
-	for (int y = 0; y < COS_MAP_H; y++) for (int x = 0; x < COS_MAP_W; x++) {
-		float u = (float)x / COS_MAP_W, v = (float)y / COS_MAP_H;
-		float continents = cos_fbm(u * 8, v * 4, cs->seed, 8);
-		float live = cos_dens_norm(cs, u, v);
-		cs->hmap[y * COS_MAP_W + x] = cos_clamp(.62f * continents + .38f * live, 0, 1);
-		cs->cmap[y * COS_MAP_W + x] = cos_fbm(u * 12, v * 6, cs->seed ^ 0x5bd1e995u, 12);
+	if (!cs->cont_map) cs->cont_map = malloc(sizeof(float) * COS_MAP_W * COS_MAP_H);
+	if (!cs->hmap || !cs->cmap || !cs->cont_map) return;
+	if (cs->noise_seed != cs->seed || !cs->noise_seed) {
+		for (int y = 0; y < COS_MAP_H; y++) {
+			float v = (float)y / COS_MAP_H;
+			for (int x = 0; x < COS_MAP_W; x++) {
+				float u = (float)x / COS_MAP_W;
+				cs->cont_map[y * COS_MAP_W + x] = cos_fbm(u * 8.0f, v * 4.0f, cs->seed, 8);
+				cs->cmap[y * COS_MAP_W + x] = cos_fbm(u * 12.0f, v * 6.0f, cs->seed ^ 0x5bd1e995u, 12);
+			}
+		}
+		cs->noise_seed = cs->seed ? cs->seed : 1;
+	}
+	float inv_scale = 0.5f / (cs->dscale + .02f);
+	for (int y = 0; y < COS_MAP_H; y++) {
+		float v = (float)y / COS_MAP_H;
+		for (int x = 0; x < COS_MAP_W; x++) {
+			float u = (float)x / COS_MAP_W;
+			float d = cos_dens_at(cs, u, v);
+			float live = cos_clamp((d - cs->dmean) * inv_scale + .5f, 0.0f, 1.0f);
+			cs->hmap[y * COS_MAP_W + x] = cos_clamp(.62f * cs->cont_map[y * COS_MAP_W + x] + .38f * live, 0.0f, 1.0f);
+		}
 	}
 }
 static void cos_build_web(struct ca *c) {
 	struct cosmos *cs = &c->cs;
-	free(cs->wx); free(cs->wy); free(cs->wb);
-	cs->wx = malloc(sizeof(float) * COS_WEB_GALAXIES); cs->wy = malloc(sizeof(float) * COS_WEB_GALAXIES); cs->wb = malloc(sizeof(float) * COS_WEB_GALAXIES);
-	if (!cs->wx || !cs->wy || !cs->wb) return;
+	free(cs->wx); free(cs->wy); free(cs->wb); free(cs->wdist);
+	cs->wx = malloc(sizeof(float) * COS_WEB_GALAXIES); cs->wy = malloc(sizeof(float) * COS_WEB_GALAXIES);
+	cs->wb = malloc(sizeof(float) * COS_WEB_GALAXIES); cs->wdist = malloc(sizeof(float) * COS_WEB_GALAXIES);
+	if (!cs->wx || !cs->wy || !cs->wb || !cs->wdist) return;
 	float nx[COS_WEB_NODES], ny[COS_WEB_NODES]; int ea[COS_WEB_NODES * 2], eb[COS_WEB_NODES * 2], ne = 0;
 	unsigned s = cs->seed ^ 0xC05305u;
 	for (int i = 0; i < COS_WEB_NODES; i++) { nx[i] = cos_hash(i, 1, s) * 2 - 1; ny[i] = cos_hash(i, 2, s) * 2 - 1; }
@@ -115,6 +221,7 @@ static void cos_build_web(struct ca *c) {
 		else { int e = (int)(cos_hash(g, 12, s) * ne) % ne; float t = cos_hash(g, 13, s);
 			cs->wx[g] = cos_lerp(nx[ea[e]], nx[eb[e]], t) + jx; cs->wy[g] = cos_lerp(ny[ea[e]], ny[eb[e]], t) + jy; }
 		cs->wb[g] = .25f + cos_hash(g, 14, s) * .75f;
+		cs->wdist[g] = hypotf(cs->wx[g], cs->wy[g]);
 	}
 }
 static void cosmos_rebuild(struct ca *c) { cos_build_maps(c); cos_build_web(c); c->cs.nstars = 0; c->cs.star_next = 0; c->cs.uni_t = 0; }
@@ -220,99 +327,289 @@ static void cos_geometry(struct ca *c, uint32_t *p, double s) {
 #undef SX
 #undef SY
 }
-static void cos_terrain_colour(float h, float shade, uint32_t *out) {
-	uint32_t col;
-	if (h < COS_SEA) col = cos_mix(0xFF0A1E46, 0xFF2A5C96, cos_clamp((h - .25f) / (COS_SEA - .25f), 0, 1));
-	else if (h < COS_SEA + .04f) col = 0xFFC2B68A;
-	else if (h < .70f) col = cos_mix(0xFF4F7A55, 0xFF2F5B3F, (h - COS_SEA) / .18f);
-	else if (h < .82f) col = cos_mix(0xFF7A6E62, 0xFF9A9088, (h - .70f) / .12f);
-	else col = 0xFFF0F4F8;
-	*out = cos_mix(0xFF000000, col, cos_clamp(shade, 0, 1.25f));
+static uint32_t cos_terrain_lut[512];
+static void cos_terrain_lut_init(void) {
+	static bool ready; if (ready) return; ready = true;
+	for (int i = 0; i < 512; i++) {
+		float h = (float)i / 511.0f;
+		uint32_t col;
+		if (h < COS_SEA) col = cos_mix(0xFF0A1E46, 0xFF2A5C96, cos_clamp((h - .25f) / (COS_SEA - .25f), 0, 1));
+		else if (h < COS_SEA + .04f) col = 0xFFC2B68A;
+		else if (h < .70f) col = cos_mix(0xFF4F7A55, 0xFF2F5B3F, (h - COS_SEA) / .18f);
+		else if (h < .82f) col = cos_mix(0xFF7A6E62, 0xFF9A9088, (h - .70f) / .12f);
+		else col = 0xFFF0F4F8;
+		cos_terrain_lut[i] = col;
+	}
+}
+static inline uint32_t cos_terrain_fast(float h, float shade) {
+	int idx = (int)(h * 511.0f);
+	if (idx < 0) idx = 0; else if (idx > 511) idx = 511;
+	int s256 = (int)(cos_clamp(shade, 0.0f, 1.25f) * 256.0f);
+	return cos_scale_rgb(cos_terrain_lut[idx], s256);
 }
 static void cos_land(struct ca *c, uint32_t *p, double s) {
 	const struct cosmos *cs = &c->cs; if (!cs->hmap) return;
+	cos_terrain_lut_init();
 	enum { N = 64 };
-	float hh[(N + 1) * (N + 1)];
-	for (int j = 0; j <= N; j++) for (int i = 0; i <= N; i++) {
-		int mx = (i % N) * COS_MAP_W / N, my = (j % N) * COS_MAP_H / N;
-		hh[j * (N + 1) + i] = cs->hmap[my * COS_MAP_W + mx];
-	}
+	float hh[(N + 1) * (N + 1)], vh[(N + 1) * (N + 1)];
+	int px_tab[(N + 1) * (N + 1)], py_tab[(N + 1) * (N + 1)];
 	double tw = c->W * 1.1 / N * s, th = tw * .5, hz = tw * 4.5, cx = c->W / 2.0, cy = c->H * .52;
-#define VH(I, J) fmaxf(hh[(J) * (N + 1) + (I)], COS_SEA)
-#define PX(I, J) (cx + ((I) - (J)) * tw / 2)
-#define PY(I, J) (cy + ((I) + (J) - N) * th / 2 - (VH(I, J) - COS_SEA) * hz)
-	for (int d = 0; d <= 2 * N - 2; d++) for (int i = (d - (N - 1) > 0 ? d - (N - 1) : 0); i <= (d < N - 1 ? d : N - 1); i++) {
-		int j = d - i;
-		float h = (hh[j * (N + 1) + i] + hh[j * (N + 1) + i + 1] + hh[(j + 1) * (N + 1) + i + 1] + hh[(j + 1) * (N + 1) + i]) * .25f;
-		float slope = (VH(i + 1, j) - VH(i, j + 1)) * 5.f;
-		uint32_t col; cos_terrain_colour(h, .78f + slope * .35f + (h < COS_SEA ? .06f * sinf((float)cs->t * 1.7f + i * .9f + j * .6f) : 0), &col);
-		int xs[4] = {(int)PX(i, j), (int)PX(i + 1, j), (int)PX(i + 1, j + 1), (int)PX(i, j + 1)};
-		int ys[4] = {(int)PY(i, j), (int)PY(i + 1, j), (int)PY(i + 1, j + 1), (int)PY(i, j + 1)};
-		quad(c, p, xs, ys, col);
-		// A live cell on dry land is a lit settlement.
-		if (h > COS_SEA + .05f) {
-			int ci = ((i * c->cols / N) % c->cols), cj = ((j * c->rows / N) % c->rows);
-			if (c->grid[cj * c->cols + ci]) cube(c, p, (int)((xs[0] + xs[2]) / 2), (int)((ys[0] + ys[2]) / 2 - tw * .25), (int)fmax(1, tw * .22), c->age[cj * c->cols + ci]);
+	double htw = tw * 0.5, hth = th * 0.5;
+	for (int j = 0; j <= N; j++) {
+		int my = (j % N) * COS_MAP_H / N;
+		for (int i = 0; i <= N; i++) {
+			int mx = (i % N) * COS_MAP_W / N;
+			float h = cs->hmap[my * COS_MAP_W + mx];
+			float v = h > COS_SEA ? h : COS_SEA;
+			int idx = j * (N + 1) + i;
+			hh[idx] = h; vh[idx] = v;
+			px_tab[idx] = (int)(cx + (i - j) * htw);
+			py_tab[idx] = (int)(cy + (i + j - N) * hth - (v - COS_SEA) * hz);
 		}
 	}
-#undef VH
-#undef PX
-#undef PY
+	int settle_r = (int)fmax(1.0, tw * .22);
+	int settle_dy = (int)(tw * .25);
+	float t17 = (float)cs->t * 1.7f;
+	for (int d = 0; d <= 2 * N - 2; d++) {
+		int i0 = d - (N - 1) > 0 ? d - (N - 1) : 0;
+		int i1 = d < N - 1 ? d : N - 1;
+		for (int i = i0; i <= i1; i++) {
+			int j = d - i;
+			int idx00 = j * (N + 1) + i, idx10 = idx00 + 1, idx01 = idx00 + (N + 1), idx11 = idx01 + 1;
+			float h = (hh[idx00] + hh[idx10] + hh[idx11] + hh[idx01]) * .25f;
+			float slope = (vh[idx10] - vh[idx01]) * 5.f;
+			uint32_t col = cos_terrain_fast(h, .78f + slope * .35f + (h < COS_SEA ? .06f * sinf(t17 + i * .9f + j * .6f) : 0.0f));
+			int xs[4] = { px_tab[idx00], px_tab[idx10], px_tab[idx11], px_tab[idx01] };
+			int ys[4] = { py_tab[idx00], py_tab[idx10], py_tab[idx11], py_tab[idx01] };
+			quad(c, p, xs, ys, col);
+			if (h > COS_SEA + .05f) {
+				int ci = (i * c->cols / N) % c->cols, cj = (j * c->rows / N) % c->rows;
+				if (c->grid[cj * c->cols + ci])
+					cube(c, p, (xs[0] + xs[2]) >> 1, ((ys[0] + ys[2]) >> 1) - settle_dy, settle_r, c->age[cj * c->cols + ci]);
+			}
+		}
+	}
+}
+static bool cos_planet_prepare(struct ca *c, int R, int step) {
+	struct cosmos *cs = &c->cs;
+	if (cs->planet_px && cs->planet_w == c->W && cs->planet_h == c->H && cs->planet_r == R && cs->planet_step == step)
+		return true;
+	int cx = c->W / 2, cy = c->H / 2;
+	int lim = (int)(R * 1.2f);
+	int y0 = cy - lim, y1 = cy + lim;
+	if (y0 < 0) y0 = 0;
+	if (y1 >= c->H) y1 = c->H - 1;
+	// Align to step grid starting from (cy - lim) so sample coordinates match the exact raster grid.
+	int y_start = cy - lim;
+	if (y_start < 0) y_start += ((-y_start + step - 1) / step) * step;
+	int x_base = cx - lim;
+	int x_start0 = x_base < 0 ? x_base + ((-x_base + step - 1) / step) * step : x_base;
+	size_t est = (size_t)((lim * 2 / step + 4)) * (size_t)((lim * 2 / step + 4));
+	if (cs->planet_cap < est) {
+		struct cos_planet_px *np = malloc(est * sizeof(*np));
+		if (!np) return false;
+		free(cs->planet_px);
+		cs->planet_px = np; cs->planet_cap = est;
+	}
+	float inv_R = 1.0f / (float)R;
+	float tilt = .4f, ct = cosf(tilt), st = sinf(tilt);
+	const float lx = -.55f, ly = -.45f, lz = .70f, inv_ln = 1.0f / sqrtf(lx * lx + ly * ly + lz * lz);
+	const float inv_2pi = 1.0f / (2.0f * (float)M_PI), inv_pi = 1.0f / (float)M_PI;
+	size_t count = 0;
+	for (int y = y_start; y <= y1; y += step) {
+		float dy = (float)(y - cy) * inv_R, dy2 = dy * dy;
+		if (dy2 > 1.17f) continue;
+		float dx_max = sqrtf(1.17f - dy2) * (float)R;
+		int xa = (int)floorf((float)cx - dx_max), xb = (int)ceilf((float)cx + dx_max);
+		if (xa < x_start0) xa = x_start0;
+		else {
+			int rem = (xa - x_base) % step;
+			if (rem < 0) rem += step;
+			if (rem) xa += step - rem;
+		}
+		if (xb >= c->W) xb = c->W - 1;
+		for (int x = xa; x <= xb; x += step) {
+			float dx = (float)(x - cx) * inv_R, r2 = dx * dx + dy2;
+			if (r2 > 1.17f) continue;
+			struct cos_planet_px px;
+			px.off = (uint32_t)((size_t)y * c->W + x);
+			if (r2 <= 1.0f) {
+				float nz = sqrtf(1.0f - r2), ny = -dy, nx = dx;
+				float shade = (nx * lx + ny * ly + nz * lz) * inv_ln;
+				if (shade < 0.0f) shade = 0.0f;
+				float py = ny * ct - nz * st, pz = ny * st + nz * ct;
+				if (py < -1.0f) py = -1.0f; else if (py > 1.0f) py = 1.0f;
+				float lon = atan2f(nx, pz) * inv_2pi;
+				if (lon < 0.0f) lon += 1.0f;
+				float lat = asinf(py);
+				float alat = fabsf(lat);
+				int my = (int)((.5f - lat * inv_pi) * COS_MAP_H);
+				if (my < 0) my = 0; else if (my >= COS_MAP_H) my = COS_MAP_H - 1;
+				float pf = cos_clamp((alat - 1.0f) * 2.5f, 0.0f, 1.0f);
+				float ice = cos_clamp((alat - 1.18f) * 5.0f, 0.0f, 1.0f);
+				float ck = (.15f + shade) * cosf(lat);
+				px.lon_u16 = (uint16_t)((unsigned)(lon * 65536.0f) & 0xFFFFu);
+				px.my = (uint8_t)my;
+				px.shade_u8 = (uint8_t)cos_clamp(shade * 255.0f, 0.0f, 255.0f);
+				px.pf2_u8 = (uint8_t)(pf * pf * 255.0f);
+				px.ice_u8 = (uint8_t)(ice * 255.0f);
+				px.cloud_k_u8 = (uint8_t)cos_clamp(ck * 255.0f, 0.0f, 255.0f);
+				float gyf = cos_clamp(.5f - lat * inv_pi, 0.0f, 0.9999f);
+				px.gy_frac = (uint8_t)(gyf * 255.0f);
+				uint32_t step_bits = ((uint32_t)(x + 1 < c->W) | ((uint32_t)(y + 1 < c->H) << 1)) << 24;
+				px.col_aux = (cos_mix(0xFF1A2230, 0xFFC9D6E6, fminf(1.0f, .2f + shade)) & 0x00FFFFFFu) | step_bits;
+			} else {
+				float rim = 1.0f - (sqrtf(r2) - 1.0f) * (1.0f / .17f);
+				float dl = (dx * lx - dy * ly) * inv_ln + .3f;
+				float lit = .25f + .75f * (dl > 0.0f ? dl : 0.0f);
+				float a = cos_clamp(rim * rim * .55f * lit, 0.0f, 1.0f);
+				unsigned ia = (unsigned)(a * 256.0f);
+				uint32_t step_bits = ((uint32_t)(x + 1 < c->W) | ((uint32_t)(y + 1 < c->H) << 1)) << 24;
+				px.my = 0xFF;
+				px.lon_u16 = 0; px.shade_u8 = 0; px.pf2_u8 = 0; px.ice_u8 = 0; px.cloud_k_u8 = 0; px.gy_frac = 0;
+				px.col_aux = step_bits | (((0x4Fu * ia) >> 8) << 16) | (((0x8Cu * ia) >> 8) << 8) | ((0xFFu * ia) >> 8);
+			}
+			cs->planet_px[count++] = px;
+		}
+	}
+	cs->planet_n = count;
+	cs->planet_w = c->W; cs->planet_h = c->H; cs->planet_r = R; cs->planet_step = step;
+	return true;
 }
 static void cos_planet(struct ca *c, uint32_t *p, double s) {
-	const struct cosmos *cs = &c->cs; if (!cs->hmap || !cs->cmap) return;
+	struct cosmos *cs = &c->cs; if (!cs->hmap || !cs->cmap) return;
 	int R = (int)(fmin(c->W, c->H) * .27 * s); if (R < 2) return;
-	int cx = c->W / 2, cy = c->H / 2, step = R > 200 ? 2 : 1;
-	double rot = cs->t * .05, tilt = .4, ct = cos(tilt), st = sin(tilt);
-	const double lx = -.55, ly = -.45, lz = .70, ln = sqrt(lx * lx + ly * ly + lz * lz);
-	for (int y = cy - (int)(R * 1.2); y <= cy + (int)(R * 1.2); y += step) for (int x = cx - (int)(R * 1.2); x <= cx + (int)(R * 1.2); x += step) {
-		if (x < 0 || y < 0 || x >= c->W || y >= c->H) continue;
-		double dx = (double)(x - cx) / R, dy = (double)(y - cy) / R, r2 = dx * dx + dy * dy;
-		if (r2 <= 1.0) {
-			double nz = sqrt(1 - r2), ny = -dy, nx = dx;
-			double shade = fmax(0, (nx * lx + ny * ly + nz * lz) / ln);
-			double py = ny * ct - nz * st, pz = ny * st + nz * ct; // tilt the globe's axis
-			double lon = atan2(nx, pz) / (2 * M_PI) + rot, lat = asin(py < -1 ? -1 : py > 1 ? 1 : py);
-			lon -= floor(lon);
-			int mx = (int)(lon * COS_MAP_W) % COS_MAP_W, my = (int)((.5 - lat / M_PI) * COS_MAP_H); if (my < 0) my = 0; if (my >= COS_MAP_H) my = COS_MAP_H - 1;
-			float h = cs->hmap[my * COS_MAP_W + mx]; uint32_t col;
-			{ float pf = cos_clamp((float)(fabs(lat) - 1.0) / .4f, 0, 1); h = cos_lerp(h, .6f, pf * pf); } // flatten the polar pinch
-			cos_terrain_colour(h, (float)(.08 + shade * 1.0), &col);
-			{ float ice = cos_clamp((float)(fabs(lat) - 1.18) / .2f, 0, 1); col = cos_mix(col, cos_mix(0xFF1A2230, 0xFFC9D6E6, (float)fmin(1., .2 + shade)), ice); }
-			float cl = cs->cmap[my * COS_MAP_W + (mx + (int)(cs->t * 1.5)) % COS_MAP_W];
-			if (cl > .58f) col = cos_mix(col, 0xFFF4F7FB, cos_clamp((cl - .58f) * 3, 0, .75f) * (float)((.15 + shade) * cos(lat)));
-			if (shade < .04 && h > COS_SEA) { // night side: live cells are city lights
-				int gx = (int)(lon * c->cols) % c->cols, gy = (int)((.5 - lat / M_PI) * c->rows); if (gy < 0) gy = 0; if (gy >= c->rows) gy = c->rows - 1;
-				if (c->grid[gy * c->cols + gx]) col = 0xFFFFD98A;
+	int step = R > 200 ? 2 : 1;
+	cos_terrain_lut_init();
+	if (!cos_planet_prepare(c, R, step)) return;
+	double rot = cs->t * .05; rot -= floor(rot);
+	uint16_t rot_u16 = (uint16_t)((unsigned)(rot * 65536.0) & 0xFFFFu);
+	unsigned cloud_shift = (unsigned)(cs->t * 1.5) & (COS_MAP_W - 1);
+	int W = c->W, cols = c->cols, rows = c->rows;
+	const float *hmap = cs->hmap, *cmap = cs->cmap;
+	const uint8_t *grid = c->grid;
+	const struct cos_planet_px *list = cs->planet_px;
+	size_t n = cs->planet_n;
+	for (size_t i = 0; i < n; i++) {
+		const struct cos_planet_px *px = &list[i];
+		uint32_t off = px->off;
+		uint32_t sbits = px->col_aux >> 24;
+		if (px->my == 0xFF) {
+			uint32_t add = px->col_aux & 0x00FFFFFFu;
+			if (!add) continue;
+			if (step == 1) {
+				p[off] = cos_sat_add_px(p[off], add);
+			} else if (sbits == 3u) {
+				p[off]         = cos_sat_add_px(p[off], add);
+				p[off + 1]     = cos_sat_add_px(p[off + 1], add);
+				p[off + W]     = cos_sat_add_px(p[off + W], add);
+				p[off + W + 1] = cos_sat_add_px(p[off + W + 1], add);
+			} else {
+				p[off] = cos_sat_add_px(p[off], add);
+				if (sbits & 1u) p[off + 1] = cos_sat_add_px(p[off + 1], add);
+				if (sbits & 2u) {
+					p[off + W] = cos_sat_add_px(p[off + W], add);
+					if (sbits & 1u) p[off + W + 1] = cos_sat_add_px(p[off + W + 1], add);
+				}
 			}
-			for (int oy = 0; oy < step; oy++) for (int ox = 0; ox < step; ox++) if (x + ox < c->W && y + oy < c->H) p[(size_t)(y + oy) * c->W + x + ox] = col;
-		} else if (r2 <= 1.17) { // atmosphere
-			double rim = 1 - (sqrt(r2) - 1) / .17; double lit = .25 + .75 * fmax(0, (dx * lx - dy * ly) / ln + .3);
-			for (int oy = 0; oy < step; oy++) for (int ox = 0; ox < step; ox++) cos_add(c, p, x + ox, y + oy, 0xFF4F8CFF, (float)(rim * rim * .55 * lit));
+			continue;
+		}
+		uint16_t lon = (uint16_t)(px->lon_u16 + rot_u16);
+		unsigned mx = lon >> 8;
+		unsigned row_off = (unsigned)px->my * COS_MAP_W;
+		float h = hmap[row_off + mx];
+		if (px->pf2_u8) h += (.6f - h) * ((float)px->pf2_u8 * (1.0f / 255.0f));
+		int lut_idx = (int)(h * 511.0f);
+		if (lut_idx < 0) lut_idx = 0; else if (lut_idx > 511) lut_idx = 511;
+		int sh256 = 20 + (int)px->shade_u8; // .08 + shade * 1.0 in 1/256 units
+		uint32_t col = cos_scale_rgb(cos_terrain_lut[lut_idx], sh256);
+		if (px->ice_u8) col = cos_mix_i(col, px->col_aux | 0xFF000000u, px->ice_u8);
+		float cl = cmap[row_off + ((mx + cloud_shift) & (COS_MAP_W - 1))];
+		if (cl > .58f) {
+			float ca = (cl - .58f) * 3.0f;
+			if (ca > .75f) ca = .75f;
+			int ct = (int)(ca * (float)px->cloud_k_u8);
+			col = cos_mix_i(col, 0xFFF4F7FB, ct);
+		}
+		if (px->shade_u8 < 10 && h > COS_SEA) {
+			int gx = (int)(((uint32_t)lon * (uint32_t)cols) >> 16);
+			int gy = (int)(((uint32_t)px->gy_frac * (uint32_t)rows) >> 8);
+			if (gy >= rows) gy = rows - 1;
+			if (grid[gy * cols + gx]) col = 0xFFFFD98A;
+		}
+		if (step == 1) {
+			p[off] = col;
+		} else if (sbits == 3u) {
+			p[off] = col; p[off + 1] = col;
+			p[off + W] = col; p[off + W + 1] = col;
+		} else {
+			p[off] = col;
+			if (sbits & 1u) p[off + 1] = col;
+			if (sbits & 2u) {
+				p[off + W] = col;
+				if (sbits & 1u) p[off + W + 1] = col;
+			}
 		}
 	}
 }
 static float cos_gas_w(const struct cosmos *cs, float u, float v, uint32_t seed, float dens_weight) {
-	float n = cos_fbm(u * 5 + (float)cs->t * .004f, v * 3, seed ^ 0x9e3779b9u, 5);
-	return cos_clamp(.85f * n + dens_weight * cos_dens_norm(cs, u, v) - .22f, 0, 1);
+	float n = cos_fbm(u * 5.0f + (float)cs->t * .004f, v * 3.0f, seed ^ 0x9e3779b9u, 5);
+	return cos_clamp(.85f * n + dens_weight * cos_dens_norm(cs, u, v) - .22f, 0.0f, 1.0f);
 }
 static float cos_gas(const struct cosmos *cs, float u, float v, uint32_t seed) { return cos_gas_w(cs, u, v, seed, .3f); }
-// Gas is sampled every 12 px and smoothly upsampled: the noise is the expensive part, the picture is soft anyway.
+// Gas is sampled every 12 px and bilinearly upsampled scanline-sequentially in 16.16 fixed point with a 256-entry LUT.
 static void cos_gas_draw(struct ca *c, uint32_t *p, double wide, double tall, uint32_t seed, float dens_weight, uint32_t c0, uint32_t c1, float gain) {
 	const struct cosmos *cs = &c->cs; const int step = 12;
 	int gw = c->W / step + 2, gh = c->H / step + 2; size_t need = (size_t)gw * gh;
 	if (c->cs.gas_n < need) { free(c->cs.gas); c->cs.gas = malloc(sizeof(float) * need); c->cs.gas_n = c->cs.gas ? need : 0; }
 	float *f = c->cs.gas; if (!f) return;
-	uint32_t lut[64]; for (int i = 0; i < 64; i++) lut[i] = cos_mix(c0, c1, cos_clamp(i / 63.f * 1.3f - .3f, 0, 1));
-	for (int j = 0; j < gh; j++) for (int i = 0; i < gw; i++)
-		f[j * gw + i] = cos_gas_w(cs, (float)((i * step - c->W / 2.0) / wide + .5), (float)((j * step - c->H / 2.0) / tall + .5), seed, dens_weight);
-	for (int y = 0; y < c->H; y++) {
-		int j = y / step; float fy = (float)(y % step) / step;
-		for (int x = 0; x < c->W; x++) {
-			int i = x / step; float fx = (float)(x % step) / step;
-			float g = cos_lerp(cos_lerp(f[j * gw + i], f[j * gw + i + 1], fx), cos_lerp(f[(j + 1) * gw + i], f[(j + 1) * gw + i + 1], fx), fy);
-			if (g < .1f) continue;
-			cos_add(c, p, x, y, lut[(int)(g * 63)], g * g * gain);
+	uint32_t gas_lut[256];
+	for (int i = 0; i < 256; i++) {
+		float g = (float)i * (1.0f / 255.0f);
+		if (g < .1f) { gas_lut[i] = 0; continue; }
+		uint32_t col = cos_mix(c0, c1, cos_clamp(g * 1.3f - .3f, 0.0f, 1.0f));
+		float a = g * g * gain; if (a > 1.0f) a = 1.0f;
+		unsigned ia = (unsigned)(a * 256.0f);
+		gas_lut[i] = ((((col >> 16) & 255u) * ia) >> 8) << 16 |
+		             ((((col >> 8)  & 255u) * ia) >> 8) << 8  |
+		             (((col         & 255u) * ia) >> 8);
+	}
+	float inv_wide = (float)(1.0 / wide), inv_tall = (float)(1.0 / tall);
+	float hw = (float)c->W * 0.5f, hh = (float)c->H * 0.5f;
+	for (int j = 0; j < gh; j++) {
+		float v = ((float)(j * step) - hh) * inv_tall + .5f;
+		for (int i = 0; i < gw; i++) {
+			float u = ((float)(i * step) - hw) * inv_wide + .5f;
+			f[j * gw + i] = cos_gas_w(cs, u, v, seed, dens_weight) * 255.0f;
+		}
+	}
+	int W = c->W, H = c->H;
+	// Process scanline-by-scanline across each tile strip so destination writes stay 100% sequential in memory.
+	for (int j = 0; j < gh - 1; j++) {
+		int y0 = j * step, y1 = y0 + step;
+		if (y0 >= H) break;
+		if (y1 > H) y1 = H;
+		const float *r0 = f + (size_t)j * gw, *r1 = r0 + gw;
+		for (int y = y0; y < y1; y++) {
+			float fy = (float)(y - y0) * (1.0f / (float)step);
+			uint32_t *row = p + (size_t)y * W;
+			int32_t left = (int32_t)((r0[0] + (r1[0] - r0[0]) * fy) * 65536.0f);
+			for (int i = 0; i < gw - 1; i++) {
+				int x0 = i * step, x1 = x0 + step;
+				if (x0 >= W) break;
+				if (x1 > W) x1 = W;
+				int32_t right = (int32_t)((r0[i + 1] + (r1[i + 1] - r0[i + 1]) * fy) * 65536.0f);
+				if (left < (26 << 16) && right < (26 << 16)) { left = right; continue; }
+				int32_t g = left;
+				int32_t dg = (right - left) / step;
+				for (int x = x0; x < x1; x++) {
+					uint32_t idx = g <= 0 ? 0u : (uint32_t)g >> 16;
+					if (idx > 255u) idx = 255u;
+					row[x] = cos_sat_add_px(row[x], gas_lut[idx]);
+					g += dg;
+				}
+				left = right;
+			}
 		}
 	}
 }
@@ -320,17 +617,29 @@ static void cos_stars(struct ca *c, uint32_t *p, double s) {
 	const struct cosmos *cs = &c->cs;
 	double wide = c->W * s, tall = c->W * .6 * s; if (wide < 8) return;
 	cos_gas_draw(c, p, wide, tall, cs->seed, .3f, 0xFF243C8C, 0xFFB45AA0, .7f);
-	for (int i = 0; i < cs->nstars; i++) for (int ty = -1; ty <= 1; ty++) for (int tx = -1; tx <= 1; tx++) {
+	double hw = c->W * 0.5, hh = c->H * 0.5, smin = fmax(.5, s);
+	for (int i = 0; i < cs->nstars; i++) {
 		const struct cosmos_star *st = &cs->stars[i];
-		double x = c->W / 2.0 + (st->x + tx - .5) * wide, y = c->H / 2.0 + (st->y + ty - .5) * tall;
-		if (x < -40 || y < -40 || x > c->W + 40 || y > c->H + 40) continue;
-		double age = cs->t - st->born; float flash = (float)(2 * exp(-age / 1.2)), rise = (float)fmin(1, age / .8);
+		double age = cs->t - st->born;
+		float flash = (float)(2.0 * exp(-age / 1.2)), rise = (float)fmin(1.0, age / .8);
 		float inten = st->mag * (rise * .85f + flash);
 		uint32_t col = cos_mix(0xFFFFD27A, 0xFFBFD8FF, st->mag);
-		cos_glow(c, p, x, y, (2 + 4 * st->mag) * fmax(.5, s) + flash * 5, col, inten);
-		cos_add(c, p, (int)x, (int)y, 0xFFFFFFFF, inten);
-		if (st->mag > .75f) { double L = (6 + 14 * st->mag) * fmax(.5, s);
-			cos_line(c, p, x - L, y, x + L, y, col, inten * .5f); cos_line(c, p, x, y - L, x, y + L, col, inten * .5f); }
+		double rad = (2.0 + 4.0 * st->mag) * smin + flash * 5.0;
+		double L = st->mag > .75f ? (6.0 + 14.0 * st->mag) * smin : 0.0;
+		for (int ty = -1; ty <= 1; ty++) {
+			double y = hh + (st->y + ty - .5) * tall;
+			if (y < -40.0 || y > c->H + 40.0) continue;
+			for (int tx = -1; tx <= 1; tx++) {
+				double x = hw + (st->x + tx - .5) * wide;
+				if (x < -40.0 || x > c->W + 40.0) continue;
+				cos_glow(c, p, x, y, rad, col, inten);
+				cos_add(c, p, (int)x, (int)y, 0xFFFFFFFF, inten);
+				if (L > 0.0) {
+					cos_line(c, p, x - L, y, x + L, y, col, inten * .5f);
+					cos_line(c, p, x, y - L, x, y + L, col, inten * .5f);
+				}
+			}
+		}
 	}
 }
 // The galaxy's stars never change, only their angle: hashes, radii and colours are computed once.
@@ -349,55 +658,106 @@ static void cos_galaxy_init(void) {
 }
 static void cos_galaxy(struct ca *c, uint32_t *p, double s) {
 	const struct cosmos *cs = &c->cs;
-	double Rg = fmin(c->W, c->H) * .62 * s; if (Rg < 4) return;
-	double tilt = .5, ct = cos(tilt), st = sin(tilt), cx = c->W / 2.0, cy = c->H / 2.0;
+	float Rg = (float)(fmin(c->W, c->H) * .62 * s); if (Rg < 4.0f) return;
+	float tilt = .5f, ct = cosf(tilt) * Rg, st = sinf(tilt) * Rg;
+	float cty = ct * .46f, sty = st * .46f;
+	float cx = (float)c->W * 0.5f, cy = (float)c->H * 0.5f, t = (float)cs->t;
 	cos_galaxy_init();
-	cos_glow(c, p, cx, cy, Rg * .26, 0xFFFFD9A0, .6f);
+	cos_glow(c, p, cx, cy, (double)Rg * .26, 0xFFFFD9A0, .6f);
+	unsigned W = (unsigned)c->W, H = (unsigned)c->H;
 	for (int i = 0; i < COS_GALAXY_STARS; i++) {
-		float r = cos_gal[i].r, th = cos_gal[i].th + (float)cs->t * cos_gal[i].omega, bright = cos_gal[i].bright; uint32_t col = cos_gal[i].col;
-		double gx = r * cos(th), gy = r * sin(th) * .46;
-		double x = cx + (gx * ct - gy * st) * Rg, y = cy + (gx * st + gy * ct) * Rg;
-		cos_add(c, p, (int)x, (int)y, col, bright);
-		if (bright > .6f) { cos_add(c, p, (int)x + 1, (int)y, col, bright * .6f); cos_add(c, p, (int)x, (int)y + 1, col, bright * .6f); cos_add(c, p, (int)x + 1, (int)y + 1, col, bright * .4f); }
+		float r = cos_gal[i].r, th = cos_gal[i].th + t * cos_gal[i].omega, bright = cos_gal[i].bright;
+		float sn, cn;
+		sincosf(th, &sn, &cn);
+		float gx = r * cn, gy = r * sn;
+		int ix = (int)(cx + gx * ct - gy * sty), iy = (int)(cy + gx * st + gy * cty);
+		if ((unsigned)ix >= W || (unsigned)iy >= H) continue;
+		uint32_t col = cos_gal[i].col;
+		unsigned ia = (unsigned)(bright * 256.0f); if (ia > 256u) ia = 256u;
+		unsigned rr = (col >> 16) & 255u, gg = (col >> 8) & 255u, bb = col & 255u;
+		size_t idx = (size_t)iy * W + (unsigned)ix;
+		p[idx] = cos_sat_add_rgb(p[idx], (rr * ia) >> 8, (gg * ia) >> 8, (bb * ia) >> 8);
+		if (bright > .6f) {
+			unsigned ia6 = (ia * 154u) >> 8, ia4 = (ia * 102u) >> 8;
+			unsigned r6 = (rr * ia6) >> 8, g6 = (gg * ia6) >> 8, b6 = (bb * ia6) >> 8;
+			if ((unsigned)(ix + 1) < W) p[idx + 1] = cos_sat_add_rgb(p[idx + 1], r6, g6, b6);
+			if ((unsigned)(iy + 1) < H) {
+				p[idx + W] = cos_sat_add_rgb(p[idx + W], r6, g6, b6);
+				if ((unsigned)(ix + 1) < W)
+					p[idx + W + 1] = cos_sat_add_rgb(p[idx + W + 1], (rr * ia4) >> 8, (gg * ia4) >> 8, (bb * ia4) >> 8);
+			}
+		}
 	}
 }
 static void cos_universe(struct ca *c, uint32_t *p, double s) {
-	const struct cosmos *cs = &c->cs; if (!cs->wx) return;
+	const struct cosmos *cs = &c->cs; if (!cs->wx || !cs->wdist) return;
 	double a = 1 + .014 * cs->uni_t, R = fmin(c->W, c->H) * .5 * s * a, cx = c->W / 2.0, cy = c->H / 2.0, ax = c->W / (double)c->H;
 	cos_gas_draw(c, p, c->W * a * s * 1.6, c->W * .6 * a * s * 1.6, cs->seed ^ 0xC0FFEEu, 0.f, 0xFF3A1018, 0xFFB04050, .85f); // relic glow: warm and smooth
+	double Rx = R * ax;
 	for (int e = 0; e < cs->nedges; e++)
-		cos_line(c, p, cx + cs->nodex[cs->edge_a[e]] * R * ax, cy + cs->nodey[cs->edge_a[e]] * R, cx + cs->nodex[cs->edge_b[e]] * R * ax, cy + cs->nodey[cs->edge_b[e]] * R, 0xFF7C96C8, .26f);
+		cos_line(c, p, cx + cs->nodex[cs->edge_a[e]] * Rx, cy + cs->nodey[cs->edge_a[e]] * R, cx + cs->nodex[cs->edge_b[e]] * Rx, cy + cs->nodey[cs->edge_b[e]] * R, 0xFF7C96C8, .26f);
+	float zscale = (float)(a * .55);
+	unsigned W = (unsigned)c->W, H = (unsigned)c->H;
 	for (int g = 0; g < COS_WEB_GALAXIES; g++) {
-		double x = cx + cs->wx[g] * R * ax, y = cy + cs->wy[g] * R;
-		if (x < 0 || y < 0 || x >= c->W || y >= c->H) continue;
-		float z = cos_clamp((float)(hypot(cs->wx[g], cs->wy[g]) * a * .55), 0, 1); // redshift grows with distance
-		uint32_t col = cos_mix(0xFFD8E6FF, 0xFFFF7A45, z);
-		float b = cs->wb[g] * (1 - z * .25f) * 1.3f;
-		cos_add(c, p, (int)x, (int)y, col, b); cos_add(c, p, (int)x + 1, (int)y, col, b * .6f); cos_add(c, p, (int)x, (int)y + 1, col, b * .6f);
+		double x = cx + cs->wx[g] * Rx, y = cy + cs->wy[g] * R;
+		int ix = (int)x, iy = (int)y;
+		if ((unsigned)ix >= W || (unsigned)iy >= H) continue;
+		float z = cs->wdist[g] * zscale; if (z > 1.0f) z = 1.0f;
+		uint32_t col = cos_mix_i(0xFFD8E6FF, 0xFFFF7A45, (int)(z * 256.0f));
+		float b = cs->wb[g] * (1.0f - z * .25f) * 1.3f;
+		float b1 = b > 1.0f ? 1.0f : b, b6 = b * .6f > 1.0f ? 1.0f : b * .6f;
+		unsigned ia1 = (unsigned)(b1 * 256.0f), ia6 = (unsigned)(b6 * 256.0f);
+		unsigned rr = (col >> 16) & 255u, gg = (col >> 8) & 255u, bb = col & 255u;
+		size_t idx = (size_t)iy * W + (unsigned)ix;
+		p[idx] = cos_sat_add_rgb(p[idx], (rr * ia1) >> 8, (gg * ia1) >> 8, (bb * ia1) >> 8);
+		unsigned r6 = (rr * ia6) >> 8, g6 = (gg * ia6) >> 8, b6c = (bb * ia6) >> 8;
+		if ((unsigned)(ix + 1) < W) p[idx + 1] = cos_sat_add_rgb(p[idx + 1], r6, g6, b6c);
+		if ((unsigned)(iy + 1) < H) p[idx + W] = cos_sat_add_rgb(p[idx + W], r6, g6, b6c);
 		if (cs->wb[g] > .7f) cos_glow(c, p, x, y, 3.5, col, .55f);
 	}
 }
 
-static void cosmos_layer_to_frame(struct ca *c, uint32_t *frame, const uint32_t *layer, double weight) {
-	int w256 = (int)(weight * 256); if (w256 <= 0) return;
-	size_t n = (size_t)c->W * c->H;
-	for (size_t i = 0; i < n; i++) {
-		uint32_t l = layer[i]; if (!(l & 0xFFFFFF)) continue;
-		uint32_t o = frame[i];
-		unsigned r = (o >> 16 & 255) + (((l >> 16) & 255) * w256 >> 8), g = (o >> 8 & 255) + (((l >> 8) & 255) * w256 >> 8), b = (o & 255) + ((l & 255) * w256 >> 8);
-		frame[i] = 0xFF000000u | ((r > 255 ? 255 : r) << 16) | ((g > 255 ? 255 : g) << 8) | (b > 255 ? 255 : b);
+static void cosmos_layer_to_frame(struct ca *c, uint32_t *restrict frame, const uint32_t *restrict layer, double weight) {
+	uint32_t w256 = (uint32_t)(weight * 256.0); if (!w256) return;
+	size_t n = (size_t)c->W * c->H, i = 0;
+	if (w256 >= 255u) {
+		for (; i + 3 < n; i += 4) {
+			uint32_t l0 = layer[i], l1 = layer[i + 1], l2 = layer[i + 2], l3 = layer[i + 3];
+			if ((l0 | l1 | l2 | l3) == 0) continue;
+			if (l0) frame[i]     = cos_sat_add_px(frame[i], l0);
+			if (l1) frame[i + 1] = cos_sat_add_px(frame[i + 1], l1);
+			if (l2) frame[i + 2] = cos_sat_add_px(frame[i + 2], l2);
+			if (l3) frame[i + 3] = cos_sat_add_px(frame[i + 3], l3);
+		}
+		for (; i < n; i++) if (layer[i]) frame[i] = cos_sat_add_px(frame[i], layer[i]);
+		return;
 	}
+	for (; i + 3 < n; i += 4) {
+		uint32_t l0 = layer[i], l1 = layer[i + 1], l2 = layer[i + 2], l3 = layer[i + 3];
+		if ((l0 | l1 | l2 | l3) == 0) continue;
+		if (l0) frame[i]     = cos_sat_add_px(frame[i], cos_scale_px_256(l0, w256));
+		if (l1) frame[i + 1] = cos_sat_add_px(frame[i + 1], cos_scale_px_256(l1, w256));
+		if (l2) frame[i + 2] = cos_sat_add_px(frame[i + 2], cos_scale_px_256(l2, w256));
+		if (l3) frame[i + 3] = cos_sat_add_px(frame[i + 3], cos_scale_px_256(l3, w256));
+	}
+	for (; i < n; i++) if (layer[i]) frame[i] = cos_sat_add_px(frame[i], cos_scale_px_256(layer[i], w256));
 }
 static void render_cosmos(struct ca *c, uint32_t *frame) {
 	struct cosmos *cs = &c->cs;
 	size_t need = (size_t)c->W * c->H;
-	if (cs->layer_n != need) { free(cs->layer); cs->layer = malloc(need * 4); cs->layer_n = cs->layer ? need : 0; }
-	if (!cs->layer) return;
 	typedef void (*phase_fn)(struct ca *, uint32_t *, double);
 	static const phase_fn fns[COS_PHASES] = { cos_cells, cos_geometry, cos_land, cos_planet, cos_stars, cos_galaxy, cos_universe };
+	// Phases 4..6 are purely additive: at full weight during dwell they draw directly onto frame without the scratch buffer.
+	static const bool pure_additive[COS_PHASES] = { false, false, false, false, true, true, true };
 	for (int k = 0; k < COS_PHASES; k++) {
 		double s, w; cos_view(cs->zoom, k, &s, &w);
 		if (w <= 0.003) continue;
+		if (pure_additive[k] && w >= 0.996) {
+			fns[k](c, frame, s);
+			continue;
+		}
+		if (cs->layer_n != need) { free(cs->layer); cs->layer = malloc(need * 4); cs->layer_n = cs->layer ? need : 0; }
+		if (!cs->layer) return;
 		memset(cs->layer, 0, need * 4);
 		fns[k](c, cs->layer, s);
 		cosmos_layer_to_frame(c, frame, cs->layer, w);

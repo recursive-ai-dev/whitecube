@@ -158,7 +158,7 @@ void wc_w_pad(wc_writer *w, size_t align)
 
     if (!align || align > 8 || w->err)
         return;
-    rem = w->len % align;
+    rem = w->len & (align - 1);
     if (!rem)
         return;
     rem = align - rem;
@@ -362,7 +362,7 @@ void wc_r_pad(wc_reader *r, size_t align)
 
     if (!align || align > 8 || r->err)
         return;
-    rem = r->pos % align;
+    rem = r->pos & (align - 1);
     if (!rem)
         return;
     if (!r_take(r, align - rem))
@@ -612,6 +612,18 @@ static bool skip_one(wc_reader *r, const char **ps)
             if (r->depth >= WC_MAX_DEPTH) {
                 ok = false;
                 break;
+            }
+            if (!r->err && elem_len == 1) {
+                size_t rem = it.end - r->pos;
+                size_t ea = wc_sig_align(elem);
+                if (elem[0] == 'y' || elem[0] == 'n' || elem[0] == 'q' ||
+                    elem[0] == 'i' || elem[0] == 'u' || elem[0] == 'h' ||
+                    elem[0] == 'x' || elem[0] == 't' || elem[0] == 'd') {
+                    if (rem & (ea - 1)) ok = false;
+                    else r->pos = it.end;
+                    wc_r_array_end(r, it);
+                    break;
+                }
             }
             r->depth++;
             while (wc_r_array_more(r, it)) {

@@ -1,10 +1,14 @@
 project('whitecube', 'c', version: files('packaging/VERSION'),
-  default_options: ['c_std=c11', 'warning_level=2', 'buildtype=debugoptimized', 'b_pie=true', 'b_asneeded=true'])
+  default_options: ['c_std=c11', 'warning_level=2', 'buildtype=debugoptimized', 'optimization=3', 'b_pie=true', 'b_asneeded=true'])
 
 cc = meson.get_compiler('c')
 add_project_arguments('-I' + meson.current_source_dir() / 'src', '-I' + meson.current_source_dir() / 'src/protocols',
-  '-ffile-prefix-map=' + meson.current_source_dir() + '=.', '-Wno-unused-parameter', '-fstack-protector-strong', '-D_FORTIFY_SOURCE=3', '-Wformat', '-Werror=format-security', language: 'c')
-add_project_link_arguments('-Wl,-z,relro,-z,now', language: 'c')
+  '-ffile-prefix-map=' + meson.current_source_dir() + '=.', '-Wno-unused-parameter', '-fstack-protector-strong', '-D_FORTIFY_SOURCE=3', '-Wformat', '-Werror=format-security',
+  '-ffunction-sections', '-fdata-sections', language: 'c')
+if get_option('b_sanitize') == 'none'
+  add_project_arguments('-fno-plt', language: 'c')
+endif
+add_project_link_arguments('-Wl,-z,relro,-z,now', '-Wl,--gc-sections', language: 'c')
 if get_option('b_sanitize').contains('undefined')
   add_project_arguments('-fno-sanitize-recover=undefined', '-fno-omit-frame-pointer', language: 'c')
 endif

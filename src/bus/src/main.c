@@ -68,6 +68,7 @@ static void usage(FILE *out)
         "  --audit                one-line routing log to stderr\n"
         "  --seccomp[=kill]       apply syscall filter after bind (default: errno mode)\n"
         "  --allow-insecure-dir   permit a group/world accessible parent dir (testing only)\n"
+        "  --allow-monitor        enable D-Bus BecomeMonitor (can expose message contents and FDs)\n"
         "  --help | --version\n");
 }
 
@@ -82,6 +83,7 @@ static void close_inherited(void)
 static int check_parent(const char *path, bool strict)
 {
     char buf[4096];
+    if (!path || path[0] != '/') { fprintf(stderr, "socket path must be absolute\n"); return -1; }
     snprintf(buf, sizeof buf, "%s", path);
     char *slash = strrchr(buf, '/');
     if (!slash) { fprintf(stderr, "socket path must be absolute\n"); return -1; }
@@ -92,7 +94,8 @@ static int check_parent(const char *path, bool strict)
         fprintf(stderr, "parent directory '%s' is not a directory\n", buf);
         return -1;
     }
-    if (st.st_uid != getuid()) {
+    bool root_sticky = st.st_uid == 0 && (st.st_mode & S_ISVTX);
+    if (st.st_uid != getuid() && (strict || !root_sticky)) {
         fprintf(stderr, "parent directory '%s' is not owned by uid %lu\n",
                 buf, (unsigned long)getuid());
         return -1;
@@ -103,10 +106,6 @@ static int check_parent(const char *path, bool strict)
                     buf, (unsigned)(st.st_mode & 0777));
             return -1;
         }
-    } else if (st.st_mode & 0077) {
-        fprintf(stderr, "parent directory '%s' is group/world accessible; "
-                        "use --allow-insecure-dir to override\n", buf);
-        return -1;
     }
     return 0;
 }
@@ -123,24 +122,27 @@ static int listen_unix(const char *path)
     strcpy(sa.sun_path, path);
 
     struct stat st;
-    if (stat(path, &st) == 0) {
+    if (lstat(path, &st) == 0) {
         if (!S_ISSOCK(st.st_mode)) { fprintf(stderr, "'%s' exists and is not a socket\n", path); return -1; }
-        int probe = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-        if (probe >= 0) {
-            int alive = (connect(probe, (struct sockaddr *)&sa, sizeof sa) == 0);
-            close(probe);
-            if (alive) { fprintf(stderr, "a bus is already listening on '%s'\n", path); return -1; }
+        int probe = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+        if (probe < 0) { perror("socket probe"); return -1; }
+        int rc = connect(probe, (struct sockaddr *)&sa, sizeof sa);
+        int err = errno;
+        close(probe);
+        if (rc == 0 || (rc < 0 && err != ECONNREFUSED)) {
+            fprintf(stderr, "a bus may already be listening on '%s' (probe: %s)\n", path,
+                    rc == 0 ? "connected" : strerror(err));
+            return -1;
         }
         if (unlink(path) != 0) { perror("unlink stale socket"); return -1; }
     }
 
     int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (fd < 0) { perror("socket"); return -1; }
-    mode_t old = umask(0077);
+    mode_t old = umask(0177);
     int rc = bind(fd, (struct sockaddr *)&sa, sizeof sa);
     umask(old);
     if (rc != 0) { perror("bind"); close(fd); return -1; }
-    if (chmod(path, 0600) != 0) { perror("chmod"); close(fd); unlink(path); return -1; }
     if (listen(fd, 128) != 0) { perror("listen"); close(fd); unlink(path); return -1; }
     return fd;
 }
@@ -156,8 +158,9 @@ static int load_allow_file(Options *o, const char *file)
         while (n > 0 && (line[n - 1] == '\n' || line[n - 1] == '\r' || line[n - 1] == ' '))
             line[--n] = 0;
         if (!n || line[0] == '#') continue;
-        o->allow = realloc(o->allow, (o->n_allow + 1) * sizeof(char *));
-        if (!o->allow) { free(line); fclose(f); return -1; }
+        char **next = realloc(o->allow, (o->n_allow + 1) * sizeof(char *));
+        if (!next) { free(line); fclose(f); return -1; }
+        o->allow = next;
         o->allow[o->n_allow++] = strdup(line);
         if (!o->allow[o->n_allow - 1]) { free(line); fclose(f); return -1; }
     }
@@ -179,7 +182,6 @@ int main(int argc, char **argv)
     Options o;
     memset(&o, 0, sizeof o);
     const char *sock = NULL;
-    bool explicit_sock = false;
 
     close_inherited();
     prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
@@ -187,14 +189,16 @@ int main(int argc, char **argv)
 
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
-        if (!strcmp(a, "--socket") && i + 1 < argc) { sock = argv[++i]; explicit_sock = true; }
+        if (!strcmp(a, "--socket") && i + 1 < argc) { sock = argv[++i]; }
         else if (!strcmp(a, "--audit")) o.audit = true;
         else if (!strcmp(a, "--seccomp")) o.seccomp = 1;
         else if (!strcmp(a, "--seccomp=kill")) o.seccomp = 2;
         else if (!strcmp(a, "--allow-insecure-dir")) o.allow_insecure_dir = true;
+        else if (!strcmp(a, "--allow-monitor")) o.allow_monitor = true;
         else if (!strcmp(a, "--allow") && i + 1 < argc) {
-            o.allow = realloc(o.allow, (o.n_allow + 1) * sizeof(char *));
-            if (!o.allow) { free_allow(&o); return 1; }
+            char **next = realloc(o.allow, (o.n_allow + 1) * sizeof(char *));
+            if (!next) { free_allow(&o); return 1; }
+            o.allow = next;
             o.allow[o.n_allow++] = strdup(argv[++i]);
             if (!o.allow[o.n_allow - 1]) { free_allow(&o); return 1; }
         }
@@ -211,11 +215,12 @@ int main(int argc, char **argv)
         snprintf(defpath, sizeof defpath, "%s/bus", xrd);
         sock = defpath;
     }
-    if (check_parent(sock, !explicit_sock || !o.allow_insecure_dir) != 0) { free_allow(&o); return 1; }
+    if (check_parent(sock, !o.allow_insecure_dir) != 0) { free_allow(&o); return 1; }
 
     for (size_t i = 0; i < sizeof DEFAULT_ALLOW / sizeof DEFAULT_ALLOW[0]; i++) {
-        o.allow = realloc(o.allow, (o.n_allow + 1) * sizeof(char *));
-        if (!o.allow) { free_allow(&o); return 1; }
+        char **next = realloc(o.allow, (o.n_allow + 1) * sizeof(char *));
+        if (!next) { free_allow(&o); return 1; }
+        o.allow = next;
         o.allow[o.n_allow++] = strdup(DEFAULT_ALLOW[i]);
         if (!o.allow[o.n_allow - 1]) { free_allow(&o); return 1; }
     }
@@ -244,8 +249,6 @@ int main(int argc, char **argv)
     fprintf(stderr, "whitecube-bus " WC_VERSION " listening on %s (uid=%lu pid=%ld)\n",
             sock, (unsigned long)getuid(), (long)getpid());
     fflush(stderr);
-    notify_systemd_ready();
-
     if (o.seccomp && wc_seccomp_apply(o.seccomp) != 0) {
         fprintf(stderr, "seccomp filter could not be installed\n");
         bus_destroy(b);
@@ -254,6 +257,7 @@ int main(int argc, char **argv)
         unlink(sock);
         return 1;
     }
+    notify_systemd_ready();
 
     int rc = bus_loop(b, &g_stop);
     bus_destroy(b);

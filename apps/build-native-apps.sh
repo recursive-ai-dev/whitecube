@@ -19,14 +19,27 @@ build_app() {
   local hardening=(-Db_pie=true -Db_asneeded=true
     '-Dc_args=-fstack-protector-strong -D_FORTIFY_SOURCE=3 -Wformat -Werror=format-security'
     '-Dc_link_args=-Wl,-z,relro,-z,now')
+  local env_stamp
+  env_stamp="$(meson --version)|$("${CC:-cc}" --version | head -1)|${WHITECUBE_BUILDER_KEY:-host}"
+  if [[ -d $dir && $(cat "$dir/.whitecube-env" 2>/dev/null || true) != "$env_stamp" ]]; then
+    rm -rf -- "$dir"
+  fi
   if [[ -f $dir/build.ninja ]]; then
     # Explicitly update cached compiler options: older Meson releases can
     # retain their previous c_args during setup --reconfigure.
-    meson configure "$dir" -Dprefix=/usr "-Dbindir=$bindir" -Dprivate_libdir=/usr/lib/whitecube "${hardening[@]}" > "$dir.setup.log"
-    meson setup --reconfigure "$dir" "$src" >> "$dir.setup.log"
+    if ! { meson configure "$dir" -Dprefix=/usr "-Dbindir=$bindir" -Dprivate_libdir=/usr/lib/whitecube "${hardening[@]}" > "$dir.setup.log" 2>&1 \
+           && meson setup --reconfigure "$dir" "$src" >> "$dir.setup.log" 2>&1; }; then
+      rm -rf -- "$dir"
+      meson setup "$dir" "$src" --prefix=/usr --bindir="$bindir" -Dprivate_libdir=/usr/lib/whitecube "${hardening[@]}" > "$dir.setup.log" 2>&1 || {
+        cat "$dir.setup.log" >&2; return 1;
+      }
+    fi
   else
-    meson setup "$dir" "$src" --prefix=/usr --bindir="$bindir" -Dprivate_libdir=/usr/lib/whitecube "${hardening[@]}" > "$dir.setup.log"
+    meson setup "$dir" "$src" --prefix=/usr --bindir="$bindir" -Dprivate_libdir=/usr/lib/whitecube "${hardening[@]}" > "$dir.setup.log" 2>&1 || {
+      cat "$dir.setup.log" >&2; return 1;
+    }
   fi
+  printf '%s\n' "$env_stamp" > "$dir/.whitecube-env"
   meson compile -C "$dir"
   meson test -C "$dir" --no-suite integration --print-errorlogs || true
   meson install -C "$dir" --destdir "$dest" --no-rebuild > /dev/null

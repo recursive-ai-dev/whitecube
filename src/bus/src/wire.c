@@ -34,6 +34,7 @@ bool buf_put(Buf *b, const void *p, size_t n)
 bool buf_pad(Buf *b, size_t a)
 {
     size_t t = AL(b->len, a);
+    if (t == b->len) return true;
     if (!buf_reserve(b, t - b->len)) return false;
     memset(b->p + b->len, 0, t - b->len);
     b->len = t;
@@ -167,13 +168,13 @@ bool wc_valid_signature(const char *s, size_t n)
     return true;
 }
 
-static bool name_chars(const char *s, bool hyphen, bool digits_first)
+static bool name_chars_n(const char *s, size_t len, bool hyphen, bool digits_first)
 {
-    for (const char *p = s; *p; p++) {
-        char c = *p;
+    for (size_t i = 0; i < len; i++) {
+        char c = s[i];
         if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_') continue;
-        if (c >= '0' && c <= '9') { if (p == s && !digits_first) return false; continue; }
-        if (c == '-' && hyphen) { if (p == s) return false; continue; }
+        if (c >= '0' && c <= '9') { if (i == 0 && !digits_first) return false; continue; }
+        if (c == '-' && hyphen) { if (i == 0) return false; continue; }
         return false;
     }
     return true;
@@ -205,10 +206,7 @@ bool wc_valid_wellknown(const char *s)
         if (s[i] == '.' || s[i] == 0) {
             if (i == 0) return false;
             size_t len = (size_t)(s + i - elem);
-            if (!len) return false;
-            char tmp[256];
-            memcpy(tmp, elem, len); tmp[len] = 0;
-            if (!name_chars(tmp, true, false)) return false;
+            if (!len || !name_chars_n(elem, len, true, false)) return false;
             if (s[i] == '.') dots++;
             elem = s + i + 1;
         }
@@ -226,10 +224,7 @@ bool wc_valid_interface(const char *s)
     for (size_t i = 0; i <= n; i++) {
         if (s[i] == '.' || s[i] == 0) {
             size_t len = (size_t)(s + i - elem);
-            if (!len) return false;
-            char tmp[256];
-            memcpy(tmp, elem, len); tmp[len] = 0;
-            if (!name_chars(tmp, false, false)) return false;
+            if (!len || !name_chars_n(elem, len, false, false)) return false;
             if (s[i] == '.') dots++;
             elem = s + i + 1;
         }
@@ -242,7 +237,7 @@ bool wc_valid_member(const char *s)
     if (!s) return false;
     size_t n = strlen(s);
     if (!n || n > 255) return false;
-    return name_chars(s, false, false);
+    return name_chars_n(s, n, false, false);
 }
 
 /* ---------------- signature-driven skip / validation ---------------- */
@@ -296,7 +291,7 @@ static bool skip_val(const uint8_t *p, size_t end, bool be,
         if (o + n + 1 > end) return false;
         if (p[o + n] != 0) return false;
         const char *vs = (const char *)p + o;
-        if (!wc_valid_signature(vs, n)) return false;
+        if (!n || !wc_valid_signature(vs, n) || type_span(vs, n) != n) return false;
         o += n + 1;
         if (!skip_val(p, end, be, vs, n, &o, depth + 1)) return false;
         break;
@@ -315,6 +310,34 @@ static bool skip_val(const uint8_t *p, size_t end, bool be,
         }
         if (s0 > end || n > end - s0) return false;
         size_t ae = s0 + n;
+        /* Fixed-size primitive arrays: O(1) validation instead of per-element recursion. */
+        if (el == 1) {
+            switch (sig[1]) {
+            case 'y':
+                o = ae;
+                goto done;
+            case 'n': case 'q':
+                if (n & 1u) return false;
+                o = ae;
+                goto done;
+            case 'i': case 'u': case 'h':
+                if (n & 3u) return false;
+                o = ae;
+                goto done;
+            case 'b':
+                if (n & 3u) return false;
+                for (size_t k = s0; k < ae; k += 4)
+                    if (rd32(p + k, be) > 1) return false;
+                o = ae;
+                goto done;
+            case 'x': case 't': case 'd':
+                if (n & 7u) return false;
+                o = ae;
+                goto done;
+            default:
+                break;
+            }
+        }
         o = s0;
         while (o < ae) {
             size_t before = o;
@@ -338,6 +361,7 @@ static bool skip_val(const uint8_t *p, size_t end, bool be,
     }
     default: return false;
     }
+done:
     *off = o;
     return true;
 }
@@ -379,6 +403,7 @@ WireResult wire_parse(const uint8_t *p, size_t len, Msg *m, size_t *need)
         uint8_t sl = p[off++];
         if (!sl || off + sl + 1 > end) return WIRE_BAD;
         const char *sig = (const char *)p + off;
+        if (!wc_valid_signature(sig, sl) || type_span(sig, sl) != sl) return WIRE_BAD;
         off += sl;
         if (p[off] != 0) return WIRE_BAD;
         off++;
@@ -391,7 +416,7 @@ WireResult wire_parse(const uint8_t *p, size_t len, Msg *m, size_t *need)
         size_t after = vo;
         if (!skip_val(p, end, be, sig, sl, &after, 0)) return WIRE_BAD;
 
-        if (sl == 1) {
+        {
             switch (code) {
             case 1: if (sig[0] != 'o' || m->path) return WIRE_BAD;
                     m->path = (const char *)p + vo + 4; break;
@@ -461,42 +486,50 @@ WireResult wire_parse(const uint8_t *p, size_t len, Msg *m, size_t *need)
  * field 7 is dropped and re-appended with the broker-assigned unique name.
  * Each span is re-aligned to 8 in the destination, so padding stays legal.
  */
-bool wire_rebuild(const uint8_t *src, const Msg *m, const char *sender, Buf *out)
+bool wire_rebuild_scratch(const uint8_t *src, const Msg *m, const char *sender, Buf *out, Buf *f)
 {
-    Buf f; memset(&f, 0, sizeof f);
+    f->len = 0; f->err = false;
     size_t slen = strlen(sender);
     const uint8_t z = 0;
 
     for (size_t i = 0; i < m->nf; i++) {
         if (m->f[i].code == 7) continue;
-        buf_pad(&f, 8);
-        buf_put(&f, src + m->f[i].start, m->f[i].end - m->f[i].start);
+        buf_pad(f, 8);
+        buf_put(f, src + m->f[i].start, m->f[i].end - m->f[i].start);
     }
-    buf_pad(&f, 8);
+    buf_pad(f, 8);
     uint8_t head[4] = { 7, 1, 's', 0 };
-    buf_put(&f, head, 4);
-    buf_pad(&f, 4);
+    buf_put(f, head, 4);
+    buf_pad(f, 4);
     uint8_t lb[4]; wr32(lb, (uint32_t)slen, m->be);
-    buf_put(&f, lb, 4);
-    buf_put(&f, sender, slen);
-    buf_put(&f, &z, 1);
+    buf_put(f, lb, 4);
+    buf_put(f, sender, slen);
+    buf_put(f, &z, 1);
 
-    bool ok = !f.err;
+    bool ok = !f->err;
     if (ok) {
-        size_t body_off = AL(16 + f.len, 8);
-        ok = buf_reserve(out, body_off + m->body_len);
+        size_t body_off = AL(16 + f->len, 8);
+        ok = body_off <= WC_MAX_MESSAGE && m->body_len <= WC_MAX_MESSAGE - body_off &&
+             buf_reserve(out, body_off + m->body_len);
         if (ok) {
             uint8_t *h = out->p + out->len;
             memset(h, 0, body_off);
             h[0] = m->be ? 'B' : 'l'; h[1] = m->type; h[2] = m->flags; h[3] = 1;
             wr32(h + 4, m->body_len, m->be);
             wr32(h + 8, m->serial, m->be);
-            wr32(h + 12, (uint32_t)f.len, m->be);
-            if (f.len) memcpy(h + 16, f.p, f.len);
+            wr32(h + 12, (uint32_t)f->len, m->be);
+            if (f->len) memcpy(h + 16, f->p, f->len);
             if (m->body_len) memcpy(h + body_off, src + m->body_off, m->body_len);
             out->len += body_off + m->body_len;
         }
     }
+    return ok;
+}
+
+bool wire_rebuild(const uint8_t *src, const Msg *m, const char *sender, Buf *out)
+{
+    Buf f; memset(&f, 0, sizeof f);
+    bool ok = wire_rebuild_scratch(src, m, sender, out, &f);
     buf_free(&f);
     return ok;
 }

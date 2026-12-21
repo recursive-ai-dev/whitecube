@@ -79,7 +79,7 @@ Optional pipeline checks use `TRAINING_PYTHON=/absolute/path/to/python ./BUILD.s
 ## Package
 
     bash packaging/build-deb.sh            # -> packaging/out/whitecube-desktop_<version>_amd64.deb
-    sudo apt install ./packaging/out/whitecube-desktop_0.15.0_amd64.deb
+    sudo apt install ./packaging/out/whitecube-desktop_0.16.0_amd64.deb
 
 Files land in `/usr/bin` (the compositor is `whitecube-compositor`, because the separate `whitecube` image
 tool owns `/usr/bin/whitecube`), `/usr/libexec/whitecube`, `/usr/share/whitecube`, `/usr/lib/whitecube`
@@ -97,6 +97,17 @@ Since version 0.8.1, Whitecube coexists with the standalone `chrootables` and `c
 packages. The bundled browser uses `whitecube-browser`; the bundled workspace
 desktop is `cube-chrootables` and its CLI is `whitecube-chrootable-manager`. Their existing standalone commands and
 launchers remain owned by their original packages. See [the packaging fix](docs/RELEASE-0.8.1.md).
+
+## Improvements in 0.16.0
+
+Dramatic core desktop optimization across the entire Wayland stack: `cube-ca` (sprite-cached cubes, zero-sort 3D
+volumes, cached planet/noise/LUT Cosmos renderer — 3.4x–13.9x faster), `whitecube-compositor` (O(1) drag fast path,
+event-driven `inotify` config/dconf reload, instant direct-signal app-menu toggle, and Pixman software fallback),
+`cube-status` (persistent reusable opaque SHM buffers, cached app catalog/icons, pre-folded search — 4.1x faster
+renders), `cube-settings` (zero idle redraws, layout reuse, opaque buffers, plus a new Session Bus configuration page),
+`whitecube-bus` (zero-alloc direct send fast path, O(1) primitive array validation, tightened seccomp — 3.6x–19.8x
+higher throughput), `whitecube-portal`, `cube-audio`, `whitecube-session`, and portable `-O3` + LTO + `-fno-plt` build
+flags. See [the release notes](docs/RELEASE-0.16.0.md).
 
 ## Improvements in 0.15.0
 
@@ -254,8 +265,8 @@ Download the Debian amd64 binary package and its checksum from
 Verify the downloaded artifact before installing:
 
 ```sh
-sha256sum --check whitecube-desktop_0.15.0_amd64.deb.sha256
-sudo apt install ./whitecube-desktop_0.15.0_amd64.deb
+sha256sum --check whitecube-desktop_0.16.0_amd64.deb.sha256
+sudo apt install ./whitecube-desktop_0.16.0_amd64.deb
 ```
 
 Log out and back in after upgrading to load the new native desktop programs.

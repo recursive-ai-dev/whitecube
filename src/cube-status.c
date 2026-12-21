@@ -81,7 +81,7 @@ static const char *cat_names[CAT_COUNT] = { "All apps", "Internet", "Office", "D
 	"Graphics", "Sound & Video", "Games", "Accessories", "System", "Other" };
 
 struct app {
-	char id[512], name[192], exec[1024], icon[256], search[2048], path[2048], cwd[1024];
+	char id[512], name[192], exec[1024], icon[256], search[2048], search_folded[2048], path[2048], cwd[1024];
 	enum cat cat;
 	bool terminal, icon_tried;
 	cairo_surface_t *img;
@@ -126,11 +126,22 @@ enum { DRAG_NONE, DRAG_VOL, DRAG_BRIGHT };
 enum { PW_LOCK, PW_SUSPEND, PW_RESTART, PW_OFF, PW_COUNT };
 static const char *power_names[PW_COUNT] = { "Lock", "Suspend", "Restart", "Power off" };
 
+struct shm_slot {
+	struct wl_buffer *wl;
+	void *data;
+	size_t size;
+	int w, h;
+	uint32_t fmt;
+	cairo_surface_t *cs;
+	bool busy;
+};
+
 struct panel {
 	struct wl_surface *surf;
 	struct zwlr_layer_surface_v1 *layer;
 	int w, h;
-	bool configured;
+	bool configured, opaque;
+	struct shm_slot slots[2];
 };
 
 struct st {
@@ -143,6 +154,9 @@ struct st {
 	struct wl_keyboard *keyboard;
 	struct wl_cursor_theme *cursor_theme;
 	struct wl_surface *cursor_surf;
+	bool cursor_ready;
+	int cursor_hx, cursor_hy;
+	PangoLayout *layout;
 	struct xkb_context *xkb;
 	struct xkb_keymap *keymap;
 	struct xkb_state *xkb_state;
@@ -187,8 +201,9 @@ struct st {
 	struct rect r_chat, r_chat_open, r_chat_settings, r_chat_quit;
 	struct rect r_pwr, r_pwr_item[PW_COUNT];
 	struct panel notice;
-	char notice_text[512];
+	char notice_text[512], notice_drawn[512];
 	double notice_until;
+	char pid_path[512];
 };
 
 static struct st *g_st;
@@ -218,18 +233,28 @@ static bool is_hot(const struct st *s, int hit) {
 	return s->hover == hit || (s->keyboard_focus && s->focus == hit);
 }
 
+static inline unsigned hex_nib(char c) {
+	if (c >= '0' && c <= '9') return (unsigned)(c - '0');
+	if (c >= 'a' && c <= 'f') return (unsigned)(c - 'a' + 10);
+	if (c >= 'A' && c <= 'F') return (unsigned)(c - 'A' + 10);
+	return 0;
+}
 static void color(cairo_t *cr, const char *hex) {
-	unsigned v = (unsigned)strtoul(hex, NULL, 16);
-	cairo_set_source_rgb(cr, ((v >> 16) & 255) / 255.0, ((v >> 8) & 255) / 255.0, (v & 255) / 255.0);
+	unsigned r = (hex_nib(hex[0]) << 4) | hex_nib(hex[1]);
+	unsigned g = (hex_nib(hex[2]) << 4) | hex_nib(hex[3]);
+	unsigned b = (hex_nib(hex[4]) << 4) | hex_nib(hex[5]);
+	cairo_set_source_rgb(cr, r * (1.0 / 255.0), g * (1.0 / 255.0), b * (1.0 / 255.0));
 }
 
 static void read_file_first(const char *path, char *out, size_t n) {
 	if (!n) return;
-	FILE *f = fopen(path, "r");
-	if (!f) { out[0] = 0; return; }
-	if (!fgets(out, (int)n, f)) out[0] = 0;
+	int fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0) { out[0] = 0; return; }
+	ssize_t rd = read(fd, out, n - 1);
+	close(fd);
+	if (rd <= 0) { out[0] = 0; return; }
+	out[rd] = 0;
 	out[strcspn(out, "\r\n")] = 0;
-	fclose(f);
 }
 
 // --------------------------------------------------------------- spawning
@@ -428,7 +453,8 @@ static void job_drain(int *fd, char *buffer, size_t *length, size_t capacity, bo
     if (n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR)) { close(*fd); *fd = -1; }
 }
 
-static void jobs_pump(struct st *s) {
+static bool jobs_pump(struct st *s) {
+    bool finished = false;
     for (int i = 0; i < MAX_JOBS; i++) if (jobs[i].active) {
         struct job *j = &jobs[i];
         job_drain(&j->fd, j->buf, &j->len, sizeof(j->buf), false);
@@ -451,6 +477,7 @@ static void jobs_pump(struct st *s) {
     for (int i = 0; i < MAX_JOBS; i++) {
         struct job *j = &jobs[i];
         if (!j->active || j->fd >= 0 || j->err >= 0 || (j->kind != JOB_LAUNCH && !j->reaped)) continue;
+        finished = true;
         bool ok = !j->timed_out && (j->kind == JOB_LAUNCH ? !j->len : WIFEXITED(j->status) && WEXITSTATUS(j->status) == 0);
         int kind = j->kind;
         char operation[32]; g_strlcpy(operation, j->operation, sizeof(operation));
@@ -477,6 +504,7 @@ static void jobs_pump(struct st *s) {
         } else if (kind == JOB_SET_SOUND) helper(JOB_SOUND, false, "sound", NULL);
         else if (!strcmp(operation, "brightness")) helper(JOB_POWER, false, "power", NULL);
     }
+    return finished;
 }
 
 // ------------------------------------------------------- desktop entries
@@ -526,6 +554,15 @@ static void entry_value(GKeyFile *key, const char *name, bool localized, char *o
     g_free(value);
 }
 
+static void fold_into(const char *src, char *out, size_t cap) {
+    out[0] = 0;
+    if (!src || !*src) return;
+    char *normalized = g_utf8_normalize(src, -1, G_NORMALIZE_ALL_COMPOSE);
+    char *folded = normalized ? g_utf8_casefold(normalized, -1) : NULL;
+    g_free(normalized);
+    if (folded) { g_strlcpy(out, folded, cap); g_free(folded); }
+}
+
 // Hidden/NoDisplay entries still claim their id so they mask lower-priority dirs.
 static void load_entry(const char *dir, const char *file) {
     if (napps >= MAX_APPS) return;
@@ -562,6 +599,7 @@ static void load_entry(const char *dir, const char *file) {
         (tryexec[0] && !in_path(tryexec))) a.name[0] = 0;
     a.cat = categorize(cats);
     snprintf(a.search, sizeof(a.search), "%s %s %s %s %s", a.name, generic, keywords, comment, a.id);
+    if (a.name[0]) fold_into(a.search, a.search_folded, sizeof(a.search_folded));
     apps[napps++] = a;
 }
 
@@ -624,6 +662,52 @@ static void load_apps(void) {
     qsort(apps, napps, sizeof(*apps), app_cmp);
 }
 
+/* Cache the parsed desktop catalog and decoded PNG icons across menu_open() calls
+ * whenever none of the scanned application directories have changed. */
+static struct {
+    bool valid;
+    char key[4096];
+} app_catalog_cache;
+
+static void app_dir_stamp(GString *sig, const char *dir) {
+    struct stat st;
+    if (stat(dir, &st) == 0 && S_ISDIR(st.st_mode))
+        g_string_append_printf(sig, "%s=%llu:%llu:%lld.%09ld;", dir,
+            (unsigned long long)st.st_dev, (unsigned long long)st.st_ino,
+            (long long)st.st_mtim.tv_sec, st.st_mtim.tv_nsec);
+    else
+        g_string_append_printf(sig, "%s=-;", dir);
+}
+
+static void load_apps_cached(void) {
+    GString *sig = g_string_new(NULL);
+    const char *home = getenv("HOME"), *data = getenv("XDG_DATA_HOME"), *data_dirs = getenv("XDG_DATA_DIRS");
+    char path[2048];
+    if (data && data[0] == '/') { snprintf(path, sizeof(path), "%s/applications", data); app_dir_stamp(sig, path); }
+    else if (home) { snprintf(path, sizeof(path), "%s/.local/share/applications", home); app_dir_stamp(sig, path); }
+    if (home) { snprintf(path, sizeof(path), "%s/.local/share/flatpak/exports/share/applications", home); app_dir_stamp(sig, path); }
+    char **dirs = g_strsplit(data_dirs && *data_dirs ? data_dirs : "/usr/local/share:/usr/share", ":", -1);
+    for (int i = 0; dirs[i]; i++) if (dirs[i][0] == '/') {
+        snprintf(path, sizeof(path), "%s/applications", dirs[i]); app_dir_stamp(sig, path);
+    }
+    g_strfreev(dirs);
+    app_dir_stamp(sig, "/var/lib/flatpak/exports/share/applications");
+    app_dir_stamp(sig, "/var/lib/snapd/desktop/applications");
+    if (app_catalog_cache.valid && sig->len < sizeof(app_catalog_cache.key) &&
+        !strcmp(app_catalog_cache.key, sig->str)) {
+        g_string_free(sig, TRUE);
+        return;
+    }
+    load_apps();
+    if (sig->len < sizeof(app_catalog_cache.key)) {
+        memcpy(app_catalog_cache.key, sig->str, sig->len + 1);
+        app_catalog_cache.valid = true;
+    } else {
+        app_catalog_cache.valid = false;
+    }
+    g_string_free(sig, TRUE);
+}
+
 static cairo_surface_t *load_png(const char *path) {
 	if (access(path, R_OK)) return NULL;
 	cairo_surface_t *s = cairo_image_surface_create_from_png(path);
@@ -640,27 +724,39 @@ static cairo_surface_t *app_icon(struct app *a) {
 	char name[160]; snprintf(name, sizeof(name), "%s", a->icon);
 	size_t n = strlen(name);
 	if (n > 4 && (!strcmp(name + n - 4, ".png") || !strcmp(name + n - 4, ".xpm") || !strcmp(name + n - 4, ".svg"))) name[n - 4] = 0;
-	const char *home = getenv("HOME");
-	const char *bases[] = { "/usr/share/icons/hicolor", "/usr/local/share/icons/hicolor",
-		"/var/lib/flatpak/exports/share/icons/hicolor", NULL };
-	const char *sizes[] = { "48x48", "64x64", "128x128", "32x32", "256x256", "24x24", "22x22" };
-	char path[1024];
-	if (home) {
-		for (size_t s = 0; s < sizeof(sizes) / sizeof(*sizes); s++) {
-			snprintf(path, sizeof(path), "%s/.local/share/icons/hicolor/%s/apps/%s.png", home, sizes[s], name);
-			if ((a->img = load_png(path))) return a->img;
+	static bool icon_dirs_ready;
+	static char icon_dirs[32][512];
+	static int n_icon_dirs;
+	if (!icon_dirs_ready) {
+		icon_dirs_ready = true;
+		const char *home = getenv("HOME");
+		const char *bases[] = { "/usr/share/icons/hicolor", "/usr/local/share/icons/hicolor",
+			"/var/lib/flatpak/exports/share/icons/hicolor", NULL };
+		const char *sizes[] = { "48x48", "64x64", "128x128", "32x32", "256x256", "24x24", "22x22" };
+		char dir[512];
+		if (home) {
+			for (size_t s = 0; s < sizeof(sizes) / sizeof(*sizes) && n_icon_dirs < 31; s++) {
+				snprintf(dir, sizeof(dir), "%s/.local/share/icons/hicolor/%s/apps", home, sizes[s]);
+				if (access(dir, R_OK | X_OK) == 0) g_strlcpy(icon_dirs[n_icon_dirs++], dir, sizeof(icon_dirs[0]));
+			}
 		}
+		for (int b = 0; bases[b]; b++)
+			for (size_t s = 0; s < sizeof(sizes) / sizeof(*sizes) && n_icon_dirs < 31; s++) {
+				snprintf(dir, sizeof(dir), "%s/%s/apps", bases[b], sizes[s]);
+				if (access(dir, R_OK | X_OK) == 0) g_strlcpy(icon_dirs[n_icon_dirs++], dir, sizeof(icon_dirs[0]));
+			}
+		if (access("/usr/share/pixmaps", R_OK | X_OK) == 0 && n_icon_dirs < 32)
+			g_strlcpy(icon_dirs[n_icon_dirs++], "/usr/share/pixmaps", sizeof(icon_dirs[0]));
 	}
-	for (int b = 0; bases[b]; b++)
-		for (size_t s = 0; s < sizeof(sizes) / sizeof(*sizes); s++) {
-			snprintf(path, sizeof(path), "%s/%s/apps/%s.png", bases[b], sizes[s], name);
-			if ((a->img = load_png(path))) return a->img;
-		}
-	snprintf(path, sizeof(path), "/usr/share/pixmaps/%s.png", name);
-	return a->img = load_png(path);
+	char path[1024];
+	for (int d = 0; d < n_icon_dirs; d++) {
+		snprintf(path, sizeof(path), "%s/%s.png", icon_dirs[d], name);
+		if ((a->img = load_png(path))) return a->img;
+	}
+	return NULL;
 }
 
-static bool search_matches(const char *haystack, const char *query) {
+static bool __attribute__((unused)) search_matches(const char *haystack, const char *query) {
     char *normalized = g_utf8_normalize(haystack, -1, G_NORMALIZE_ALL_COMPOSE);
     char *folded = normalized ? g_utf8_casefold(normalized, -1) : NULL;
     g_free(normalized);
@@ -677,36 +773,68 @@ static bool search_matches(const char *haystack, const char *query) {
 
 static void filter_apps(struct st *s) {
     s->nfiltered = 0;
-    for (int i = 0; i < napps; i++) {
-        if (s->query[0]) { if (!search_matches(apps[i].search, s->query)) continue; }
-        else if (s->cat != CAT_ALL && apps[i].cat != s->cat) continue;
-        s->filtered[s->nfiltered++] = i;
+    if (s->query[0]) {
+        char *normalized = g_utf8_normalize(s->query, -1, G_NORMALIZE_ALL_COMPOSE);
+        char *needle = normalized ? g_utf8_casefold(normalized, -1) : NULL;
+        g_free(normalized);
+        char **words = needle ? g_strsplit_set(needle, " \t", -1) : NULL;
+        if (words) {
+            for (int i = 0; i < napps; i++) {
+                const char *hay = apps[i].search_folded[0] ? apps[i].search_folded : apps[i].search;
+                bool matched = true;
+                for (int w = 0; words[w]; w++) if (*words[w] && !strstr(hay, words[w])) { matched = false; break; }
+                if (matched) s->filtered[s->nfiltered++] = i;
+            }
+            g_strfreev(words);
+        }
+        g_free(needle);
+    } else {
+        for (int i = 0; i < napps; i++) {
+            if (s->cat != CAT_ALL && apps[i].cat != s->cat) continue;
+            s->filtered[s->nfiltered++] = i;
+        }
     }
     if (s->sel >= s->nfiltered) s->sel = s->nfiltered ? s->nfiltered - 1 : 0;
     if (s->sel < 0) s->sel = 0;
 }
 
 // ------------------------------------------------------------- drawing
+static PangoFontDescription *status_font(bool bold, double px) {
+	static PangoFontDescription *cached[2];
+	static double cached_px[2];
+	int idx = bold ? 1 : 0;
+	if (!cached[idx]) cached[idx] = pango_font_description_from_string(bold ? "DejaVu Sans Bold" : "DejaVu Sans");
+	if (cached_px[idx] != px) {
+		pango_font_description_set_absolute_size(cached[idx], px * PANGO_SCALE);
+		cached_px[idx] = px;
+	}
+	return cached[idx];
+}
+
 static void text(cairo_t *cr, const char *str, double px, bool bold, double x, double y, double w, double h,
 		bool center, int lines, const char *hex) {
-	PangoLayout *lo = pango_cairo_create_layout(cr);
-	PangoFontDescription *fd = pango_font_description_from_string(bold ? "DejaVu Sans Bold" : "DejaVu Sans");
-	pango_font_description_set_absolute_size(fd, px * PANGO_SCALE);
-	pango_layout_set_font_description(lo, fd);
-	pango_font_description_free(fd);
+	bool owned = !(g_st && g_st->layout);
+	PangoLayout *lo = owned ? pango_cairo_create_layout(cr) : g_st->layout;
+	pango_layout_set_font_description(lo, status_font(bold, px));
 	pango_layout_set_text(lo, str, -1);
 	if (w > 0) {
 		pango_layout_set_width(lo, (int)(w * PANGO_SCALE));
 		pango_layout_set_ellipsize(lo, PANGO_ELLIPSIZE_END);
 		pango_layout_set_alignment(lo, center ? PANGO_ALIGN_CENTER : PANGO_ALIGN_LEFT);
 		if (lines > 1) { pango_layout_set_wrap(lo, PANGO_WRAP_WORD_CHAR); pango_layout_set_height(lo, -lines); }
+		else { pango_layout_set_height(lo, 0); }
+	} else {
+		pango_layout_set_width(lo, -1);
+		pango_layout_set_ellipsize(lo, PANGO_ELLIPSIZE_NONE);
+		pango_layout_set_alignment(lo, PANGO_ALIGN_LEFT);
+		pango_layout_set_height(lo, 0);
 	}
 	int tw, th;
 	pango_layout_get_pixel_size(lo, &tw, &th);
 	color(cr, hex);
 	cairo_move_to(cr, x, h > 0 ? y + (h - th) / 2 : y);
 	pango_cairo_show_layout(cr, lo);
-	g_object_unref(lo);
+	if (owned) g_object_unref(lo);
 }
 
 // Tab-style box: 2 px ink border around a filled cube (matches whitecube tabs).
@@ -1265,8 +1393,90 @@ static void battery_from_dir(const char *base_dir, char *out, size_t n) {
 	}
 }
 
+struct cached_bat {
+	char name[64], dir[320];
+	bool use_charge;
+};
+static struct cached_bat g_bats[8];
+static int g_nbats;
+static double g_bats_scanned_s = -1000.0;
+
+static void battery_scan_sysfs(void) {
+	g_nbats = 0;
+	g_bats_scanned_s = monotonic_s();
+	DIR *d = opendir("/sys/class/power_supply");
+	if (!d) return;
+	struct dirent *e;
+	while ((e = readdir(d)) && g_nbats < 8) {
+		if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+		char p[512], type[32] = "", scope[32] = "";
+		if (snprintf(p, sizeof(p), "/sys/class/power_supply/%s/type", e->d_name) >= (int)sizeof(p)) continue;
+		read_file_first(p, type, sizeof(type));
+		if (type[0]) {
+			if (strcmp(type, "Battery")) continue;
+		} else if (strncmp(e->d_name, "BAT", 3)) {
+			continue;
+		}
+		snprintf(p, sizeof(p), "/sys/class/power_supply/%s/scope", e->d_name);
+		read_file_first(p, scope, sizeof(scope));
+		if (!strcmp(scope, "Device")) continue;
+		struct cached_bat *b = &g_bats[g_nbats];
+		g_strlcpy(b->name, e->d_name, sizeof(b->name));
+		snprintf(b->dir, sizeof(b->dir), "/sys/class/power_supply/%s", e->d_name);
+		unsigned long long dummy = 0;
+		snprintf(p, sizeof(p), "%s/energy_full", b->dir);
+		b->use_charge = !read_u64_file(p, &dummy);
+		g_nbats++;
+	}
+	closedir(d);
+}
+
 static void battery(char *out, size_t n) {
-	battery_from_dir("/sys/class/power_supply", out, n);
+	if (!n) return;
+	out[0] = 0;
+	if (monotonic_s() - g_bats_scanned_s >= 60.0) battery_scan_sysfs();
+	if (!g_nbats) return;
+	unsigned long long sum_now = 0, sum_full = 0;
+	int count = 0;
+	bool any_charging = false, any_discharging = false;
+	char best_name[64] = "", best_cap[16] = "";
+	for (int i = 0; i < g_nbats; i++) {
+		char p[512], cap[16] = "", st[32] = "";
+		unsigned long long en_now = 0, en_full = 0;
+		bool have_energy = false;
+		if (!g_bats[i].use_charge) {
+			have_energy = snprintf(p, sizeof(p), "%s/energy_now", g_bats[i].dir) < (int)sizeof(p) && read_u64_file(p, &en_now) &&
+			              snprintf(p, sizeof(p), "%s/energy_full", g_bats[i].dir) < (int)sizeof(p) && read_u64_file(p, &en_full) && en_full > 0;
+		} else {
+			have_energy = snprintf(p, sizeof(p), "%s/charge_now", g_bats[i].dir) < (int)sizeof(p) && read_u64_file(p, &en_now) &&
+			              snprintf(p, sizeof(p), "%s/charge_full", g_bats[i].dir) < (int)sizeof(p) && read_u64_file(p, &en_full) && en_full > 0;
+		}
+		if (!have_energy) {
+			snprintf(p, sizeof(p), "%s/capacity", g_bats[i].dir);
+			read_file_first(p, cap, sizeof(cap));
+		}
+		if (!have_energy && !cap[0]) continue;
+		count++;
+		if (have_energy) { sum_now += en_now; sum_full += en_full; }
+		if (cap[0] && (!best_name[0] || strcmp(g_bats[i].name, best_name) < 0)) {
+			g_strlcpy(best_name, g_bats[i].name, sizeof(best_name));
+			g_strlcpy(best_cap, cap, sizeof(best_cap));
+		}
+		snprintf(p, sizeof(p), "%s/status", g_bats[i].dir);
+		read_file_first(p, st, sizeof(st));
+		if (!strcmp(st, "Charging")) any_charging = true;
+		else if (!strcmp(st, "Discharging")) any_discharging = true;
+	}
+	if (!count) return;
+	const char *sym = any_charging ? "+" : any_discharging ? "" : "=";
+	if (sum_full > 0) {
+		unsigned long long pct = sum_now <= (ULLONG_MAX - sum_full / 2) / 100
+			? (sum_now * 100 + sum_full / 2) / sum_full : 100;
+		if (pct > 100) pct = 100;
+		snprintf(out, n, "BAT %llu%%%s", pct, sym);
+	} else if (best_cap[0]) {
+		snprintf(out, n, "BAT %s%%%s", best_cap, sym);
+	}
 }
 
 // Minimal readers for cube-net's flat, ASCII-escaped status.json.
@@ -1333,10 +1543,29 @@ static void wifi_parse(struct st *s, const char *data, time_t now) {
 }
 
 static void wifi_state(struct st *s) {
+	static bool have_stat, prev_exists, prev_hide;
+	static dev_t prev_dev; static ino_t prev_ino; static off_t prev_size;
+	static struct timespec prev_mtim;
+	static double cached_epoch = -1.0;
+	static bool cached_stale = true;
+	time_t now = time(NULL);
+	struct stat st;
+	bool exists = stat(NET_STATUS, &st) == 0;
+	bool stale_now = !exists || cached_epoch < 0 || (now - cached_epoch > 20);
+	if (have_stat && exists == prev_exists && prev_hide == s->privacy_hide_network && stale_now == cached_stale &&
+	    (!exists || (st.st_dev == prev_dev && st.st_ino == prev_ino && st.st_size == prev_size &&
+	                 st.st_mtim.tv_sec == prev_mtim.tv_sec && st.st_mtim.tv_nsec == prev_mtim.tv_nsec))) {
+		return;
+	}
+	have_stat = true; prev_exists = exists; prev_hide = s->privacy_hide_network;
+	if (exists) { prev_dev = st.st_dev; prev_ino = st.st_ino; prev_size = st.st_size; prev_mtim = st.st_mtim; }
 	char data[16385] = "";
-	int fd = open(NET_STATUS, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+	int fd = exists ? open(NET_STATUS, O_RDONLY | O_CLOEXEC | O_NOFOLLOW) : -1;
 	if (fd >= 0) { ssize_t n = read(fd, data, sizeof(data) - 1); if (n > 0) data[n] = 0; close(fd); }
-	wifi_parse(s, data, time(NULL));
+	const char *ep = json_value(data, "updated_epoch");
+	cached_epoch = ep ? strtod(ep, NULL) : -1.0;
+	cached_stale = !data[0] || !ep || (now - cached_epoch > 20);
+	wifi_parse(s, data, now);
 }
 
 static void status_update(struct st *s) {
@@ -1423,6 +1652,33 @@ static void read_geometry(struct st *s) {
 	status_theme_finish(&theme, accessibility.strong);
 }
 
+struct file_stamp { bool known, exists; dev_t dev; ino_t ino; off_t size; struct timespec mtim; };
+static bool file_stamp_changed(const char *path, struct file_stamp *sp) {
+	struct stat st;
+	bool exists = path && path[0] && stat(path, &st) == 0;
+	bool changed = !sp->known || exists != sp->exists ||
+		(exists && (st.st_dev != sp->dev || st.st_ino != sp->ino || st.st_size != sp->size ||
+		            st.st_mtim.tv_sec != sp->mtim.tv_sec || st.st_mtim.tv_nsec != sp->mtim.tv_nsec));
+	sp->known = true; sp->exists = exists;
+	if (exists) { sp->dev = st.st_dev; sp->ino = st.st_ino; sp->size = st.st_size; sp->mtim = st.st_mtim; }
+	return changed;
+}
+static bool read_geometry_if_changed(struct st *s) {
+	static struct file_stamp stamps[3];
+	const char *home = getenv("HOME"), *xdg = getenv("XDG_STATE_HOME");
+	char user[600] = "", acc[600] = "";
+	if (home) snprintf(user, sizeof(user), "%s/.config/whitecube/config", home);
+	if (xdg && xdg[0] == '/') snprintf(acc, sizeof(acc), "%s/whitecube/accessibility.json", xdg);
+	else if (home) snprintf(acc, sizeof(acc), "%s/.local/state/whitecube/accessibility.json", home);
+	bool changed = file_stamp_changed("/etc/whitecube/config", &stamps[0]);
+	changed |= file_stamp_changed(user, &stamps[1]);
+	changed |= file_stamp_changed(acc, &stamps[2]);
+	changed |= wc_prefs_changed();
+	if (!changed) return false;
+	read_geometry(s);
+	return true;
+}
+
 static void qs_load(struct st *s) {
 	helper(JOB_SOUND, false, "sound", NULL);
 	helper(JOB_POWER, false, "power", NULL);
@@ -1458,38 +1714,102 @@ static void job_parse(struct st *s, struct job *j) {
 }
 
 // ---------------------------------------------------------------- buffers
-struct buffer { struct wl_buffer *wl; void *data; size_t size; };
-static void buffer_release(void *data, struct wl_buffer *wl) {
-	struct buffer *b = data;
+struct oneshot_buf { struct wl_buffer *wl; void *data; size_t size; };
+static void oneshot_release(void *data, struct wl_buffer *wl) {
+	struct oneshot_buf *b = data;
 	wl_buffer_destroy(wl); munmap(b->data, b->size); free(b);
 }
-static const struct wl_buffer_listener buffer_listener = { buffer_release };
+static const struct wl_buffer_listener oneshot_listener = { oneshot_release };
+
+static void slot_release(void *data, struct wl_buffer *wl) {
+	(void)wl;
+	((struct shm_slot *)data)->busy = false;
+}
+static const struct wl_buffer_listener slot_listener = { slot_release };
+
+static void slot_free(struct shm_slot *sl) {
+	if (sl->cs) { cairo_surface_destroy(sl->cs); sl->cs = NULL; }
+	if (sl->wl) { wl_buffer_destroy(sl->wl); sl->wl = NULL; }
+	if (sl->data) { munmap(sl->data, sl->size); sl->data = NULL; }
+	sl->size = 0; sl->w = sl->h = 0; sl->fmt = 0; sl->busy = false;
+}
+
+static struct shm_slot *panel_acquire_slot(struct st *s, struct panel *p, uint32_t fmt) {
+	for (int i = 0; i < 2; i++) {
+		struct shm_slot *sl = &p->slots[i];
+		if (sl->busy) continue;
+		if (sl->wl && sl->w == p->w && sl->h == p->h && sl->fmt == fmt && sl->cs) return sl;
+		slot_free(sl);
+		int stride = p->w * 4; size_t size = (size_t)stride * (size_t)p->h;
+		int fd = memfd_create("cube-status", MFD_CLOEXEC);
+		if (fd < 0 || ftruncate(fd, (off_t)size) < 0) { if (fd >= 0) close(fd); return NULL; }
+		void *px = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+		if (px == MAP_FAILED) { close(fd); return NULL; }
+		struct wl_shm_pool *pool = wl_shm_create_pool(s->shm, fd, (int32_t)size);
+		close(fd);
+		if (!pool) { munmap(px, size); return NULL; }
+		struct wl_buffer *wl = wl_shm_pool_create_buffer(pool, 0, p->w, p->h, stride, fmt);
+		wl_shm_pool_destroy(pool);
+		if (!wl) { munmap(px, size); return NULL; }
+		cairo_format_t cfmt = fmt == WL_SHM_FORMAT_XRGB8888 ? CAIRO_FORMAT_RGB24 : CAIRO_FORMAT_ARGB32;
+		cairo_surface_t *cs = cairo_image_surface_create_for_data(px, cfmt, p->w, p->h, stride);
+		if (cairo_surface_status(cs) != CAIRO_STATUS_SUCCESS) {
+			cairo_surface_destroy(cs); wl_buffer_destroy(wl); munmap(px, size); return NULL;
+		}
+		wl_buffer_add_listener(wl, &slot_listener, sl);
+		sl->wl = wl; sl->data = px; sl->size = size; sl->w = p->w; sl->h = p->h; sl->fmt = fmt; sl->cs = cs;
+		return sl;
+	}
+	return NULL;
+}
 
 static void paint(struct st *s, struct panel *p, void (*fn)(struct st *, cairo_t *, int, int)) {
 	if (!s->shm || !p->surf || !p->configured || p->w <= 0 || p->h <= 0 ||
 	    p->w > INT_MAX / 4 || (size_t)p->w * (size_t)p->h > INT_MAX / 4) return;
+	uint32_t fmt = p->opaque ? WL_SHM_FORMAT_XRGB8888 : WL_SHM_FORMAT_ARGB8888;
+	struct shm_slot *sl = panel_acquire_slot(s, p, fmt);
+	if (sl) {
+		cairo_t *cr = cairo_create(sl->cs);
+		if (cairo_status(cr) != CAIRO_STATUS_SUCCESS) { cairo_destroy(cr); return; }
+		PangoLayout *prev = s->layout;
+		s->layout = pango_cairo_create_layout(cr);
+		fn(s, cr, p->w, p->h);
+		g_object_unref(s->layout); s->layout = prev;
+		cairo_destroy(cr);
+		cairo_surface_flush(sl->cs);
+		sl->busy = true;
+		wl_surface_attach(p->surf, sl->wl, 0, 0);
+		wl_surface_damage_buffer(p->surf, 0, 0, p->w, p->h);
+		wl_surface_commit(p->surf);
+		return;
+	}
+	/* Both persistent slots busy: fall back to a one-shot SHM buffer so no frame is dropped. */
 	int stride = p->w * 4; size_t size = (size_t)stride * (size_t)p->h;
 	int fd = memfd_create("cube-status", MFD_CLOEXEC);
 	if (fd < 0 || ftruncate(fd, (off_t)size) < 0) { if (fd >= 0) close(fd); return; }
 	void *px = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
 	if (px == MAP_FAILED) { close(fd); return; }
-	struct buffer *b = calloc(1, sizeof(*b));
+	struct oneshot_buf *b = calloc(1, sizeof(*b));
 	if (!b) { munmap(px, size); close(fd); return; }
 	struct wl_shm_pool *pool = wl_shm_create_pool(s->shm, fd, (int32_t)size);
 	if (!pool) { close(fd); munmap(px, size); free(b); return; }
 	b->data = px; b->size = size;
-	b->wl = wl_shm_pool_create_buffer(pool, 0, p->w, p->h, stride, WL_SHM_FORMAT_ARGB8888);
+	b->wl = wl_shm_pool_create_buffer(pool, 0, p->w, p->h, stride, fmt);
 	wl_shm_pool_destroy(pool);
 	close(fd);
 	if (!b->wl) { munmap(px, size); free(b); return; }
-	wl_buffer_add_listener(b->wl, &buffer_listener, b);
-	cairo_surface_t *cs = cairo_image_surface_create_for_data(px, CAIRO_FORMAT_ARGB32, p->w, p->h, stride);
+	wl_buffer_add_listener(b->wl, &oneshot_listener, b);
+	cairo_format_t cfmt = fmt == WL_SHM_FORMAT_XRGB8888 ? CAIRO_FORMAT_RGB24 : CAIRO_FORMAT_ARGB32;
+	cairo_surface_t *cs = cairo_image_surface_create_for_data(px, cfmt, p->w, p->h, stride);
 	cairo_t *cr = cairo_create(cs);
 	if (cairo_surface_status(cs) != CAIRO_STATUS_SUCCESS || cairo_status(cr) != CAIRO_STATUS_SUCCESS) {
 		cairo_destroy(cr); cairo_surface_destroy(cs);
 		wl_buffer_destroy(b->wl); munmap(px, size); free(b); return;
 	}
+	PangoLayout *prev = s->layout;
+	s->layout = pango_cairo_create_layout(cr);
 	fn(s, cr, p->w, p->h);
+	g_object_unref(s->layout); s->layout = prev;
 	cairo_destroy(cr);
 	cairo_surface_flush(cs);
 	cairo_surface_destroy(cs);
@@ -1521,6 +1841,7 @@ static void panel_create(struct st *s, struct panel *p, uint32_t layer, const ch
 }
 
 static void panel_destroy(struct panel *p) {
+	for (int i = 0; i < 2; i++) slot_free(&p->slots[i]);
 	if (p->layer) zwlr_layer_surface_v1_destroy(p->layer);
 	if (p->surf) wl_surface_destroy(p->surf);
 	memset(p, 0, sizeof(*p));
@@ -1535,9 +1856,10 @@ static void notice_sync(struct st *s) {
 	if (!s->dpy) return;
 	if (!s->notice_text[0] || monotonic_s() >= s->notice_until) {
 		if (s->notice.layer) panel_destroy(&s->notice);
-		s->notice_text[0] = 0; return;
+		s->notice_text[0] = 0; s->notice_drawn[0] = 0; return;
 	}
 	if (!s->notice.layer) {
+		s->notice.opaque = true;
 		panel_create(s, &s->notice, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY, "cube-notice",
 			ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP, (int)(480 * s->scale), (int)(92 * s->scale), 0, 0);
 		if (!s->notice.surf || !s->notice.layer) return;
@@ -1545,8 +1867,12 @@ static void notice_sync(struct st *s) {
 		struct wl_region *empty = wl_compositor_create_region(s->comp);
 		if (empty) { wl_surface_set_input_region(s->notice.surf, empty); wl_region_destroy(empty); }
 		wl_surface_commit(s->notice.surf);
+		s->notice_drawn[0] = 0;
 	}
-	paint(s, &s->notice, draw_notice);
+	if (s->notice.configured && strcmp(s->notice_drawn, s->notice_text) != 0) {
+		g_strlcpy(s->notice_drawn, s->notice_text, sizeof(s->notice_drawn));
+		paint(s, &s->notice, draw_notice);
+	}
 }
 
 static void bar_sizes(struct st *s, int *aw, int *sw, int *h, int *mr) {
@@ -1557,6 +1883,7 @@ static void bar_sizes(struct st *s, int *aw, int *sw, int *h, int *mr) {
 
 static void bar_create(struct st *s) {
 	int aw, sw, h, mr; bar_sizes(s, &aw, &sw, &h, &mr);
+	s->apps_btn.opaque = true; s->status.opaque = true; s->pwr_btn.opaque = true;
 	panel_create(s, &s->apps_btn, ZWLR_LAYER_SHELL_V1_LAYER_TOP, "cube-apps",
 		ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT, aw, h, 0, 0);
 	panel_create(s, &s->status, ZWLR_LAYER_SHELL_V1_LAYER_TOP, "cube-status",
@@ -1589,7 +1916,7 @@ static void menu_open(struct st *s) {
 	qs_close(s);
 	chat_close(s);
 	pwr_close(s);
-	load_apps();
+	load_apps_cached();
 	memset(s->cat_used, 0, sizeof(s->cat_used));
 	s->cat_used[CAT_ALL] = true;
 	for (int i = 0; i < napps; i++) s->cat_used[apps[i].cat] = true;
@@ -1715,18 +2042,24 @@ static void layer_configure(void *data, struct zwlr_layer_surface_v1 *ls, uint32
 	struct panel *p = data;
 	zwlr_layer_surface_v1_ack_configure(ls, serial);
 	p->w = (int)w; p->h = (int)h; p->configured = true;
+	if (p->opaque && g_st->comp) {
+		struct wl_region *opaque = wl_compositor_create_region(g_st->comp);
+		if (opaque) { wl_region_add(opaque, 0, 0, p->w, p->h); wl_surface_set_opaque_region(p->surf, opaque); wl_region_destroy(opaque); }
+	}
 	if (p == &g_st->chat_btn) {
 		// Only the visible Chat button accepts pointer input; the rest is transparent.
 		struct wc_bar_layout bar = wc_bar_layout(p->w, g_st->scale);
 		struct wl_region *input = wl_compositor_create_region(g_st->comp);
 		wl_region_add(input, bar.chat_x, 0, bar.chat_width, p->h);
 		wl_surface_set_input_region(p->surf, input);
+		wl_surface_set_opaque_region(p->surf, input);
 		wl_region_destroy(input);
 		if (g_st->status.layer && bar.status_width != g_st->status.w) {
 			zwlr_layer_surface_v1_set_size(g_st->status.layer, bar.status_width, p->h);
 			wl_surface_commit(g_st->status.surf);
 		}
 	}
+	if (p == &g_st->notice) g_strlcpy(g_st->notice_drawn, g_st->notice_text, sizeof(g_st->notice_drawn));
 	repaint(g_st, p);
 }
 
@@ -1857,15 +2190,19 @@ static void activate(struct st *s, int h) {
 }
 
 static void set_cursor(struct st *s, uint32_t serial) {
-	if (!s->cursor_theme) return;
-	struct wl_cursor *c = wl_cursor_theme_get_cursor(s->cursor_theme, "left_ptr");
-	if (!c) c = wl_cursor_theme_get_cursor(s->cursor_theme, "default");
-	if (!c || !c->image_count) return;
-	struct wl_cursor_image *img = c->images[0];
-	wl_surface_attach(s->cursor_surf, wl_cursor_image_get_buffer(img), 0, 0);
-	wl_surface_damage_buffer(s->cursor_surf, 0, 0, img->width, img->height);
-	wl_surface_commit(s->cursor_surf);
-	wl_pointer_set_cursor(s->pointer, serial, s->cursor_surf, img->hotspot_x, img->hotspot_y);
+	if (!s->cursor_theme || !s->cursor_surf) return;
+	if (!s->cursor_ready) {
+		struct wl_cursor *c = wl_cursor_theme_get_cursor(s->cursor_theme, "left_ptr");
+		if (!c) c = wl_cursor_theme_get_cursor(s->cursor_theme, "default");
+		if (!c || !c->image_count) return;
+		struct wl_cursor_image *img = c->images[0];
+		wl_surface_attach(s->cursor_surf, wl_cursor_image_get_buffer(img), 0, 0);
+		wl_surface_damage_buffer(s->cursor_surf, 0, 0, img->width, img->height);
+		wl_surface_commit(s->cursor_surf);
+		s->cursor_hx = (int)img->hotspot_x; s->cursor_hy = (int)img->hotspot_y;
+		s->cursor_ready = true;
+	}
+	wl_pointer_set_cursor(s->pointer, serial, s->cursor_surf, s->cursor_hx, s->cursor_hy);
 }
 
 static struct panel *panel_for(struct st *s, struct wl_surface *surf) {
@@ -2296,7 +2633,10 @@ static int render_png(struct st *s, const char *path, int w, int h) {
 	cairo_t *cr = cairo_create(cs);
 	int rc = 1;
 	if (cairo_surface_status(cs) == CAIRO_STATUS_SUCCESS && cairo_status(cr) == CAIRO_STATUS_SUCCESS) {
+		PangoLayout *prev = s->layout;
+		s->layout = pango_cairo_create_layout(cr);
 		draw_preview(s, cr, w, h);
+		g_object_unref(s->layout); s->layout = prev;
 		rc = cairo_surface_write_to_png(cs, path) == CAIRO_STATUS_SUCCESS ? 0 : 1;
 	}
 	cairo_destroy(cr);
@@ -2387,8 +2727,24 @@ int main(int argc, char **argv) {
 	if (sfd < 0) { perror("cube-status: signalfd"); return 1; }
 	signal(SIGCHLD, SIG_DFL); // job completion preserves helper exit status
 	s.running = true;
-	read_geometry(&s);
+	read_geometry_if_changed(&s);
 	status_update(&s);
+	/* Publish private PID file so whitecube can signal SIGUSR1 directly without spawning pkill. */
+	const char *runtime = getenv("XDG_RUNTIME_DIR");
+	if (runtime && runtime[0] == '/') {
+		struct stat rst;
+		if (stat(runtime, &rst) == 0 && S_ISDIR(rst.st_mode) && rst.st_uid == getuid() && !(rst.st_mode & 0022)) {
+			int n = snprintf(s.pid_path, sizeof(s.pid_path), "%s/cube-status.pid", runtime);
+			if (n > 0 && (size_t)n < sizeof(s.pid_path)) {
+				int pfd = open(s.pid_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
+				if (pfd >= 0) {
+					char pbuf[32]; int pn = snprintf(pbuf, sizeof(pbuf), "%ld\n", (long)getpid());
+					if (pn > 0) { ssize_t wr = write(pfd, pbuf, (size_t)pn); (void)wr; }
+					close(pfd);
+				} else s.pid_path[0] = 0;
+			} else s.pid_path[0] = 0;
+		}
+	}
 	s.dpy = wl_display_connect(NULL);
 	if (!s.dpy) { close(sfd); fprintf(stderr, "cube-status: no wayland display\n"); return 1; }
 	struct wl_registry *reg = wl_display_get_registry(s.dpy);
@@ -2444,8 +2800,7 @@ int main(int argc, char **argv) {
 		else wl_display_cancel_read(s.dpy);
 		if (fds[0].revents & (POLLERR | POLLHUP)) break;
 		if (wl_display_dispatch_pending(s.dpy) < 0) break;
-        jobs_pump(&s);
-        if (s.qs_open) paint(&s, &s.qs, draw_qs);
+        if (jobs_pump(&s) && s.qs_open) paint(&s, &s.qs, draw_qs);
         if (fds[3].revents & POLLIN) {
             uint64_t repeats;
             if (read(s.repeat_fd, &repeats, sizeof(repeats)) > 0 && s.repeat_key)
@@ -2466,17 +2821,19 @@ int main(int argc, char **argv) {
 			double old_scale = s.scale; int old_tab = s.tab_h;
 			bool old_hide_network = s.privacy_hide_network;
 			struct status_theme old_theme = theme;
-			read_geometry(&s);
+			bool geom_reloaded = read_geometry_if_changed(&s);
 			status_update(&s);
-			bool geometry_changed = s.scale != old_scale || s.tab_h != old_tab;
-			if (geometry_changed) bar_resize(&s);
-			if (geometry_changed || old_hide_network != s.privacy_hide_network || memcmp(&old_theme, &theme, sizeof(theme))) {
-				paint(&s, &s.apps_btn, draw_apps_btn); paint(&s, &s.status, draw_status);
-				paint(&s, &s.chat_btn, draw_chat_btn); paint(&s, &s.pwr_btn, draw_pwr_btn);
-				if (s.menu_open) paint(&s, &s.menu, draw_menu);
-				if (s.qs_open) paint(&s, &s.qs, draw_qs);
-				if (s.chat_open) paint(&s, &s.chat, draw_chat);
-				if (s.pwr_open) paint(&s, &s.pwr, draw_pwr);
+			if (geom_reloaded) {
+				bool geometry_changed = s.scale != old_scale || s.tab_h != old_tab;
+				if (geometry_changed) bar_resize(&s);
+				if (geometry_changed || old_hide_network != s.privacy_hide_network || memcmp(&old_theme, &theme, sizeof(theme))) {
+					paint(&s, &s.apps_btn, draw_apps_btn); paint(&s, &s.status, draw_status);
+					paint(&s, &s.chat_btn, draw_chat_btn); paint(&s, &s.pwr_btn, draw_pwr_btn);
+					if (s.menu_open) paint(&s, &s.menu, draw_menu);
+					if (s.qs_open) paint(&s, &s.qs, draw_qs);
+					if (s.chat_open) paint(&s, &s.chat, draw_chat);
+					if (s.pwr_open) paint(&s, &s.pwr, draw_pwr);
+				}
 			}
 			char shown[200];
 			snprintf(shown, sizeof(shown), "%s | %s %d", s.clock_text, s.wifi_label, s.wifi_bars);
@@ -2494,6 +2851,7 @@ int main(int argc, char **argv) {
 	}
 	menu_close(&s); qs_close(&s); chat_close(&s); pwr_close(&s);
 	panel_destroy(&s.apps_btn); panel_destroy(&s.status); panel_destroy(&s.chat_btn); panel_destroy(&s.pwr_btn); panel_destroy(&s.notice);
+	if (s.pid_path[0]) unlink(s.pid_path);
 	if (s.cursor_surf) wl_surface_destroy(s.cursor_surf);
 	if (s.cursor_theme) wl_cursor_theme_destroy(s.cursor_theme);
 	if (s.compose) xkb_compose_state_unref(s.compose);

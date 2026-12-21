@@ -130,7 +130,7 @@ typedef struct {
     char     unique_name[WC_SENDER_MAX];
     uint32_t next_serial;
     uint8_t *in;
-    size_t   in_len, in_cap;
+    size_t   in_off, in_len, in_cap;
     uint8_t *out;
     size_t   out_len, out_cap, out_sent;
     bool     dead;

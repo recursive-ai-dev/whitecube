@@ -40,12 +40,16 @@ GUEST_PATH_FRAGMENTS = {
 # deb-strap's user shells and its foreign-architecture qemu copies live in the new rootfs.
 GUEST_OWNED_PATHS = {
     'usr/share/whitecube/cube-strap/deb-strap.sh': ('/usr/bin/zsh', '/usr/bin/fish', '/usr/bin/qemu-'),
+    'usr/share/whitecube/cube-editor/engine.py': ('/usr/bin/ubiquity',),
 }
 # Exact references to other products, or optional helpers with explicit
 # missing-command handling. Keep this per file: a misspelled runtime path in
 # another script must still fail, even when it starts with a familiar name.
 EXTERNAL_REFERENCES = {
     'usr/share/doc/whitecube-desktop/README.md': {'/usr/bin/whitecube'},
+    'usr/share/doc/whitecube-desktop/RELEASE-0.14.1.md': {'/etc/whitecube/bus-activation.conf'},
+    'usr/share/doc/whitecube-desktop/RELEASE-0.14.2.md': {'/etc/whitecube/bus-activation.conf'},
+    'usr/share/doc/whitecube-desktop/RELEASE-0.14.3.md': {'/etc/whitecube/bus-activation.conf'},
     'usr/share/whitecube/cube-prompts/README.md': {'/usr/bin/cube-prompts-studio'},  # Standalone edition.
     'usr/lib/whitecube/trainer-parquet-runtime/runtime.json': {'/usr/bin/python3.13'},
     'usr/libexec/whitecube/cube-settings-helper': {
@@ -225,10 +229,9 @@ def main():
                 'usr/lib/systemd/system/multi-user.target.wants/whitecube-net-lockdown.service',
                 'usr/lib/systemd/system/whitecube-network.service.d/net-lockdown.conf',
                 'usr/share/wayland-sessions/whitecube.desktop', 'usr/share/whitecube/schemas/gschemas.compiled',
-                'etc/whitecube/config', 'etc/whitecube/bus-allow.conf',
-                'usr/bin/whitecube-bus', 'usr/bin/whitecube-portal', 'usr/bin/wc-pick',
+                'etc/whitecube/config', 'etc/whitecube/bus.conf', 'etc/whitecube/bus-allow.conf',
+                'usr/bin/whitecube-bus', 'usr/libexec/whitecube/bus-launcher', 'usr/bin/whitecube-portal', 'usr/bin/wc-pick',
                 'usr/lib/systemd/user/whitecube-bus.service', 'usr/lib/systemd/user/whitecube-portal.service',
-                'usr/lib/systemd/user/dbus.service', 'usr/lib/systemd/user/xdg-desktop-portal.service',
                 'usr/lib/systemd/user/default.target.wants/whitecube-bus.service',
                 'usr/lib/systemd/user/default.target.wants/whitecube-portal.service',
                 'usr/lib/systemd/user/graphical-session.target.wants/whitecube-portal.service',

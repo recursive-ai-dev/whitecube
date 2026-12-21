@@ -66,6 +66,8 @@ install -d -m 0755 "$dest/usr/lib/systemd/system/multi-user.target.wants" "$dest
 ln -s ../whitecube-net-lockdown.service "$dest/usr/lib/systemd/system/multi-user.target.wants/whitecube-net-lockdown.service"
 
 # --- custom session D-Bus broker and XDG desktop portal
+install -m 0755 data/bus-launcher "$lib/bus-launcher"
+install -m 0644 data/bus.conf "$dest/etc/whitecube/bus.conf"
 install -m 0644 data/bus-allow.conf "$dest/etc/whitecube/bus-allow.conf"
 install -d -m 0755 "$dest/usr/lib/systemd/user" \
   "$dest/usr/lib/systemd/user/default.target.wants" \

@@ -213,10 +213,12 @@ class EngineReliabilityTests(unittest.TestCase):
             str(HERE), str(jobpath)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         try:
             deadline = time.monotonic() + 5
-            while not ready.exists() and child.poll() is None and time.monotonic() < deadline:
+            job = {}
+            while (not ready.exists() or not job.get('child_pid')) and child.poll() is None and time.monotonic() < deadline:
                 time.sleep(.02)
+                job = engine.read_json(jobpath)
             self.assertTrue(ready.exists())
-            job = engine.read_json(jobpath)
+            self.assertIn('child_pid', job)
             child.terminate()
             child.communicate(timeout=5)
             saved = engine.read_json(jobpath)

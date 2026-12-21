@@ -21,11 +21,11 @@ force=0
 
 # source (relative to the project)   destination (relative to the root)               mode
 FILES=(
-  "net/cube-net|usr/local/bin/cube-net|0755"
-  "net/cube-net-dns|usr/local/libexec/cube-net-dns|0755"
+  "net/cube-net|usr/bin/cube-net|0755"
+  "net/cube-net-dns|usr/libexec/whitecube/cube-net-dns|0755"
   "net/dhcpcd.conf|etc/whitecube/network/dhcpcd.conf|0644"
   "net/whitecube-network.service|etc/systemd/system/whitecube-network.service|0644"
-  "libexec/cube-settings-helper|usr/local/libexec/cube-settings-helper|0755"
+  "libexec/cube-settings-helper|usr/libexec/whitecube/cube-settings-helper|0755"
 )
 
 die() { printf 'apply.sh: %s\n' "$*" >&2; exit 1; }
@@ -52,7 +52,7 @@ check_sources() {
     parse "$entry"
     [[ -f $project/$src ]] || die "missing $project/$src"
   done
-  for entry in net/cube-net net/cube-net-dns cube-settings-helper; do
+  for entry in net/cube-net net/cube-net-dns libexec/cube-settings-helper; do
     python3 -I -c 'import ast,sys; ast.parse(open(sys.argv[1]).read(), feature_version=(3, 13))' "$project/$entry" \
       || die "$entry does not parse as Python 3.13"
   done
@@ -93,6 +93,7 @@ do_apply() {
   for entry in "${FILES[@]}"; do
     parse "$entry"
     tmp=$root/$dst.new-$$
+    mkdir -p -- "$(dirname -- "$tmp")"
     install -o root -g root -m "$mode" -- "$project/$src" "$tmp"
     mv -f -- "$tmp" "$root/$dst"
     [[ $(sha "$root/$dst") == "$(sha "$project/$src")" ]] || die "verification failed for /$dst (backup kept in $backup)"

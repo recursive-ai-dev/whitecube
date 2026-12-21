@@ -530,6 +530,18 @@ def _module_files_for(kernel, lines, module_name):
     return [{"path": name, "present": (kernel / name).is_file()} for name in files]
 
 
+def firmware_available(root, drivers):
+    """Check firmware for the detected driver, including Ubuntu's .zst payloads."""
+    if any(driver in ("rtw88_8822cu", "rtw_8822cu", "rtw88_8822c", "rtw_8822c") for driver in drivers):
+        filename = Path(LEGACY_REALTEK_FIRMWARE).name
+        return any(
+            (root / base / "rtw88" / f"{filename}{suffix}").is_file()
+            for base in ("lib/firmware", "usr/lib/firmware")
+            for suffix in ("", ".zst")
+        )
+    return (root / "lib/firmware").is_dir() or (root / "usr/lib/firmware").is_dir()
+
+
 def audit(root, sysfs=Path("/sys")):
     config = device_config(root) if (root / "etc/whitecube/network/device.json").is_file() else DEFAULT_DEVICE.copy()
     seen = [item for item in interfaces(sysfs) if is_wireless(item)]
@@ -573,10 +585,7 @@ def audit(root, sysfs=Path("/sys")):
             entry["wireless_drivers_present"] = wireless_tree
             entry["ready"] = all_found and bool(files) and all(item["present"] for item in files) and (bool(target_drivers) or wireless_tree)
         kernels.append(entry)
-    if config.get("driver") in ("rtw88_8822cu", "rtw_8822cu"):
-        firmware_ok = (root / LEGACY_REALTEK_FIRMWARE).is_file()
-    else:
-        firmware_ok = (root / "lib/firmware").is_dir() or (root / "usr/lib/firmware").is_dir()
+    firmware_ok = firmware_available(root, target_drivers)
     binaries = {name: (root / path).is_file() for name, path in {
         "dhcpcd": "usr/sbin/dhcpcd", "getent": "usr/bin/getent",
     }.items()}

@@ -92,86 +92,133 @@ static bool parse_hex6(const char *s, unsigned *r, unsigned *g, unsigned *b)
     return true;
 }
 
-static uint32_t detect_color_scheme(wc_portal *p, uint32_t fallback)
+struct portal_file_cache {
+    bool valid;
+    char path[PATH_MAX];
+    bool exists;
+    dev_t dev; ino_t ino; off_t size;
+    struct timespec mtim;
+    uint32_t value;
+};
+
+static bool resolve_config_path(wc_portal *p, char *out, size_t cap, bool *allow_root)
 {
     const char *xdg_cfg = getenv("XDG_CONFIG_HOME");
+    struct stat st;
+    if (xdg_cfg && wc_is_absolute_path(xdg_cfg) &&
+        wc_fmt(out, cap, "%s/whitecube/config", xdg_cfg) && stat(out, &st) == 0) {
+        *allow_root = false; return true;
+    }
+    if (p->home[0] && wc_fmt(out, cap, "%s/.config/whitecube/config", p->home) && stat(out, &st) == 0) {
+        *allow_root = false; return true;
+    }
+    if (stat("/etc/whitecube/config", &st) == 0 && wc_fmt(out, cap, "%s", "/etc/whitecube/config")) {
+        *allow_root = true; return true;
+    }
+    out[0] = 0; *allow_root = false;
+    return false;
+}
+
+static uint32_t detect_color_scheme(wc_portal *p, uint32_t fallback)
+{
+    static struct portal_file_cache cache;
     char path[PATH_MAX];
+    bool allow_root = false;
+    bool exists = resolve_config_path(p, path, sizeof path, &allow_root);
+    struct stat st;
+    if (exists && stat(path, &st) != 0) exists = false;
+    if (cache.valid && cache.exists == exists && !strcmp(cache.path, path) &&
+        (!exists || (st.st_dev == cache.dev && st.st_ino == cache.ino &&
+                     st.st_size == cache.size &&
+                     st.st_mtim.tv_sec == cache.mtim.tv_sec &&
+                     st.st_mtim.tv_nsec == cache.mtim.tv_nsec))) {
+        return cache.value;
+    }
+
     char buf[16384];
     char *line, *save = NULL;
-    bool loaded = false;
-
-    if (xdg_cfg && wc_is_absolute_path(xdg_cfg) &&
-        wc_fmt(path, sizeof path, "%s/whitecube/config", xdg_cfg))
-        loaded = read_safe_file(path, buf, sizeof buf, false);
-    if (!loaded && p->home[0] &&
-        wc_fmt(path, sizeof path, "%s/.config/whitecube/config", p->home))
-        loaded = read_safe_file(path, buf, sizeof buf, false);
-    if (!loaded)
-        loaded = read_safe_file("/etc/whitecube/config", buf, sizeof buf, true);
-    if (!loaded)
-        return fallback;
-
     uint32_t result = fallback;
-    for (line = strtok_r(buf, "\r\n", &save); line; line = strtok_r(NULL, "\r\n", &save)) {
-        char *eq, *k, *v, *end;
-        while (*line == ' ' || *line == '\t') line++;
-        if (!*line || *line == '#') continue;
-        eq = strchr(line, '=');
-        if (!eq) continue;
-        *eq = 0;
-        k = line;
-        v = eq + 1;
-        end = eq;
-        while (end > k && (end[-1] == ' ' || end[-1] == '\t')) *--end = 0;
-        while (*v == ' ' || *v == '\t') v++;
-        end = v + strlen(v);
-        while (end > v && (end[-1] == ' ' || end[-1] == '\t')) *--end = 0;
-        if (!strcmp(k, "color_scheme")) {
-            if (!strcmp(v, "dark") || !strcmp(v, "1")) return 1;
-            if (!strcmp(v, "light") || !strcmp(v, "2")) return 2;
-            if (!strcmp(v, "none") || !strcmp(v, "0")) return 0;
-        } else if (!strcmp(k, "bg")) {
-            unsigned r, g, b;
-            if (parse_hex6(v, &r, &g, &b)) {
-                double lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-                result = (lum >= 128.0) ? 2u : 1u;
+    if (exists && read_safe_file(path, buf, sizeof buf, allow_root)) {
+        for (line = strtok_r(buf, "\r\n", &save); line; line = strtok_r(NULL, "\r\n", &save)) {
+            char *eq, *k, *v, *end;
+            while (*line == ' ' || *line == '\t') line++;
+            if (!*line || *line == '#') continue;
+            eq = strchr(line, '=');
+            if (!eq) continue;
+            *eq = 0;
+            k = line;
+            v = eq + 1;
+            end = eq;
+            while (end > k && (end[-1] == ' ' || end[-1] == '\t')) *--end = 0;
+            while (*v == ' ' || *v == '\t') v++;
+            end = v + strlen(v);
+            while (end > v && (end[-1] == ' ' || end[-1] == '\t')) *--end = 0;
+            if (!strcmp(k, "color_scheme")) {
+                if (!strcmp(v, "dark") || !strcmp(v, "1")) { result = 1; break; }
+                if (!strcmp(v, "light") || !strcmp(v, "2")) { result = 2; break; }
+                if (!strcmp(v, "none") || !strcmp(v, "0")) { result = 0; break; }
+            } else if (!strcmp(k, "bg")) {
+                unsigned r, g, b;
+                if (parse_hex6(v, &r, &g, &b)) {
+                    double lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                    result = (lum >= 128.0) ? 2u : 1u;
+                }
             }
         }
     }
+    cache.valid = true; cache.exists = exists; cache.value = result;
+    snprintf(cache.path, sizeof cache.path, "%s", path);
+    if (exists) { cache.dev = st.st_dev; cache.ino = st.st_ino; cache.size = st.st_size; cache.mtim = st.st_mtim; }
     return result;
+}
+
+static bool resolve_acc_path(wc_portal *p, char *out, size_t cap)
+{
+    const char *xdg_state = getenv("XDG_STATE_HOME");
+    struct stat st;
+    if (xdg_state && wc_is_absolute_path(xdg_state) &&
+        wc_fmt(out, cap, "%s/whitecube/accessibility.json", xdg_state) && stat(out, &st) == 0)
+        return true;
+    if (p->home[0] && wc_fmt(out, cap, "%s/.local/state/whitecube/accessibility.json", p->home) && stat(out, &st) == 0)
+        return true;
+    out[0] = 0;
+    return false;
 }
 
 static uint32_t detect_contrast(wc_portal *p, uint32_t fallback)
 {
-    const char *xdg_state = getenv("XDG_STATE_HOME");
+    static struct portal_file_cache cache;
     char path[PATH_MAX];
+    bool exists = resolve_acc_path(p, path, sizeof path);
+    struct stat st;
+    if (exists && stat(path, &st) != 0) exists = false;
+    if (cache.valid && cache.exists == exists && !strcmp(cache.path, path) &&
+        (!exists || (st.st_dev == cache.dev && st.st_ino == cache.ino &&
+                     st.st_size == cache.size &&
+                     st.st_mtim.tv_sec == cache.mtim.tv_sec &&
+                     st.st_mtim.tv_nsec == cache.mtim.tv_nsec))) {
+        return cache.value;
+    }
+
     char buf[16384];
-    bool loaded = false;
-    const char *q;
-
-    if (xdg_state && wc_is_absolute_path(xdg_state) &&
-        wc_fmt(path, sizeof path, "%s/whitecube/accessibility.json", xdg_state))
-        loaded = read_safe_file(path, buf, sizeof buf, false);
-    if (!loaded && p->home[0] &&
-        wc_fmt(path, sizeof path, "%s/.local/state/whitecube/accessibility.json", p->home))
-        loaded = read_safe_file(path, buf, sizeof buf, false);
-    if (!loaded)
-        return fallback;
-
-    q = strstr(buf, "\"contrast\"");
-    if (!q)
-        return fallback;
-    q += 10;
-    while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') q++;
-    if (*q != ':')
-        return fallback;
-    q++;
-    while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') q++;
-    if (!strncmp(q, "\"strong\"", 8))
-        return 1;
-    if (!strncmp(q, "\"normal\"", 8))
-        return 0;
-    return fallback;
+    uint32_t result = fallback;
+    if (exists && read_safe_file(path, buf, sizeof buf, false)) {
+        const char *q = strstr(buf, "\"contrast\"");
+        if (q) {
+            q += 10;
+            while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') q++;
+            if (*q == ':') {
+                q++;
+                while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') q++;
+                if (!strncmp(q, "\"strong\"", 8)) result = 1;
+                else if (!strncmp(q, "\"normal\"", 8)) result = 0;
+            }
+        }
+    }
+    cache.valid = true; cache.exists = exists; cache.value = result;
+    snprintf(cache.path, sizeof cache.path, "%s", path);
+    if (exists) { cache.dev = st.st_dev; cache.ino = st.st_ino; cache.size = st.st_size; cache.mtim = st.st_mtim; }
+    return result;
 }
 
 static void write_value(wc_portal *p, wc_writer *w, setting_key k)

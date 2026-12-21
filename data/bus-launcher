@@ -1,0 +1,50 @@
+#!/bin/sh
+# Start whitecube-bus with options from /etc/whitecube/bus.conf.
+# The cube-settings Bus page writes that file; do not edit it by hand.
+CONF=/etc/whitecube/bus.conf
+SOCK=${XDG_RUNTIME_DIR:-/tmp}/bus
+AUDIT=0
+SECCOMP=kill
+INSECURE=0
+ALLOW_FILE=/etc/whitecube/bus-allow.conf
+ALLOW=
+
+if [ -f "$CONF" ]; then
+    while IFS='=' read -r k v || [ -n "$k" ]; do
+        case $k in
+            ''|\#*) ;;
+            socket)             [ -n "$v" ] && SOCK=$v ;;
+            audit)              AUDIT=$v ;;
+            seccomp)            SECCOMP=$v ;;
+            allow_insecure_dir) INSECURE=$v ;;
+            allow_file)         [ -n "$v" ] && ALLOW_FILE=$v ;;
+            allow)              ALLOW="$ALLOW $v" ;;
+        esac
+    done < "$CONF"
+fi
+
+set --
+[ -n "$SOCK" ] && set -- "$@" --socket "$SOCK"
+[ "$AUDIT" = 1 ] && set -- "$@" --audit
+case $SECCOMP in
+    kill)  set -- "$@" --seccomp=kill ;;
+    errno) set -- "$@" --seccomp ;;
+esac
+[ "$INSECURE" = 1 ] && set -- "$@" --allow-insecure-dir
+[ -n "$ALLOW_FILE" ] && set -- "$@" --allow-file "$ALLOW_FILE"
+for p in $ALLOW; do set -- "$@" --allow "$p"; done
+
+/usr/bin/whitecube-bus "$@" &
+BPID=$!
+trap 'kill "$BPID" 2>/dev/null; wait "$BPID" 2>/dev/null; exit $?' TERM INT
+i=0
+while [ $i -lt 50 ]; do
+    [ -S "$SOCK" ] && break
+    kill -0 "$BPID" 2>/dev/null || break
+    sleep 0.1
+    i=$((i + 1))
+done
+if [ -S "$SOCK" ] && kill -0 "$BPID" 2>/dev/null; then
+    systemctl --user set-environment "DBUS_SESSION_BUS_ADDRESS=unix:path=$SOCK" >/dev/null 2>&1 || true
+fi
+wait $BPID

@@ -470,7 +470,7 @@ class CopiedApplicationContract(unittest.TestCase):
                                     env={**os.environ, 'CHROOTABLE_AUTO_INSTALL': '0'},
                                     capture_output=True, text=True, check=True, timeout=20)
             messages = [json.loads(line) for line in result.stdout.splitlines()]
-            self.assertEqual(messages[0], {'event': 'ready', 'writable': False})
+            self.assertEqual(messages[0], {'event': 'ready', 'writable': False, 'v': 1})
             responses = {message['id']: message for message in messages if message.get('event') == 'result'}
             self.assertTrue(responses[1]['ok'], responses[1])
             self.assertEqual(responses[1]['data']['images'], [])

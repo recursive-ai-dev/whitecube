@@ -911,6 +911,15 @@ class ProfileRegression(unittest.TestCase):
 # ------------------------------------------------------------------ deployment files
 
 class FileTests(unittest.TestCase):
+    def test_firmware_audit_accepts_compressed_realtek_payloads(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "usr/lib/firmware").mkdir(parents=True)
+            self.assertFalse(net.firmware_available(root, ["rtw88_8822cu"]))
+            (root / "usr/lib/firmware/rtw88").mkdir()
+            (root / "usr/lib/firmware/rtw88/rtw8822c_fw.bin.zst").write_bytes(b"")
+            self.assertTrue(net.firmware_available(root, ["rtw88_8822cu"]))
+
     def test_python_files_parse_at_the_targets_language_level(self):
         for path in (HERE / "cube-net", HERE / "cube-net-dns", REPO / "libexec" / "cube-settings-helper", HERE / "test_cube_net.py"):
             ast.parse(path.read_text(), filename=str(path), feature_version=(3, 13))

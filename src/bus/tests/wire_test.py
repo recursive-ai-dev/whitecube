@@ -3,6 +3,7 @@
 import os, socket, struct, sys, time
 
 PATH = sys.argv[1]
+ALLOW_MONITOR = "--allow-monitor" in sys.argv[2:]
 NAME = "org.whitecube.Test"
 
 def al(n, a): return (n + a - 1) & ~(a - 1)
@@ -204,16 +205,25 @@ def main():
     assert b"org.whitecube.Sub.Leaf" in ns_sig["body"], ns_sig
     print("  ok: arg0namespace boundary + arg1 match rule")
 
-    # filtered BecomeMonitor catches type='method_return' and destination
+    # BecomeMonitor is disabled by default unless --allow-monitor is passed
     mon = Peer()
-    mon.call("BecomeMonitor", "asu", [[f"type='method_return',destination='{a.name}'"], 0],
-             iface="org.freedesktop.DBus.Monitoring")
-    b.serial += 1
-    b.send(msg(2, b.serial, [(5, "u", 99), (6, "s", a.name), (8, "g", "s")], marsh("s", ["monitored-ret"])))
-    got_a = a.recv()
-    got_m = mon.recv()
-    assert got_a["type"] == 2 and got_m["type"] == 2 and got_m["body"] == got_a["body"]
-    print("  ok: filtered BecomeMonitor matches method_return + destination")
+    if ALLOW_MONITOR:
+        mon.call("BecomeMonitor", "asu", [[f"type='method_return',destination='{a.name}'"], 0],
+                 iface="org.freedesktop.DBus.Monitoring")
+        b.serial += 1
+        b.send(msg(2, b.serial, [(5, "u", 99), (6, "s", a.name), (8, "g", "s")], marsh("s", ["monitored-ret"])))
+        got_a = a.recv()
+        got_m = mon.recv()
+        assert got_a["type"] == 2 and got_m["type"] == 2 and got_m["body"] == got_a["body"]
+        print("  ok: filtered BecomeMonitor matches method_return + destination")
+    else:
+        try:
+            mon.call("BecomeMonitor", "asu", [[f"type='method_return',destination='{a.name}'"], 0],
+                     iface="org.freedesktop.DBus.Monitoring")
+            raise AssertionError("BecomeMonitor should be denied without --allow-monitor")
+        except RuntimeError as exc:
+            assert b"BecomeMonitor is disabled" in exc.args[0], exc
+        print("  ok: BecomeMonitor refused by default")
 
     # UpdateActivationEnvironment accepted safely
     a.call("UpdateActivationEnvironment", "a{ss}", [{}])

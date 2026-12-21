@@ -33,6 +33,7 @@ BACKLIGHT = Path("/sys/class/backlight")
 POWER = Path("/sys/class/power_supply")
 HOSTNAME = Path("/etc/hostname")
 HOSTS = Path("/etc/hosts")
+BUS_CONF = Path("/etc/whitecube/bus.conf")
 LOCALTIME = Path("/etc/localtime")
 TIMEZONE = Path("/etc/timezone")
 KEYBOARD = Path("/etc/default/keyboard")
@@ -708,8 +709,88 @@ def console_keyboard(layout, variant):
     emit("ok", "console-keyboard", layout, variant)
 
 
+def _bus_defaults():
+    return {"socket": "", "audit": "0", "seccomp": "kill",
+            "allow_insecure_dir": "0", "allow_file": "/etc/whitecube/bus-allow.conf"}
+
+
+def _bus_patterns(text):
+    return [line.strip() for line in text.splitlines()
+            if line.strip() and not line.lstrip().startswith("#")]
+
+
+def bus():
+    """Read /etc/whitecube/bus.conf and its allow-file for the Bus settings page."""
+    values = _bus_defaults()
+    allows = []
+    if BUS_CONF.exists():
+        for line in BUS_CONF.read_text().splitlines():
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            key, value = key.strip(), value.strip()
+            if key == "allow":
+                if value:
+                    allows.append(value)
+            elif key in values:
+                values[key] = value
+    emit("bus", "config", values["socket"], values["audit"], values["seccomp"],
+         values["allow_insecure_dir"], values["allow_file"], " ".join(allows))
+    try:
+        file_patterns = _bus_patterns(Path(values["allow_file"]).read_text())
+    except OSError:
+        file_patterns = []
+    emit("bus", "allow-file-patterns", " ".join(file_patterns))
+
+
+def bus_set(socket, audit, seccomp, insecure, allow_file, allows, file_patterns):
+    """Atomically write bus.conf and its allow-file, then restart the user bus."""
+    require_root()
+    if socket and (not socket.startswith("/") or re.search(r"\s", socket) or len(socket) > 100):
+        fail("Socket: empty (default $XDG_RUNTIME_DIR/bus) or an absolute path without whitespace, max 100 characters")
+    if audit not in ("0", "1") or insecure not in ("0", "1"):
+        fail("audit and allow_insecure_dir must be 0 or 1")
+    if seccomp not in ("kill", "errno", "off"):
+        fail("seccomp must be kill, errno or off")
+    if not re.fullmatch(r"/etc/whitecube/[A-Za-z0-9_.-]+\.conf", allow_file):
+        fail("allow_file must be a .conf file directly inside /etc/whitecube")
+    if Path(allow_file) == BUS_CONF:
+        fail("allow_file must not be bus.conf itself")
+    pattern_re = re.compile(r"[A-Za-z0-9_.*-]+")
+    extra = allows.split() if allows else []
+    from_file = file_patterns.split() if file_patterns else []
+    for pattern in extra + from_file:
+        if not pattern_re.fullmatch(pattern):
+            fail(f"Invalid bus name pattern: {pattern}")
+    lines = ["# whitecube-bus options. Edit with cube-settings (Bus page).",
+             f"socket={socket}", f"audit={audit}", f"seccomp={seccomp}",
+             f"allow_insecure_dir={insecure}", f"allow_file={allow_file}"]
+    lines += [f"allow={pattern}" for pattern in extra]
+    allow_lines = ["# Extra session D-Bus well-known name patterns allowed by whitecube-bus."]
+    allow_lines += from_file
+    user = caller()
+
+    def restart():
+        env = dict(os.environ)
+        env["XDG_RUNTIME_DIR"] = f"/run/user/{user.pw_uid}"
+        env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path=/run/user/{user.pw_uid}/bus"
+        try:
+            subprocess.run(["/usr/bin/sudo", "-u", user.pw_name, "/usr/bin/systemctl", "--user",
+                            "restart", "whitecube-bus.service"], env=env,
+                           capture_output=True, timeout=15)
+        except (OSError, subprocess.TimeoutExpired):
+            pass  # settings are saved even if the session bus cannot be restarted
+
+    with system_config_lock():
+        replace_system_files({BUS_CONF: "\n".join(lines) + "\n",
+                              Path(allow_file): "\n".join(allow_lines) + "\n"}, restart)
+    emit("ok", "bus", socket, audit, seccomp, insecure, allow_file)
+
+
 COMMANDS = {
     # user
+    "bus": (bus, 0),
     "net": (net, 0), "power": (power, 0), "sound": (sound, 0), "system": (system, 0), "disks": (disks, 0),
     "users": (users, 0), "updates": (updates, 0), "timezones": (timezones, 0), "layouts": (layouts, 0),
     "variants": (variants, 1), "volume": (set_volume, 1), "mute": (toggle_mute, 0),
@@ -719,6 +800,7 @@ COMMANDS = {
     "net-add": (net_add, 0), "net-reconnect": (net_reconnect, 0), "brightness": (brightness, 1),
     "power-action": (power_action, 1),
     # root, password
+    "bus-set": (bus_set, 7),
     "hostname": (set_hostname, 1), "timezone": (set_timezone, 1), "service": (service, 2),
     "firewall-set": (firewall_set, 1), "group": (group, 3), "console-keyboard": (console_keyboard, 2),
 }

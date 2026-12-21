@@ -10,12 +10,13 @@ cd "$native_dir"
 # set ASAN_OPTIONS=detect_leaks=1 to look anyway). The normal build/ is untouched.
 out=build
 cc=${CC:-cc}
-flags=(-std=c11 -O2 -g -Wall -Wextra -Wno-unused-parameter -Isrc -Isrc/protocols
+flags=(-std=c11 -O3 -g -Wall -Wextra -Wno-unused-parameter -Isrc -Isrc/protocols
+  -fno-plt -ffunction-sections -fdata-sections
   -fstack-protector-strong -D_FORTIFY_SOURCE=3 -Wformat -Werror=format-security
-  -fPIE -pie -Wl,-z,relro,-z,now "-ffile-prefix-map=$native_dir=.")
+  -fPIE -pie -Wl,-z,relro,-z,now -Wl,--gc-sections "-ffile-prefix-map=$native_dir=.")
 if [[ -n ${SANITIZE:-} ]]; then
   out=build-asan
-  flags+=(-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer)
+  flags+=(-O2 -fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer)
   export ASAN_OPTIONS=${ASAN_OPTIONS:-detect_leaks=0:abort_on_error=0}
   export UBSAN_OPTIONS=${UBSAN_OPTIONS:-print_stacktrace=1}
 fi
@@ -85,8 +86,14 @@ else
   # compatibility paths used by existing source launchers and package tooling.
   core="$native_dir/$out/native-core"
   sanitize=none
-  [[ -z ${SANITIZE:-} ]] || sanitize=address,undefined
-  setup_args=("$core" "$native_dir" -Db_pie=true -Db_asneeded=true -Db_sanitize="$sanitize" -Db_lundef=false)
+  lto=true
+  opt_level=3
+  if [[ -n ${SANITIZE:-} ]]; then
+    sanitize=address,undefined
+    lto=false
+    opt_level=2
+  fi
+  setup_args=("$core" "$native_dir" -Db_pie=true -Db_asneeded=true -Db_lto="$lto" -Doptimization="$opt_level" -Db_sanitize="$sanitize" -Db_lundef=false)
   # Refresh compiler/dependency discovery when moving between the host and the
   # Debian builder. BUILD.sh historically recompiled native sources each run.
   [[ ! -f $core/build.ninja ]] || setup_args+=(--wipe)
