@@ -25,6 +25,9 @@
 #include <limits.h>
 #include <errno.h>
 #include <math.h>
+#ifdef __SSE2__
+#include <emmintrin.h>
+#endif
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/stat.h>
@@ -82,6 +85,8 @@ struct cosmos {
 	unsigned seed; // fixed for a cosmos session so rule changes do not redraw the continents
 	unsigned noise_seed;
 	float *dens, *hmap, *cmap, *cont_map, dmean, dscale;
+	uint16_t *hmap_u16;
+	uint8_t *cmap_u8;
 	int dw, dh;
 	uint32_t *layer; size_t layer_n;
 	float *gas; size_t gas_n;
@@ -580,9 +585,11 @@ static bool make_stars(struct ca *c) {
 	c->stars = malloc((size_t)c->W * c->H * 4);
 	if (!c->stars) return false;
 	int s = scale_of(c), lw = c->W / s, lh = c->H / s;
-	for (int y = 0; y < c->H; y++) for (int x = 0; x < c->W; x++) {
+	for (int y = 0; y < c->H; y++) {
 		int glow = 10 * (c->H - y) / c->H;
-		c->stars[(size_t)y * c->W + x] = 0xFF000000u | ((4+glow/3)<<16) | ((7+glow/2)<<8) | (13+glow);
+		uint32_t bg = 0xFF000000u | ((unsigned)(4 + glow / 3) << 16) | ((unsigned)(7 + glow / 2) << 8) | (unsigned)(13 + glow);
+		uint32_t *row = c->stars + (size_t)y * c->W;
+		for (int x = 0; x < c->W; x++) row[x] = bg;
 	}
 	if (lw < 1 || lh < 1) return true;
 #define STAR(X, Y, COL) for (int sy = 0; sy < s; sy++) for (int sx = 0; sx < s; sx++) pixel(c, c->stars, (X) * s + sx, (Y) * s + sy, (COL))
@@ -664,8 +671,30 @@ static void render(struct ca *c, int bi) {
 static uint8_t cell_state(const struct ca *c, size_t i) { return (c->grid[i] ? 1 + age_level(c->age[i]) : 0) | (c->edit ? 0x80 : 0); }
 static void blend_fade(struct ca *c, uint32_t *p) {
 	int t = (int)((now_ms() - c->fade_start_ms) * 256 / FADE_MS); if (t > 256) t = 256;
+	if (t < 0) t = 0;
 	t = t * t * (768 - 2 * t) >> 16; // smoothstep
-	for (size_t i = 0, n = (size_t)c->W * c->H; i < n; i++) p[i] = mix_rgb(c->fade_px[i], p[i], t);
+	size_t n = (size_t)c->W * c->H;
+	if (t <= 0) { memcpy(p, c->fade_px, n * 4); return; }
+	if (t >= 256) return;
+	size_t i = 0;
+#ifdef __SSE2__
+	__m128i zero = _mm_setzero_si128();
+	__m128i vt = _mm_set1_epi16((short)t);
+	__m128i vinv = _mm_set1_epi16((short)(256 - t));
+	__m128i valpha = _mm_set1_epi32((int)0xFF000000u);
+	for (; i + 4 <= n; i += 4) {
+		__m128i va = _mm_loadu_si128((const __m128i *)(c->fade_px + i));
+		__m128i vb = _mm_loadu_si128((const __m128i *)(p + i));
+		__m128i a_lo = _mm_unpacklo_epi8(va, zero);
+		__m128i b_lo = _mm_unpacklo_epi8(vb, zero);
+		__m128i r_lo = _mm_srli_epi16(_mm_add_epi16(_mm_mullo_epi16(a_lo, vinv), _mm_mullo_epi16(b_lo, vt)), 8);
+		__m128i a_hi = _mm_unpackhi_epi8(va, zero);
+		__m128i b_hi = _mm_unpackhi_epi8(vb, zero);
+		__m128i r_hi = _mm_srli_epi16(_mm_add_epi16(_mm_mullo_epi16(a_hi, vinv), _mm_mullo_epi16(b_hi, vt)), 8);
+		_mm_storeu_si128((__m128i *)(p + i), _mm_or_si128(_mm_packus_epi16(r_lo, r_hi), valpha));
+	}
+#endif
+	for (; i < n; i++) p[i] = mix_rgb(c->fade_px[i], p[i], t);
 }
 static void start_fade(struct ca *c) { // crossfade from the frame on screen to whatever comes next
 	if (c->reduced_motion || c->last_bi < 0 || !c->b[c->last_bi].px || !c->b[c->last_bi].buf) return;
@@ -709,7 +738,12 @@ static int render_frame(struct ca *c, int bi, struct rect *dmg) {
 		}
 	}
 	if (SAME_GEOMETRY(c->b[bi])) {
-		for (size_t i = 0; i < n; i++) if (c->state[i] != c->b[bi].shown[i]) redraw_cell(c, c->b[bi].px, (int)(i % c->cols), (int)(i / c->cols), cell);
+		for (int gy = 0; gy < c->rows; gy++) {
+			const uint8_t *st = c->state + (size_t)gy * c->cols;
+			const uint8_t *sh = c->b[bi].shown + (size_t)gy * c->cols;
+			for (int gx = 0; gx < c->cols; gx++)
+				if (st[gx] != sh[gx]) redraw_cell(c, c->b[bi].px, gx, gy, cell);
+		}
 	} else render(c, bi);
 	memcpy(c->b[bi].shown, c->state, n);
 	c->b[bi].valid = true; c->b[bi].cols = c->cols; c->b[bi].rows = c->rows; c->b[bi].cell = cell;
@@ -855,7 +889,7 @@ static int adaptive_fps(struct ca *c) {
 			c->idle = runtime_hint_set(runtime, "whitecube-idle");
 		}
 	}
-	int fps = c->reduced_motion || (c->idle && !c->edit) ? 1 : c->pressure ? 2 : c->paused ? (c->edit ? 8 : 2) : c->cs.on ? 20 : c->volume ? 8 : rule_of(c)->fps;
+	int fps = c->reduced_motion || (c->idle && !c->edit) ? 1 : c->pressure ? 2 : c->paused ? (c->edit ? 8 : (c->fade_px ? 2 : 1)) : c->cs.on ? 20 : c->volume ? 8 : rule_of(c)->fps;
 	if (c->thermal == 1 && fps > 2) fps = fps / 2 > 2 ? fps / 2 : 2;
 	if (c->on_battery && fps > 2) fps = fps * 2 / 3 > 2 ? fps * 2 / 3 : 2;
 	return fps;

@@ -308,6 +308,7 @@ void wc_bus_close(wc_bus *b)
     b->fd = -1;
     free(b->in);
     free(b->out);
+    wc_w_free(&b->hdr_w);
     b->in = b->out = NULL;
     b->in_off = b->in_len = b->in_cap = b->out_len = b->out_cap = b->out_sent = 0;
     b->dead = true;
@@ -317,19 +318,26 @@ void wc_bus_close(wc_bus *b)
 /* output queue                                                        */
 /* ------------------------------------------------------------------ */
 
-static bool out_append(wc_bus *b, const uint8_t *data, size_t len)
+static bool out_append2(wc_bus *b, const uint8_t *a, size_t alen,
+                        const uint8_t *c, size_t clen)
 {
-    size_t need;
+    size_t len, need;
 
     if (b->dead)
         return false;
+    if (alen > OUT_QUEUE_MAX || clen > OUT_QUEUE_MAX - alen) {
+        wc_err("output queue overflow, dropping bus connection");
+        b->dead = true;
+        return false;
+    }
+    len = alen + clen;
     /* compact first */
     if (b->out_sent) {
         memmove(b->out, b->out + b->out_sent, b->out_len - b->out_sent);
         b->out_len -= b->out_sent;
         b->out_sent = 0;
     }
-    if (len > OUT_QUEUE_MAX || b->out_len > OUT_QUEUE_MAX - len) {
+    if (b->out_len > OUT_QUEUE_MAX - len) {
         wc_err("output queue overflow, dropping bus connection");
         b->dead = true;
         return false;
@@ -348,8 +356,14 @@ static bool out_append(wc_bus *b, const uint8_t *data, size_t len)
         b->out = p;
         b->out_cap = cap;
     }
-    memcpy(b->out + b->out_len, data, len);
-    b->out_len += len;
+    if (alen) {
+        memcpy(b->out + b->out_len, a, alen);
+        b->out_len += alen;
+    }
+    if (clen) {
+        memcpy(b->out + b->out_len, c, clen);
+        b->out_len += clen;
+    }
     return true;
 }
 
@@ -394,58 +408,51 @@ static void add_field(wc_writer *w, uint8_t code, const char *sig,
 
 uint32_t wc_bus_send(wc_bus *b, const wc_hdr *h, const uint8_t *body, size_t len)
 {
-    wc_writer w;
+    wc_writer *w = &b->hdr_w;
     wc_array_mark fields;
     uint32_t serial;
 
     if (b->dead)
         return 0;
-    if (len > WC_MAX_MESSAGE)
+    if (len > WC_MAX_MESSAGE || (len && !body))
         return 0;
 
     serial = b->next_serial++;
     if (!b->next_serial)
         b->next_serial = 1;
 
-    wc_w_init(&w);
-    wc_w_byte(&w, 'l');
-    wc_w_byte(&w, h->type);
-    wc_w_byte(&w, h->flags);
-    wc_w_byte(&w, 1);
-    wc_w_u32(&w, (uint32_t)len);
-    wc_w_u32(&w, serial);
+    w->len = 0;
+    w->err = false;
+    wc_w_byte(w, 'l');
+    wc_w_byte(w, h->type);
+    wc_w_byte(w, h->flags);
+    wc_w_byte(w, 1);
+    wc_w_u32(w, (uint32_t)len);
+    wc_w_u32(w, serial);
 
-    fields = wc_w_array_begin(&w, 8);
+    fields = wc_w_array_begin(w, 8);
     if (h->path)
-        add_field(&w, 1, "o", h->path, 0);
+        add_field(w, 1, "o", h->path, 0);
     if (h->interface)
-        add_field(&w, 2, "s", h->interface, 0);
+        add_field(w, 2, "s", h->interface, 0);
     if (h->member)
-        add_field(&w, 3, "s", h->member, 0);
+        add_field(w, 3, "s", h->member, 0);
     if (h->error_name)
-        add_field(&w, 4, "s", h->error_name, 0);
+        add_field(w, 4, "s", h->error_name, 0);
     if (h->reply_serial)
-        add_field(&w, 5, "u", NULL, h->reply_serial);
+        add_field(w, 5, "u", NULL, h->reply_serial);
     if (h->destination)
-        add_field(&w, 6, "s", h->destination, 0);
+        add_field(w, 6, "s", h->destination, 0);
     if (h->signature && *h->signature)
-        add_field(&w, 8, "g", h->signature, 0);
-    wc_w_array_end(&w, fields);
-    wc_w_pad(&w, 8);
+        add_field(w, 8, "g", h->signature, 0);
+    wc_w_array_end(w, fields);
+    wc_w_pad(w, 8);
 
-    if (!wc_w_ok(&w)) {
-        wc_w_free(&w);
+    if (!wc_w_ok(w))
         return 0;
-    }
-    if (!out_append(b, w.buf, w.len)) {
-        wc_w_free(&w);
+    /* Append header+body into b->out so pipelined replies coalesce into one send() in wc_bus_flush(). */
+    if (!out_append2(b, w->buf, w->len, body, len))
         return 0;
-    }
-    if (len && (!body || !out_append(b, body, len))) {
-        wc_w_free(&w);
-        return 0;
-    }
-    wc_w_free(&w);
     return serial;
 }
 
@@ -520,9 +527,9 @@ void wc_bus_signal(wc_bus *b, const char *path, const char *iface,
 
 int wc_bus_recv(wc_bus *b)
 {
-    uint8_t chunk[READ_CHUNK];
     ssize_t n;
     bool got = false;
+    const size_t max_in = WC_MAX_MESSAGE * 4;
 
     if (b->dead)
         return -1;
@@ -536,31 +543,35 @@ int wc_bus_recv(wc_bus *b)
         b->in_off = 0;
     }
     for (;;) {
-        n = recv(b->fd, chunk, sizeof chunk, 0);
-        if (n > 0) {
-            size_t need = b->in_len + (size_t)n;
-            if (need > WC_MAX_MESSAGE * 4) {
-                wc_err("input buffer overflow");
+        if (b->in_len >= max_in) {
+            wc_err("input buffer overflow");
+            b->dead = true;
+            return -1;
+        }
+        size_t want = READ_CHUNK;
+        if (want > max_in - b->in_len)
+            want = max_in - b->in_len;
+        size_t need = b->in_len + want;
+        if (need > b->in_cap) {
+            size_t cap = b->in_cap ? b->in_cap : READ_CHUNK;
+            uint8_t *p;
+            while (cap < need)
+                cap *= 2;
+            if (cap > max_in)
+                cap = max_in;
+            p = (uint8_t *)realloc(b->in, cap);
+            if (!p) {
                 b->dead = true;
                 return -1;
             }
-            if (need > b->in_cap) {
-                size_t cap = b->in_cap ? b->in_cap : 8192;
-                uint8_t *p;
-                while (cap < need)
-                    cap *= 2;
-                p = (uint8_t *)realloc(b->in, cap);
-                if (!p) {
-                    b->dead = true;
-                    return -1;
-                }
-                b->in = p;
-                b->in_cap = cap;
-            }
-            memcpy(b->in + b->in_len, chunk, (size_t)n);
+            b->in = p;
+            b->in_cap = cap;
+        }
+        n = recv(b->fd, b->in + b->in_len, want, 0);
+        if (n > 0) {
             b->in_len += (size_t)n;
             got = true;
-            if ((size_t)n < sizeof chunk)
+            if ((size_t)n < want)
                 break;
             continue;
         }
@@ -582,7 +593,8 @@ int wc_bus_recv(wc_bus *b)
 
 void wc_msg_clear(wc_msg *m)
 {
-    free(m->raw);
+    if (m->owned)
+        free(m->raw);
     memset(m, 0, sizeof *m);
 }
 
@@ -702,14 +714,13 @@ int wc_bus_next(wc_bus *b, wc_msg *out)
     if (avail < total)
         return 0;
 
-    raw = (uint8_t *)malloc(total ? total : 1);
-    if (!raw)
-        return -1;
-    memcpy(raw, cur, total);
+    /* Zero-copy view into b->in; valid until the next wc_bus_recv(). */
+    raw = b->in + b->in_off;
 
     memset(&m, 0, sizeof m);
     m.raw = raw;
     m.raw_len = total;
+    m.owned = false;
     m.big_endian = (raw[0] == 'B');
     m.type = raw[1];
     m.flags = raw[2];
@@ -723,7 +734,6 @@ int wc_bus_next(wc_bus *b, wc_msg *out)
     }
     if (!parse_header(&m) || m.type < 1 || m.type > 4) {
         wc_err("malformed message header dropped");
-        free(raw);
         return -1;
     }
 

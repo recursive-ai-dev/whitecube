@@ -6,6 +6,13 @@
     seeds: {name: 'SEEDS', label: 'B2 / S∅', birth: [2], survive: []},
     volume: {name: '3D CRYSTAL LIFE', label: 'B5 / S456 · 26 neighbors', birth: [5], survive: [4, 5, 6]}
   };
+  const RULE_MASKS = Object.create(null);
+  for (const [k, r] of Object.entries(RULES)) {
+    let bm = 0, sm = 0;
+    for (const n of r.birth) bm |= 1 << n;
+    for (const n of r.survive) sm |= 1 << n;
+    RULE_MASKS[k] = {birth: bm, survive: sm};
+  }
   const PATTERNS = {
     glider: [[0,1,0],[1,2,0],[2,0,0],[2,1,0],[2,2,0]],
     blinker: [[0,0,0],[1,0,0],[2,0,0]],
@@ -17,8 +24,11 @@
       if (![width, height, depth].every(n => Number.isInteger(n) && n >= 1 && n <= 128) || width * height * depth > 131072) throw new Error('Invalid field dimensions.');
       if (!Object.hasOwn(RULES, rule) || (depth > 1) !== (rule === 'volume')) throw new Error('Rule does not match the field dimension.');
       this.width = width; this.height = height; this.depth = depth;
-      this.cells = new Uint8Array(width * height * depth);
-      this.ages = new Uint16Array(this.cells.length);
+      const len = width * height * depth;
+      this.cells = new Uint8Array(len);
+      this.ages = new Uint16Array(len);
+      this._nextCells = new Uint8Array(len);
+      this._nextAges = new Uint16Array(len);
       this.generation = 0; this.rule = rule;
     }
     index(x, y, z = 0) { return (((z % this.depth + this.depth) % this.depth) * this.height + (y % this.height + this.height) % this.height) * this.width + (x % this.width + this.width) % this.width; }
@@ -32,18 +42,105 @@
     }
     step() {
       const {width: w, height: h, depth: d, cells, ages} = this;
-      const next = new Uint8Array(cells.length), nextAges = new Uint16Array(cells.length), rule = RULES[this.rule];
-      for (let z = 0; z < d; z++) for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
-        let neighbors = 0;
-        for (let dz = d > 1 ? -1 : 0; dz <= (d > 1 ? 1 : 0); dz++) for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
-          if (dx || dy || dz) neighbors += cells[((((z + dz + d) % d) * h) + (y + dy + h) % h) * w + (x + dx + w) % w];
+      const next = this._nextCells, nextAges = this._nextAges;
+      const mask = RULE_MASKS[this.rule];
+      const birthMask = mask.birth, surviveMask = mask.survive;
+      let pop = 0;
+      if (d === 1) {
+        if (w >= 3 && h >= 3) {
+          for (let y = 0; y < h; y++) {
+            const yUp = (y === 0 ? h - 1 : y - 1) * w;
+            const yCur = y * w;
+            const yDn = (y === h - 1 ? 0 : y + 1) * w;
+            // x = 0
+            {
+              const xl = w - 1, xr = 1;
+              const n = cells[yUp + xl] + cells[yUp] + cells[yUp + xr] +
+                        cells[yCur + xl] + cells[yCur + xr] +
+                        cells[yDn + xl] + cells[yDn] + cells[yDn + xr];
+              const alive = ((cells[yCur] ? surviveMask : birthMask) >> n) & 1;
+              next[yCur] = alive;
+              const age = ages[yCur];
+              nextAges[yCur] = alive ? (age < 65535 ? age + 1 : 65535) : 0;
+              pop += alive;
+            }
+            for (let x = 1; x < w - 1; x++) {
+              const i = yCur + x;
+              const n = cells[yUp + x - 1] + cells[yUp + x] + cells[yUp + x + 1] +
+                        cells[i - 1] + cells[i + 1] +
+                        cells[yDn + x - 1] + cells[yDn + x] + cells[yDn + x + 1];
+              const alive = ((cells[i] ? surviveMask : birthMask) >> n) & 1;
+              next[i] = alive;
+              const age = ages[i];
+              nextAges[i] = alive ? (age < 65535 ? age + 1 : 65535) : 0;
+              pop += alive;
+            }
+            // x = w - 1
+            {
+              const x = w - 1, xl = w - 2, i = yCur + x;
+              const n = cells[yUp + xl] + cells[yUp + x] + cells[yUp] +
+                        cells[yCur + xl] + cells[yCur] +
+                        cells[yDn + xl] + cells[yDn + x] + cells[yDn];
+              const alive = ((cells[i] ? surviveMask : birthMask) >> n) & 1;
+              next[i] = alive;
+              const age = ages[i];
+              nextAges[i] = alive ? (age < 65535 ? age + 1 : 65535) : 0;
+              pop += alive;
+            }
+          }
+        } else {
+          for (let y = 0; y < h; y++) {
+            const yUp = ((y + h - 1) % h) * w, yCur = y * w, yDn = ((y + 1) % h) * w;
+            for (let x = 0; x < w; x++) {
+              const xl = (x + w - 1) % w, xr = (x + 1) % w;
+              const n = cells[yUp + xl] + cells[yUp + x] + cells[yUp + xr] +
+                        cells[yCur + xl] + cells[yCur + xr] +
+                        cells[yDn + xl] + cells[yDn + x] + cells[yDn + xr];
+              const i = yCur + x;
+              const alive = ((cells[i] ? surviveMask : birthMask) >> n) & 1;
+              next[i] = alive;
+              const age = ages[i];
+              nextAges[i] = alive ? (age < 65535 ? age + 1 : 65535) : 0;
+              pop += alive;
+            }
+          }
         }
-        const i = (z * h + y) * w + x;
-        next[i] = (cells[i] ? rule.survive : rule.birth).includes(neighbors) ? 1 : 0;
-        nextAges[i] = next[i] ? Math.min(65535, ages[i] + 1) : 0;
+      } else {
+        const wh = w * h;
+        for (let z = 0; z < d; z++) {
+          const z0 = ((z + d - 1) % d) * wh, z1 = z * wh, z2 = ((z + 1) % d) * wh;
+          for (let y = 0; y < h; y++) {
+            const y0 = ((y + h - 1) % h) * w, y1 = y * w, y2 = ((y + 1) % h) * w;
+            const r00 = z0 + y0, r01 = z0 + y1, r02 = z0 + y2;
+            const r10 = z1 + y0, r11 = z1 + y1, r12 = z1 + y2;
+            const r20 = z2 + y0, r21 = z2 + y1, r22 = z2 + y2;
+            for (let x = 0; x < w; x++) {
+              const xl = x === 0 ? w - 1 : x - 1;
+              const xr = x === w - 1 ? 0 : x + 1;
+              const n =
+                cells[r00 + xl] + cells[r00 + x] + cells[r00 + xr] +
+                cells[r01 + xl] + cells[r01 + x] + cells[r01 + xr] +
+                cells[r02 + xl] + cells[r02 + x] + cells[r02 + xr] +
+                cells[r10 + xl] + cells[r10 + x] + cells[r10 + xr] +
+                cells[r11 + xl]                  + cells[r11 + xr] +
+                cells[r12 + xl] + cells[r12 + x] + cells[r12 + xr] +
+                cells[r20 + xl] + cells[r20 + x] + cells[r20 + xr] +
+                cells[r21 + xl] + cells[r21 + x] + cells[r21 + xr] +
+                cells[r22 + xl] + cells[r22 + x] + cells[r22 + xr];
+              const i = r11 + x;
+              const alive = ((cells[i] ? surviveMask : birthMask) >> n) & 1;
+              next[i] = alive;
+              const age = ages[i];
+              nextAges[i] = alive ? (age < 65535 ? age + 1 : 65535) : 0;
+              pop += alive;
+            }
+          }
+        }
       }
-      this.cells = next; this.ages = nextAges; this.generation++;
-      return this.population();
+      this._nextCells = cells; this._nextAges = ages;
+      this.cells = next; this.ages = nextAges;
+      this.generation++;
+      return pop;
     }
     population() { let n = 0; for (const cell of this.cells) n += cell; return n; }
     hash() { let h = 2166136261; for (const cell of this.cells) h = Math.imul(h ^ cell, 16777619); return h >>> 0; }

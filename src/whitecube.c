@@ -52,6 +52,9 @@
 #ifndef DRM_FORMAT_ARGB8888
 #define DRM_FORMAT_ARGB8888 0x34325241 // 'AR24', cairo's ARGB32 layout on little-endian
 #endif
+#ifndef DRM_FORMAT_XRGB8888
+#define DRM_FORMAT_XRGB8888 0x34325258 // 'XR24', cairo's RGB24 layout on little-endian
+#endif
 #ifndef WHITECUBE_VERSION
 #define WHITECUBE_VERSION "0.12.0"
 #endif
@@ -347,6 +350,7 @@ struct wc_server {
 	char state_directory[512];
 	bool shutting_down;
 	struct wl_event_source *settings_timer;
+	struct wl_event_source *layout_save_timer;
 	/* Implicit grab: while a button is held, the pressed surface keeps the pointer. */
 	struct wlr_surface *grab_surface; double grab_x, grab_y;
 	uint32_t swallow_button; // a press the compositor consumed; its release is dropped too
@@ -583,8 +587,18 @@ static void wc_save_layout(struct wc_server *s) {
 		saved->x = t->layout_x; saved->y = t->layout_y; saved->w = t->layout_w; saved->h = t->layout_h;
 	}
 	/* Retile runs on every click; two fsyncs each time stalled input delivery. */
+	if (s->layout_save_timer) wl_event_source_timer_update(s->layout_save_timer, 0);
 	if (s->saved_layout_valid && !memcmp(&s->saved_layout, &s->layout, sizeof(s->layout))) return;
 	if (wc_state_save(s->state_directory, &s->layout)) { s->saved_layout = s->layout; s->saved_layout_valid = true; }
+}
+static int layout_save_tick(void *data) {
+	wc_save_layout(data);
+	return 0;
+}
+static void wc_schedule_save_layout(struct wc_server *s) {
+	if (s->shutting_down || !s->state_directory[0] || !g_remember_layout) return;
+	if (!s->layout_save_timer) { wc_save_layout(s); return; }
+	wl_event_source_timer_update(s->layout_save_timer, 300);
 }
 static bool is_scripts(struct wc_toplevel *t) {
 	const char *id = t->xdg_toplevel->app_id;
@@ -762,14 +776,28 @@ static void wc_retile(struct wc_server *server) {
 	 * Raise parents before their dialogs, with the focused family last. */
 	wc_raise_family(server->focused);
 	wc_more_update(server, out, W, n_tabs, vis);
-	/* Persist the final placement once on release, rather than fsync per motion. */
-	if (!server->drag.toplevel) wc_save_layout(server);
+	/* Persist the final placement debounced, rather than fsync per click/motion. */
+	if (!server->drag.toplevel) wc_schedule_save_layout(server);
 }
 static void wc_focus(struct wc_toplevel *t) {
 	if (!t || !t->mapped || t->workspace != t->server->workspace || t->server->locked) return;
 	for (struct wc_toplevel *d = wc_open_dialog(t); d && d->workspace == t->workspace; d = wc_open_dialog(t)) t = d;
 	struct wc_server *s = t->server;
 	if (s->drag.toplevel && s->drag.toplevel != t) wc_cancel_drag(s);
+#ifdef WLR_USE_UNSTABLE
+	/* Fast path: clicking inside an already-active topmost window needs no retile or enter. */
+	if (s->focused == t && !t->hidden && !s->desktop_visible && !is_dialog(t) &&
+	    s->saved_focus[s->workspace] == t &&
+	    (is_scripts(t) || (s->normal == t && s->saved_normal[s->workspace] == t)) &&
+	    t->xdg_toplevel->scheduled.activated &&
+	    t->scene_tree && t->scene_tree->node.enabled &&
+	    t->scene_tree->node.link.next == &s->windows->children &&
+	    (!wlr_seat_get_keyboard(s->seat) ||
+	     s->seat->keyboard_state.focused_surface == t->xdg_toplevel->base->surface)) {
+		t->focus_order = ++s->focus_order;
+		return;
+	}
+#endif
 	if (s->focused && s->focused != t)
 		wlr_xdg_toplevel_set_activated(s->focused->xdg_toplevel, false);
 	s->focused = t; t->hidden = false; s->desktop_visible = false;
@@ -988,7 +1016,8 @@ static bool cairo_buffer_begin(struct wlr_buffer *b, uint32_t flags, void **data
 	struct wc_cairo_buffer *cb = wl_container_of(b, cb, base);
 	if (flags & WLR_BUFFER_DATA_PTR_ACCESS_WRITE) return false;
 	*data = cairo_image_surface_get_data(cb->surface);
-	*format = DRM_FORMAT_ARGB8888;
+	*format = cairo_image_surface_get_format(cb->surface) == CAIRO_FORMAT_RGB24
+		? DRM_FORMAT_XRGB8888 : DRM_FORMAT_ARGB8888;
 	*stride = cairo_image_surface_get_stride(cb->surface);
 	return true;
 }
@@ -1177,11 +1206,11 @@ static void wc_panel_refresh(struct wc_server *s) {
 	cairo_destroy(cr);
 	wc_set_cairo(o->panel_buf, surf, g.w, g.h);
 }
-static void wc_more_label(struct wc_output *o, int w, int h, bool active, int n, const char *title) {
-	char key[192]; snprintf(key, sizeof(key), "%d,%d,%d,%d,%s", w, h, active, n, active ? title : "");
+static void wc_more_label(struct wc_output *o, int w, int h, bool active, int n) {
+	char key[192]; snprintf(key, sizeof(key), "%d,%d,%d,%d", w, h, active, n);
 	if (!strcmp(key, o->more_key)) return;
 	snprintf(o->more_key, sizeof(o->more_key), "%s", key);
-	cairo_surface_t *surf = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, w, h);
+	cairo_surface_t *surf = cairo_image_surface_create(CAIRO_FORMAT_RGB24, w, h);
 	if (cairo_surface_status(surf) != CAIRO_STATUS_SUCCESS) { cairo_surface_destroy(surf); return; }
 	cairo_t *cr = cairo_create(surf);
 	char text[160]; snprintf(text, sizeof(text), "%d %s", n, n == 1 ? "window" : "windows");
@@ -1216,7 +1245,7 @@ static void wc_more_update(struct wc_server *s, struct wc_output *o, int W, int 
 	wlr_scene_rect_set_size(o->more_cube, w - 4, bh - 4);
 	wlr_scene_rect_set_color(o->more_border, active ? C_WHITE : g_border);
 	wlr_scene_rect_set_color(o->more_cube, active ? C_WHITE : g_unfocused);
-	wc_more_label(o, w, bh, active, n, active && s->focused ? tab_title(s->focused) : "");
+	wc_more_label(o, w, bh, active, n);
 	if (o->panel_open) wc_panel_refresh(s);
 }
 static void wc_panel_toggle(struct wc_server *s) {
@@ -1378,6 +1407,7 @@ static void wc_output_refresh(struct wc_output *o) {
 	if (W <= 0 || H <= 0) { W = 1920; H = 1080; }
 	build_bg_grid(o, W, H);
 	wlr_scene_rect_set_color(o->tab_bg, g_tabbar);
+	o->more_key[0] = 0; o->panel_key[0] = 0;
 	wc_lock_refresh(o->server);
 }
 static bool config_changed(struct wc_server *s) {
@@ -1396,6 +1426,14 @@ static bool config_changed(struct wc_server *s) {
 // Settings panels just save the config file; this picks it up within a second.
 static void apply_pointer(struct wlr_input_device *dev);
 static void wc_reload_config(struct wc_server *s) {
+	char old_model[64], old_layout[64], old_variant[64], old_options[256];
+	memcpy(old_model, g_xkb_model, sizeof(old_model));
+	memcpy(old_layout, g_xkb_layout, sizeof(old_layout));
+	memcpy(old_variant, g_xkb_variant, sizeof(old_variant));
+	memcpy(old_options, g_xkb_options, sizeof(old_options));
+	int old_rate = g_repeat_rate, old_delay = g_repeat_delay;
+	int old_speed = g_pointer_speed, old_nat = g_natural_scroll, old_lh = g_left_handed;
+	int old_tap = g_tap_to_click, old_dwt = g_disable_while_typing;
 	wc_cancel_drag(s);
 	load_config();
 	if (!g_remember_layout) {
@@ -1409,10 +1447,37 @@ static void wc_reload_config(struct wc_server *s) {
 	apply_derived_settings();
 	struct wc_output *o;
 	wl_list_for_each(o, &s->outputs, link) wc_output_refresh(o);
-	struct wc_keyboard *kb;
-	wl_list_for_each(kb, &s->keyboards, link) wc_apply_keymap(kb->wlr_keyboard);
-	struct wc_pointer *pointer;
-	wl_list_for_each(pointer, &s->pointers, link) apply_pointer(pointer->device);
+	bool xkb_changed = strcmp(old_model, g_xkb_model) || strcmp(old_layout, g_xkb_layout) ||
+	                   strcmp(old_variant, g_xkb_variant) || strcmp(old_options, g_xkb_options);
+	bool repeat_changed = old_rate != g_repeat_rate || old_delay != g_repeat_delay;
+	if (xkb_changed && !wl_list_empty(&s->keyboards)) {
+		struct xkb_rule_names names = {
+			.model = g_xkb_model[0] ? g_xkb_model : NULL, .layout = g_xkb_layout[0] ? g_xkb_layout : NULL,
+			.variant = g_xkb_variant[0] ? g_xkb_variant : NULL, .options = g_xkb_options[0] ? g_xkb_options : NULL,
+		};
+		struct xkb_context *ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+		struct xkb_keymap *map = xkb_keymap_new_from_names(ctx, &names, XKB_KEYMAP_COMPILE_NO_FLAGS);
+		if (!map) {
+			wlr_log(WLR_ERROR, "keymap %s/%s/%s rejected; using default", g_xkb_layout, g_xkb_variant, g_xkb_options);
+			map = xkb_keymap_new_from_names(ctx, NULL, XKB_KEYMAP_COMPILE_NO_FLAGS);
+		}
+		struct wc_keyboard *kb;
+		wl_list_for_each(kb, &s->keyboards, link) {
+			if (map) wlr_keyboard_set_keymap(kb->wlr_keyboard, map);
+			wlr_keyboard_set_repeat_info(kb->wlr_keyboard, g_repeat_rate, g_repeat_delay);
+		}
+		xkb_keymap_unref(map); xkb_context_unref(ctx);
+	} else if (repeat_changed) {
+		struct wc_keyboard *kb;
+		wl_list_for_each(kb, &s->keyboards, link)
+			wlr_keyboard_set_repeat_info(kb->wlr_keyboard, g_repeat_rate, g_repeat_delay);
+	}
+	bool ptr_changed = old_speed != g_pointer_speed || old_nat != g_natural_scroll ||
+	                   old_lh != g_left_handed || old_tap != g_tap_to_click || old_dwt != g_disable_while_typing;
+	if (ptr_changed) {
+		struct wc_pointer *pointer;
+		wl_list_for_each(pointer, &s->pointers, link) apply_pointer(pointer->device);
+	}
 	report_preferences();
 	wlr_log(WLR_INFO, "config reloaded");
 	wc_save_layout(s); /* Scrub saved titles even while every output is disconnected. */
@@ -1513,6 +1578,8 @@ static bool wc_sync_runtime_config(struct wc_server *s) {
 				g_tab_w = (int)(g_base_tab_w * settings.ui_scale); g_tab_h = (int)(g_base_tab_h * settings.ui_scale);
 				memcpy(g_border, settings.strong ? C_WHITE : g_saved_border, sizeof(g_border));
 				memcpy(g_unfocused, settings.strong ? (float[4]){.5f,.5f,.5f,1} : g_saved_unfocused, sizeof(g_unfocused));
+				struct wc_output *ao;
+				wl_list_for_each(ao, &s->outputs, link) { ao->more_key[0] = 0; ao->panel_key[0] = 0; }
 				wc_retile(s);
 			}
 		}
@@ -2933,12 +3000,14 @@ int main(int argc, char *argv[]) {
 		if (!server.inotify_source) { close(server.inotify_fd); server.inotify_fd = -1; }
 	}
 	server.settings_timer = wl_event_loop_add_timer(loop, accessibility_tick, &server);
+	server.layout_save_timer = wl_event_loop_add_timer(loop, layout_save_tick, &server);
 	wc_schedule_timer(&server);
 	struct wl_event_source *sigterm = wl_event_loop_add_signal(loop, SIGTERM, terminate_signal, server.wl_display);
 	struct wl_event_source *sigint = wl_event_loop_add_signal(loop, SIGINT, terminate_signal, server.wl_display);
 	struct wl_event_source *sighup = wl_event_loop_add_signal(loop, SIGHUP, terminate_signal, server.wl_display);
 	pid_t startup_group = startup ? spawn(startup) : -1;
 	wl_display_run(server.wl_display);
+	if (server.layout_save_timer) { wl_event_source_remove(server.layout_save_timer); server.layout_save_timer = NULL; }
 	wc_save_layout(&server); server.shutting_down = true;
 	if (server.inotify_source) wl_event_source_remove(server.inotify_source);
 	if (server.inotify_fd >= 0) close(server.inotify_fd);

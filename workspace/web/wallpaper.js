@@ -24,9 +24,12 @@
   const random = () => { rng = (Math.imul(rng, 1664525) + 1013904223) >>> 0; return rng / 4294967296; };
   for (let i = 0; i < 150; i++) stars.push({x: random(), y: random(), r: random() < .91 ? .65 : 1.3, phase: random() * 6, a: random() * .4 + .12});
   const notice = message => window.WhitecubeDesktop?.toast(message);
+  let bgGlow = null;
   function resize() {
     width = innerWidth; height = innerHeight; const dpr = Math.min(2, devicePixelRatio || 1);
     canvas.width = Math.round(width * dpr); canvas.height = Math.round(height * dpr); ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    bgGlow = ctx.createRadialGradient(width * .61, height * .51, 0, width * .61, height * .51, width * .55);
+    bgGlow.addColorStop(0, '#1b2b3b'); bgGlow.addColorStop(.43, '#111c29'); bgGlow.addColorStop(1, '#080c13');
   }
   addEventListener('resize', resize); resize();
   function refresh() {
@@ -132,38 +135,106 @@
     else if (['draw', 'erase'].includes($('paint-tool').value)) paint(event);
   };
   canvas.onpointerup = canvas.onpointercancel = () => { dragging = null; paintedCell = ''; };
-  function polygon(points, fill, stroke) {
-    ctx.beginPath(); ctx.moveTo(...points[0]); for (let i = 1; i < points.length; i++) ctx.lineTo(...points[i]); ctx.closePath();
-    if (fill) { ctx.fillStyle = fill; ctx.fill(); } if (stroke) { ctx.strokeStyle = stroke; ctx.lineWidth = .5; ctx.stroke(); }
-  }
   function cube(x, y, size, tall, alpha = 1, aged = false) {
-    const half = size * .5, edge = 'rgba(245,250,255,.14)'; ctx.globalAlpha = alpha;
-    polygon([[x-size,y-tall],[x,y-half-tall],[x+size,y-tall],[x,y+half-tall]],aged ? '#c4d5e1' : '#f5f8fa',edge);
-    polygon([[x-size,y-tall],[x,y+half-tall],[x,y+half],[x-size,y]],aged ? '#71889d' : '#9aaec1',edge);
-    polygon([[x,y+half-tall],[x+size,y-tall],[x+size,y],[x,y+half]],aged ? '#96abbc' : '#d6e1e9',edge); ctx.globalAlpha = 1;
+    const half = size * .5, yTop = y - tall;
+    ctx.globalAlpha = alpha;
+    ctx.strokeStyle = 'rgba(245,250,255,.14)'; ctx.lineWidth = .5;
+    // top face
+    ctx.beginPath();
+    ctx.moveTo(x - size, yTop); ctx.lineTo(x, yTop - half); ctx.lineTo(x + size, yTop); ctx.lineTo(x, yTop + half);
+    ctx.closePath();
+    ctx.fillStyle = aged ? '#c4d5e1' : '#f5f8fa'; ctx.fill(); ctx.stroke();
+    // left face
+    ctx.beginPath();
+    ctx.moveTo(x - size, yTop); ctx.lineTo(x, yTop + half); ctx.lineTo(x, y + half); ctx.lineTo(x - size, y);
+    ctx.closePath();
+    ctx.fillStyle = aged ? '#71889d' : '#9aaec1'; ctx.fill(); ctx.stroke();
+    // right face
+    ctx.beginPath();
+    ctx.moveTo(x, yTop + half); ctx.lineTo(x + size, yTop); ctx.lineTo(x + size, y); ctx.lineTo(x, y + half);
+    ctx.closePath();
+    ctx.fillStyle = aged ? '#96abbc' : '#d6e1e9'; ctx.fill(); ctx.stroke();
+    ctx.globalAlpha = 1;
   }
   function draw(time) {
-    const t = reducedMotion ? 0 : time / 1000, {volume, unit} = geometry();
-    ctx.fillStyle = '#080c13'; ctx.fillRect(0, 0, width, height);
-    const glow = ctx.createRadialGradient(width*.61,height*.51,0,width*.61,height*.51,width*.55);
-    glow.addColorStop(0,'#1b2b3b'); glow.addColorStop(.43,'#111c29'); glow.addColorStop(1,'#080c13'); ctx.fillStyle=glow; ctx.fillRect(0,0,width,height);
-    for (const star of stars) { ctx.globalAlpha=star.a*(running ? .76+.24*Math.sin(t*.28+star.phase):.85); ctx.fillStyle='#c5dbe9'; ctx.fillRect(star.x*width,star.y*height,star.r,star.r); } ctx.globalAlpha=1;
+    const t = reducedMotion ? 0 : time / 1000, {volume, unit, cx, cy} = geometry();
+    ctx.fillStyle = bgGlow || '#080c13'; ctx.fillRect(0, 0, width, height);
+    ctx.fillStyle = '#c5dbe9';
+    for (let i = 0; i < stars.length; i++) {
+      const star = stars[i];
+      ctx.globalAlpha = star.a * (running ? .76 + .24 * Math.sin(t * .28 + star.phase) : .85);
+      ctx.fillRect(star.x * width, star.y * height, star.r, star.r);
+    }
+    ctx.globalAlpha = 1;
+    const w = automaton.width, h = automaton.height, d = automaton.depth;
+    const hw = w * .5, hh = h * .5, hd = d * .5;
+    const cosT = volume ? Math.cos(theta) : 1, sinT = volume ? Math.sin(theta) : 0;
     const layer = volume ? slice : 0, editing = $('paint-tool').value !== 'orbit', gridStep = editing ? 1 : volume ? 4 : 6;
-    ctx.strokeStyle = editing ? '#a9f1da25' : '#8faac214'; ctx.lineWidth=.5;
-    for(let x=0;x<=automaton.width;x+=gridStep) { const a=project(x,0,layer), b=project(x,automaton.height,layer); ctx.beginPath(); ctx.moveTo(a[0],a[1]); ctx.lineTo(b[0],b[1]); ctx.stroke(); }
-    for(let y=0;y<=automaton.height;y+=gridStep) { const a=project(0,y,layer), b=project(automaton.width,y,layer); ctx.beginPath(); ctx.moveTo(a[0],a[1]); ctx.lineTo(b[0],b[1]); ctx.stroke(); }
-    const points=[];
-    for(let z=0;z<automaton.depth;z++) {
-      if(volume && $('slice-only').checked && z!==slice) continue;
-      for(let y=0;y<automaton.height;y++) for(let x=0;x<automaton.width;x++) {
-        const i=automaton.index(x,y,z); if(!automaton.cells[i]) continue;
-        const p=project(x,y,z); points.push({p,age:automaton.ages[i],z});
+    ctx.strokeStyle = editing ? '#a9f1da25' : '#8faac214'; ctx.lineWidth = .5;
+    ctx.beginPath();
+    if (!volume) {
+      const u49 = unit * .49;
+      for (let x = 0; x <= w; x += gridStep) {
+        const dx = x - hw;
+        ctx.moveTo(cx + (dx + hh) * unit, cy + (dx - hh) * u49);
+        ctx.lineTo(cx + (dx - hh) * unit, cy + (dx + hh) * u49);
+      }
+      for (let y = 0; y <= h; y += gridStep) {
+        const dy = y - hh;
+        ctx.moveTo(cx + (-hw - dy) * unit, cy + (-hw + dy) * u49);
+        ctx.lineTo(cx + (hw - dy) * unit, cy + (hw + dy) * u49);
+      }
+    } else {
+      const zOff = (layer - hd) * .84;
+      for (let x = 0; x <= w; x += gridStep) {
+        const dx = x - hw;
+        const rx0 = dx * cosT + hh * sinT, ry0 = dx * sinT - hh * cosT;
+        const rx1 = dx * cosT - hh * sinT, ry1 = dx * sinT + hh * cosT;
+        ctx.moveTo(cx + rx0 * unit, cy + (ry0 * .47 - zOff) * unit);
+        ctx.lineTo(cx + rx1 * unit, cy + (ry1 * .47 - zOff) * unit);
+      }
+      for (let y = 0; y <= h; y += gridStep) {
+        const dy = y - hh;
+        const rx0 = -hw * cosT - dy * sinT, ry0 = -hw * sinT + dy * cosT;
+        const rx1 = hw * cosT - dy * sinT, ry1 = hw * sinT + dy * cosT;
+        ctx.moveTo(cx + rx0 * unit, cy + (ry0 * .47 - zOff) * unit);
+        ctx.lineTo(cx + rx1 * unit, cy + (ry1 * .47 - zOff) * unit);
       }
     }
-    points.sort((a,b)=>a.p[2]-b.p[2]);
-    for(const {p,age,z} of points) {
-      const alpha=volume && editing && z!==slice ? .22 : volume ? .80 : .65;
-      cube(p[0],p[1],unit*(volume?.39:.88),unit*(volume?.68:.55+Math.min(age,15)*.055),alpha,age>9);
+    ctx.stroke();
+
+    const cells = automaton.cells, ages = automaton.ages;
+    if (!volume) {
+      const u49 = unit * .49, cSize = unit * .88;
+      for (let y = 0; y < h; y++) {
+        const row = y * w, dy = y - hh;
+        for (let x = 0; x < w; x++) {
+          const i = row + x;
+          if (!cells[i]) continue;
+          const dx = x - hw, age = ages[i];
+          cube(cx + (dx - dy) * unit, cy + (dx + dy) * u49, cSize, unit * (.55 + (age < 15 ? age : 15) * .055), .65, age > 9);
+        }
+      }
+    } else {
+      const sliceOnly = $('slice-only').checked;
+      const cSize = unit * .39, cTall = unit * .68, wh = w * h;
+      const xStart = sinT >= 0 ? 0 : w - 1, xEnd = sinT >= 0 ? w : -1, xStep = sinT >= 0 ? 1 : -1;
+      const yStart = cosT >= 0 ? 0 : h - 1, yEnd = cosT >= 0 ? h : -1, yStep = cosT >= 0 ? 1 : -1;
+      for (let z = 0; z < d; z++) {
+        if (sliceOnly && z !== slice) continue;
+        const zBase = z * wh, zOff = (z - hd) * .84;
+        const alpha = editing && z !== slice ? .22 : .80;
+        for (let y = yStart; y !== yEnd; y += yStep) {
+          const row = zBase + y * w, dy = y - hh, yCos = dy * cosT, ySin = dy * sinT;
+          for (let x = xStart; x !== xEnd; x += xStep) {
+            const i = row + x;
+            if (!cells[i]) continue;
+            const dx = x - hw;
+            const rx = dx * cosT - ySin, ry = dx * sinT + yCos;
+            cube(cx + rx * unit, cy + (ry * .47 - zOff) * unit, cSize, cTall, alpha, ages[i] > 9);
+          }
+        }
+      }
     }
     if(!volume) for(const [i,s] of [[.71,.245,22,.6],[.89,.39,11,.42],[.455,.32,10,.45],[.39,.73,33,.85],[.78,.76,17,.55]].entries()) {
       const [x,y,size,a]=s, offset=running?Math.sin(t*.19+i*1.9)*7:0, scale=width<700?.6:Math.min(1.25,width/1440); cube(width*x,height*y+offset,size*scale,size*scale*1.2,a);

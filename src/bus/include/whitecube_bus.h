@@ -49,6 +49,7 @@ typedef enum { WIRE_OK = 0, WIRE_NEED_MORE, WIRE_BAD } WireResult;
 WireResult wire_parse(const uint8_t *p, size_t len, Msg *m, size_t *need);
 bool wire_rebuild(const uint8_t *src, const Msg *m, const char *sender, Buf *out);
 bool wire_rebuild_scratch(const uint8_t *src, const Msg *m, const char *sender, Buf *out, Buf *fields);
+bool wire_rebuild_header(const uint8_t *src, const Msg *m, const char *sender, Buf *out);
 bool wire_arg_s(const uint8_t *raw, const Msg *m, size_t *off, const char **s);
 bool wire_arg_u(const uint8_t *raw, const Msg *m, size_t *off, uint32_t *v);
 bool wire_arg_nth_string(const uint8_t *raw, const Msg *m, unsigned idx, const char **s, char *type_out);

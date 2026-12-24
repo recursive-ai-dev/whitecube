@@ -351,7 +351,8 @@ static bool parse_target(const char *s, struct target *t) {
 	return false;
 }
 
-static bool default_target(struct target *t, bool capture) {
+static bool default_target_open(struct target *t, bool capture, struct mixer *mx_out, bool *mx_open) {
+	if (mx_open) *mx_open = false;
 	const char *env = getenv("CUBE_AUDIO_DEVICE");
 	if (env && parse_target(env, t)) return true;
 	int fallback_card = -1;
@@ -360,12 +361,20 @@ static bool default_target(struct target *t, bool capture) {
 		if (!pcm_exists(c, 0, capture)) continue;
 		struct volume v;
 		bool has = volume_bind(&v, c, capture);
-		if (has) mixer_close(&v.mx);
-		if (has) { t->card = c; t->dev = 0; return true; }
+		if (has) {
+			t->card = c; t->dev = 0;
+			if (mx_out && mx_open) { *mx_out = v.mx; *mx_open = true; }
+			else mixer_close(&v.mx);
+			return true;
+		}
 		if (fallback_card < 0) fallback_card = c;
 	}
 	if (fallback_card >= 0) { t->card = fallback_card; t->dev = 0; return true; }
 	return false;
+}
+
+static bool __attribute__((unused)) default_target(struct target *t, bool capture) {
+	return default_target_open(t, capture, NULL, NULL);
 }
 
 static int cmd_cards(bool json) {
@@ -726,6 +735,7 @@ static int cmd_play(struct target t, const char *path) {
 	size_t out_cap = bufn / 2, flush_at = pcm.period;
 	int rc = 0;
 	bool passthrough_s16 = (w.fmt == 1 && w.bits == 16 && w.channels == 2 && cv.same_rate);
+	bool mono_s16_same = (w.fmt == 1 && w.bits == 16 && w.channels == 1 && cv.same_rate);
 	while (w.data_left >= w.align && !g_stop && !rc) {
 		size_t want = chunk_frames * w.align;
 		if (want > w.data_left) want = (size_t)w.data_left;
@@ -737,16 +747,28 @@ static int cmd_play(struct target t, const char *path) {
 			rc = pcm_write(&pcm, (const int16_t *)in, got / 4);
 			continue;
 		}
+		if (mono_s16_same) {
+			const int16_t *src = (const int16_t *)in;
+			size_t nframes = got / 2;
+			for (size_t i = 0; i < nframes && !rc; i++) {
+				int16_t s = src[i];
+				out[filled * 2] = s;
+				out[filled * 2 + 1] = s;
+				filled++;
+				if (filled >= flush_at || filled >= out_cap) { rc = pcm_write(&pcm, out, filled); filled = 0; }
+			}
+			continue;
+		}
 #else
-		(void)passthrough_s16;
+		(void)passthrough_s16; (void)mono_s16_same;
 #endif
 		for (size_t off = 0; off + w.align <= got && !rc; off += w.align) {
 			float l, rr;
 			wav_frame(&w, in + off, &l, &rr);
-			int16_t tmp[2 * CONV_MAX_FRAMES];
-			unsigned n = conv_push(&cv, l, rr, tmp);
-			for (unsigned i = 0; i < n; i++) { out[filled * 2] = tmp[i * 2]; out[filled * 2 + 1] = tmp[i * 2 + 1]; filled++; }
-			if (filled >= flush_at || filled + CONV_MAX_FRAMES > out_cap) { rc = pcm_write(&pcm, out, filled); filled = 0; }
+			if (filled + CONV_MAX_FRAMES > out_cap) { rc = pcm_write(&pcm, out, filled); filled = 0; }
+			if (rc) break;
+			filled += conv_push(&cv, l, rr, out + filled * 2);
+			if (filled >= flush_at) { rc = pcm_write(&pcm, out, filled); filled = 0; }
 		}
 	}
 	if (!rc && !g_stop) {
@@ -767,22 +789,27 @@ static const char *volume_backend(const struct volume *v, char *buf, size_t n) {
 	return buf;
 }
 
-static int cmd_status(struct target t, const char *control, bool json) {
-	struct mixer mx;
-	bool opened = mixer_open(&mx, t.card) == 0;
+static int cmd_status(struct target t, const char *control, bool json, struct mixer *preopen) {
+	struct mixer local_mx;
+	struct mixer *mx = preopen;
+	bool opened = preopen != NULL;
+	if (!mx) {
+		opened = mixer_open(&local_mx, t.card) == 0;
+		mx = &local_mx;
+	}
 	struct volume v, iv;
 	char be[96];
-	bool has_out = opened && volume_bind_on_mixer(&v, &mx, false, control);
+	bool has_out = opened && volume_bind_on_mixer(&v, mx, false, control);
 	int out_vol = has_out ? volume_get(&v) : -1;
 	int out_mute = has_out ? volume_muted(&v) : -1;
 	bool out_db = has_out ? v.db.ok : false;
 	if (has_out) volume_backend(&v, be, sizeof be);
 	else snprintf(be, sizeof be, "no volume control on card %d", t.card);
 
-	bool has_in = opened && volume_bind_on_mixer(&iv, &mx, true, control);
+	bool has_in = opened && volume_bind_on_mixer(&iv, mx, true, control);
 	int in_vol = has_in ? volume_get(&iv) : -1;
 	int in_mute = has_in ? volume_muted(&iv) : -1;
-	if (opened) mixer_close(&mx);
+	if (opened && !preopen) mixer_close(mx);
 
 	if (json) {
 		printf("{\"device\":\"%d,%d\",\"volume\":%s", t.card, t.dev, has_out && out_vol >= 0 ? "" : "null");
@@ -809,22 +836,23 @@ static int cmd_status(struct target t, const char *control, bool json) {
 	return 0;
 }
 
-static int cmd_volume(struct target t, bool input, const char *control, const char *arg, bool json) {
+static int cmd_volume(struct target t, bool input, const char *control, const char *arg, bool json, struct mixer *preopen) {
 	struct volume v;
-	if (!volume_bind_control(&v, t.card, input, control)) return die("card %d has no %s volume control", t.card, input ? "capture" : "playback");
+	bool bound = preopen ? volume_bind_on_mixer(&v, preopen, input, control) : volume_bind_control(&v, t.card, input, control);
+	if (!bound) return die("card %d has no %s volume control", t.card, input ? "capture" : "playback");
 	if (arg) {
 		char *end;
 		long n = strtol(arg, &end, 10);
-		if (*end || end == arg || n < -100 || n > 100) { mixer_close(&v.mx); return die("volume must be 0-100, +N or -N"); }
+		if (*end || end == arg || n < -100 || n > 100) { if (!preopen) mixer_close(&v.mx); return die("volume must be 0-100, +N or -N"); }
 		int cur = volume_get(&v);
-		if (cur < 0) { mixer_close(&v.mx); return die("cannot read current volume"); }
+		if (cur < 0) { if (!preopen) mixer_close(&v.mx); return die("cannot read current volume"); }
 		int want = (arg[0] == '+' || arg[0] == '-') ? cur + (int)n : (int)n;
-		if (arg[0] != '+' && arg[0] != '-' && n < 0) { mixer_close(&v.mx); return die("volume must be 0-100"); }
+		if (arg[0] != '+' && arg[0] != '-' && n < 0) { if (!preopen) mixer_close(&v.mx); return die("volume must be 0-100"); }
 		int r = volume_set(&v, clampi(want, 0, 100));
-		if (r) { mixer_close(&v.mx); return die("cannot set volume: %s", strerror(-r)); }
+		if (r) { if (!preopen) mixer_close(&v.mx); return die("cannot set volume: %s", strerror(-r)); }
 	}
 	int pct = volume_get(&v);
-	if (pct < 0) { mixer_close(&v.mx); return die("cannot read volume"); }
+	if (pct < 0) { if (!preopen) mixer_close(&v.mx); return die("cannot read volume"); }
 	if (json) {
 		printf("{\"card\":%d,\"input\":%s,\"control\":", t.card, input ? "true" : "false");
 		json_print_str(v.label);
@@ -832,24 +860,25 @@ static int cmd_volume(struct target t, bool input, const char *control, const ch
 	} else {
 		printf("%d\n", pct);
 	}
-	mixer_close(&v.mx);
+	if (!preopen) mixer_close(&v.mx);
 	return 0;
 }
 
-static int cmd_mute(struct target t, bool input, const char *control, const char *arg, bool json) {
+static int cmd_mute(struct target t, bool input, const char *control, const char *arg, bool json, struct mixer *preopen) {
 	struct volume v;
-	if (!volume_bind_control(&v, t.card, input, control)) return die("card %d has no %s volume control", t.card, input ? "capture" : "playback");
+	bool bound = preopen ? volume_bind_on_mixer(&v, preopen, input, control) : volume_bind_control(&v, t.card, input, control);
+	if (!bound) return die("card %d has no %s volume control", t.card, input ? "capture" : "playback");
 	int cur = volume_muted(&v);
-	if (cur < 0) { mixer_close(&v.mx); return die("%s has no mute switch", v.label); }
+	if (cur < 0) { if (!preopen) mixer_close(&v.mx); return die("%s has no mute switch", v.label); }
 	int want = cur;
 	if (!arg) want = cur;                       // no argument only reports; toggling must be asked for
 	else if (!strcmp(arg, "toggle")) want = !cur;
 	else if (!strcmp(arg, "on")) want = 1;
 	else if (!strcmp(arg, "off")) want = 0;
-	else { mixer_close(&v.mx); return die("mute takes on, off or toggle"); }
+	else { if (!preopen) mixer_close(&v.mx); return die("mute takes on, off or toggle"); }
 	if (want != cur) {
 		int r = volume_set_muted(&v, want);
-		if (r) { mixer_close(&v.mx); return die("cannot change mute: %s", strerror(-r)); }
+		if (r) { if (!preopen) mixer_close(&v.mx); return die("cannot change mute: %s", strerror(-r)); }
 	}
 	int now_muted = volume_muted(&v);
 	if (json) {
@@ -859,7 +888,7 @@ static int cmd_mute(struct target t, bool input, const char *control, const char
 	} else {
 		printf("%s\n", now_muted == 1 ? "muted" : "audible");
 	}
-	mixer_close(&v.mx);
+	if (!preopen) mixer_close(&v.mx);
 	return 0;
 }
 
@@ -961,12 +990,23 @@ int main(int argc, char **argv) {
 	if (!strcmp(cmd, "cards") && !pos) return cmd_cards(json);
 	if (!strcmp(cmd, "info") && pos && !extra) return cmd_info(pos, json);
 	if (!strcmp(cmd, "cards") || !strcmp(cmd, "info")) return usage(stderr);
-	if (!have_t && !default_target(&t, input)) return die("no usable sound device (try '" PROG " cards')");
-	if (!strcmp(cmd, "status") && !pos) return cmd_status(t, control, json);
-	if (!strcmp(cmd, "volume") && !extra) return cmd_volume(t, input, control, pos, json);
-	if (!strcmp(cmd, "mute") && !extra) return cmd_mute(t, input, control, pos, json);
-	if (!strcmp(cmd, "selftest") && !pos) return cmd_selftest(t);
-	if (!strcmp(cmd, "play") && pos && !extra) return cmd_play(t, pos);
-	return usage(stderr);
+	struct mixer probed_mx = { .fd = -1 };
+	bool has_probed_mx = false;
+	if (!have_t && !default_target_open(&t, input, &probed_mx, &has_probed_mx))
+		return die("no usable sound device (try '" PROG " cards')");
+	struct mixer *mx_arg = has_probed_mx ? &probed_mx : NULL;
+	int rc;
+	if (!strcmp(cmd, "status") && !pos) rc = cmd_status(t, control, json, mx_arg);
+	else if (!strcmp(cmd, "volume") && !extra) rc = cmd_volume(t, input, control, pos, json, mx_arg);
+	else if (!strcmp(cmd, "mute") && !extra) rc = cmd_mute(t, input, control, pos, json, mx_arg);
+	else if (!strcmp(cmd, "selftest") && !pos) {
+		if (has_probed_mx) { mixer_close(&probed_mx); has_probed_mx = false; }
+		rc = cmd_selftest(t);
+	} else if (!strcmp(cmd, "play") && pos && !extra) {
+		if (has_probed_mx) { mixer_close(&probed_mx); has_probed_mx = false; }
+		rc = cmd_play(t, pos);
+	} else rc = usage(stderr);
+	if (has_probed_mx) mixer_close(&probed_mx);
+	return rc;
 }
 #endif

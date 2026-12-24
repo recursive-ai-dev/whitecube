@@ -241,6 +241,14 @@ int main(int argc, char **argv)
     sigaction(SIGHUP, &sa, NULL);
     sa.sa_handler = SIG_IGN;
     sigaction(SIGPIPE, &sa, NULL);
+    /* Block termination signals before seccomp so bus_loop() can sleep indefinitely
+     * in epoll_pwait() with zero idle wakeups and race-free signal delivery. */
+    sigset_t stop_mask;
+    sigemptyset(&stop_mask);
+    sigaddset(&stop_mask, SIGTERM);
+    sigaddset(&stop_mask, SIGINT);
+    sigaddset(&stop_mask, SIGHUP);
+    sigprocmask(SIG_BLOCK, &stop_mask, NULL);
 
     Bus *b = bus_new(&o, lfd);
     if (!b) { fprintf(stderr, "bus_new failed\n"); free_allow(&o); close(lfd); unlink(sock); return 1; }

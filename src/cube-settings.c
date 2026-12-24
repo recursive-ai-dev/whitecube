@@ -738,7 +738,7 @@ static void outputs_apply(void) {
 
 // --------------------------------------------------------- wayland window
 
-struct buffer { struct wl_buffer *wb; void *data; int w, h; bool busy; };
+struct buffer { struct wl_buffer *wb; cairo_surface_t *cs; void *data; int w, h; bool busy; };
 static struct {
 	struct wl_display *display; struct wl_registry *registry;
 	struct wl_compositor *compositor; struct wl_shm *shm; struct xdg_wm_base *wm_base;
@@ -764,7 +764,10 @@ static struct buffer *get_buffer(void) {
 	for (int i = 0; i < 2; i++) {
 		struct buffer *b = &g.bufs[i];
 		if (b->busy) continue;
-		if (b->wb && (b->w != g.w || b->h != g.h)) { wl_buffer_destroy(b->wb); munmap(b->data, (size_t)b->w * b->h * 4); b->wb = NULL; b->data = NULL; }
+		if (b->wb && (b->w != g.w || b->h != g.h)) {
+			if (b->cs) { cairo_surface_destroy(b->cs); b->cs = NULL; }
+			wl_buffer_destroy(b->wb); munmap(b->data, (size_t)b->w * b->h * 4); b->wb = NULL; b->data = NULL;
+		}
 		if (!b->wb) {
 			int stride = g.w * 4; size_t size = (size_t)stride * g.h;
 			int fd = memfd_create("cube-settings", MFD_CLOEXEC);
@@ -776,6 +779,13 @@ static struct buffer *get_buffer(void) {
 			b->wb = wl_shm_pool_create_buffer(pool, 0, g.w, g.h, stride, WL_SHM_FORMAT_XRGB8888);
 			wl_shm_pool_destroy(pool); close(fd);
 			if (!b->wb) { munmap(b->data, size); b->data = NULL; return NULL; }
+			b->cs = cairo_image_surface_create_for_data(b->data, CAIRO_FORMAT_RGB24, g.w, g.h, stride);
+			if (cairo_surface_status(b->cs) != CAIRO_STATUS_SUCCESS) {
+				cairo_surface_destroy(b->cs); b->cs = NULL;
+				wl_buffer_destroy(b->wb); b->wb = NULL;
+				munmap(b->data, size); b->data = NULL;
+				return NULL;
+			}
 			wl_buffer_add_listener(b->wb, &buffer_listener, b);
 			b->w = g.w; b->h = g.h;
 		}
@@ -854,9 +864,14 @@ static void color_from_hex(double out[3], const char *hex) {
 	for (int i = 0; i < 3; i++) out[i] = ((v >> (16 - 8 * i)) & 255) / 255.0;
 }
 static void settings_palette(void) {
+	static char pal_bg[32], pal_tabbar[32];
+	static int pal_strong = -1;
+	const char *bg = cfg_get("bg", "fbfbfb"), *tb = cfg_get("tabbar", "f5f5f5");
+	if (pal_strong == (int)acc.strong && !strcmp(pal_bg, bg) && !strcmp(pal_tabbar, tb)) return;
+	copy(pal_bg, sizeof(pal_bg), bg); copy(pal_tabbar, sizeof(pal_tabbar), tb); pal_strong = (int)acc.strong;
 	struct status_theme t; status_theme_defaults(&t);
-	status_theme_color(t.background, cfg_get("bg", "fbfbfb"));
-	status_theme_color(t.bar, cfg_get("tabbar", "f5f5f5"));
+	status_theme_color(t.background, bg);
+	status_theme_color(t.bar, tb);
 	status_theme_finish(&t, acc.strong);
 	color_from_hex(C_BG, t.background); color_from_hex(C_SIDE, t.panel);
 	color_from_hex(C_INK, t.ink); color_from_hex(C_MUTED, t.muted);
@@ -918,6 +933,20 @@ static double text(double x, double y, const char *s, double px, bool bold, cons
 	return text_ex(x, y, s, px, bold, false, color, maxw, false, NULL);
 }
 static double text_w(const char *s, double px, bool bold) {
+	if (!s || !*s) return 0;
+	struct tw_ent { char key[64]; double px, w; bool bold, valid; };
+	static struct tw_ent cache[128];
+	size_t n = strlen(s);
+	if (n < sizeof(cache[0].key)) {
+		uint32_t h = bold ? 2166136261u ^ 0x9e3779b9u : 2166136261u;
+		for (size_t i = 0; i < n; i++) h = (h ^ (unsigned char)s[i]) * 16777619u;
+		h ^= (uint32_t)lround(px * 16.0);
+		struct tw_ent *e = &cache[h & 127u];
+		if (e->valid && e->bold == bold && e->px == px && !strcmp(e->key, s)) return e->w;
+		double w; text_ex(0, 0, s, px, bold, false, NULL, 0, false, &w);
+		memcpy(e->key, s, n + 1); e->px = px; e->bold = bold; e->w = w; e->valid = true;
+		return w;
+	}
 	double w; text_ex(0, 0, s, px, bold, false, NULL, 0, false, &w); return w;
 }
 static void rect(double x, double y, double w, double h, const double c[3]) {
@@ -992,12 +1021,14 @@ static bool button_ex(const char *label, bool primary, bool danger, bool enabled
 	double w = fmin(ui.cw, tw + 28 * S), h = RH(), x, y;
 	place(w, h, &x, &y);
 	int id = add_hit(x, y, w, h, H_BUTTON);
-	const double *fg = !enabled ? C_LINE : danger ? C_BAD : C_INK;
-	if (primary && enabled) rect(x, y, w, h, danger ? C_BAD : C_INK);
-	else rect(x, y, w, h, C_SURFACE);
-	frame_rect(x, y, w, h, fg, 1.5);
-	text(x + 14 * S, y + (h - F() * 1.25) / 2, label, F(), primary, primary && enabled ? C_WHITE3 : fg, w - 28 * S);
-	focus_ring(x, y, w, h, id);
+	if (ui.frame_h <= 0 || (y + h + 4 >= 0 && y - 4 <= ui.frame_h)) {
+		const double *fg = !enabled ? C_LINE : danger ? C_BAD : C_INK;
+		if (primary && enabled) rect(x, y, w, h, danger ? C_BAD : C_INK);
+		else rect(x, y, w, h, C_SURFACE);
+		frame_rect(x, y, w, h, fg, 1.5);
+		text(x + 14 * S, y + (h - F() * 1.25) / 2, label, F(), primary, primary && enabled ? C_WHITE3 : fg, w - 28 * S);
+		focus_ring(x, y, w, h, id);
+	}
 	bool hit = enabled && ui.clicked == id;
 	if (hit) ui.clicked = -1;
 	return hit;
@@ -1009,9 +1040,11 @@ static bool toggle(const char *label, bool on, bool enabled) {
 	double w = fmin(ui.cw, s + 10 * S + tw + 6 * S), h = RH(), x, y;
 	place(w, h, &x, &y);
 	int id = add_hit(x, y, w, h, H_BUTTON);
-	cube(x, y + (h - s) / 2, s, on);
-	text(x + s + 10 * S, y + (h - F() * 1.25) / 2, label, F(), false, enabled ? C_INK : C_MUTED, w - s - 16 * S);
-	focus_ring(x, y, w, h, id);
+	if (ui.frame_h <= 0 || (y + h + 4 >= 0 && y - 4 <= ui.frame_h)) {
+		cube(x, y + (h - s) / 2, s, on);
+		text(x + s + 10 * S, y + (h - F() * 1.25) / 2, label, F(), false, enabled ? C_INK : C_MUTED, w - s - 16 * S);
+		focus_ring(x, y, w, h, id);
+	}
 	bool hit = enabled && ui.clicked == id;
 	if (hit) ui.clicked = -1;
 	return hit;
@@ -1020,7 +1053,6 @@ static bool toggle(const char *label, bool on, bool enabled) {
 static bool slider(const char *label, int *v, int lo, int hi, const char *unit, bool enabled) {
 	flow_newline();
 	double lw = 190 * S, x = ui.cx + lw, y = ui.cy, w = fmin(ui.cw - lw - 80 * S, 420 * S), h = RH();
-	text(ui.cx, y + (h - F() * 1.25) / 2, label, F(), false, C_MUTED, lw - 8);
 	int id = add_hit(x, y, w, h, H_SLIDER);
 	bool commit = false;
 	if (enabled && ui.active == id) {
@@ -1034,13 +1066,16 @@ static bool slider(const char *label, int *v, int lo, int hi, const char *unit, 
 	}
 	if (*v < lo) *v = lo;
 	if (*v > hi) *v = hi;
-	double t = hi > lo ? (double)(*v - lo) / (hi - lo) : 0;
-	rect(x, y + h / 2 - 1, w, 2, enabled ? C_INK : C_LINE);
-	double k = 16 * S, kx = x + t * w - k / 2;
-	rect(kx, y + (h - k) / 2, k, k, enabled ? C_INK : C_LINE);
-	char val[48]; snprintf(val, sizeof(val), "%d%s", *v, unit);
-	text(x + w + 14 * S, y + (h - F() * 1.25) / 2, val, F(), true, enabled ? C_INK : C_MUTED, 0);
-	focus_ring(x, y, w, h, id);
+	if (ui.frame_h <= 0 || (y + h + 4 >= 0 && y - 4 <= ui.frame_h)) {
+		text(ui.cx, y + (h - F() * 1.25) / 2, label, F(), false, C_MUTED, lw - 8);
+		double t = hi > lo ? (double)(*v - lo) / (hi - lo) : 0;
+		rect(x, y + h / 2 - 1, w, 2, enabled ? C_INK : C_LINE);
+		double k = 16 * S, kx = x + t * w - k / 2;
+		rect(kx, y + (h - k) / 2, k, k, enabled ? C_INK : C_LINE);
+		char val[48]; snprintf(val, sizeof(val), "%d%s", *v, unit);
+		text(x + w + 14 * S, y + (h - F() * 1.25) / 2, val, F(), true, enabled ? C_INK : C_MUTED, 0);
+		focus_ring(x, y, w, h, id);
+	}
 	ui.cy += h + 6 * S;
 	return commit;
 }
@@ -1048,20 +1083,22 @@ static bool slider(const char *label, int *v, int lo, int hi, const char *unit, 
 static int stepper(const char *label, const char *value) {
 	flow_newline();
 	double lw = 190 * S, h = RH(), b = h, x = ui.cx + lw, y = ui.cy;
-	double vw = fmax(text_w(value, F(), true) + 24 * S, 150 * S);
-	text(ui.cx, y + (h - F() * 1.25) / 2, label, F(), false, C_MUTED, lw - 8);
+	double tw = text_w(value, F(), true);
+	double vw = fmax(tw + 24 * S, 150 * S);
 	int r = 0;
 	int idl = add_hit(x, y, b, h, H_BUTTON);
-	frame_rect(x, y, b, h, C_INK, 1.5);
-	text(x + b / 2 - 5 * S, y + (h - F() * 1.25) / 2, "◀", F(), false, C_INK, 0);
-	focus_ring(x, y, b, h, idl);
-	frame_rect(x + b - 1.5, y, vw, h, C_INK, 1.5);
-	double tw = text_w(value, F(), true);
-	text(x + b + (vw - tw) / 2, y + (h - F() * 1.25) / 2, value, F(), true, C_INK, 0);
 	int idr = add_hit(x + b + vw - 3, y, b, h, H_BUTTON);
-	frame_rect(x + b + vw - 3, y, b, h, C_INK, 1.5);
-	text(x + b + vw - 3 + b / 2 - 5 * S, y + (h - F() * 1.25) / 2, "▶", F(), false, C_INK, 0);
-	focus_ring(x + b + vw - 3, y, b, h, idr);
+	if (ui.frame_h <= 0 || (y + h + 4 >= 0 && y - 4 <= ui.frame_h)) {
+		text(ui.cx, y + (h - F() * 1.25) / 2, label, F(), false, C_MUTED, lw - 8);
+		frame_rect(x, y, b, h, C_INK, 1.5);
+		text(x + b / 2 - 5 * S, y + (h - F() * 1.25) / 2, "◀", F(), false, C_INK, 0);
+		focus_ring(x, y, b, h, idl);
+		frame_rect(x + b - 1.5, y, vw, h, C_INK, 1.5);
+		text(x + b + (vw - tw) / 2, y + (h - F() * 1.25) / 2, value, F(), true, C_INK, 0);
+		frame_rect(x + b + vw - 3, y, b, h, C_INK, 1.5);
+		text(x + b + vw - 3 + b / 2 - 5 * S, y + (h - F() * 1.25) / 2, "▶", F(), false, C_INK, 0);
+		focus_ring(x + b + vw - 3, y, b, h, idr);
+	}
 	if (ui.clicked == idl) { r = -1; ui.clicked = -1; }
 	if (ui.clicked == idr) { r = 1; ui.clicked = -1; }
 	ui.cy += h + 6 * S;
@@ -1072,16 +1109,18 @@ static bool textfield(struct field *f, const char *placeholder, double w, bool p
 	double h = RH(), x, y;
 	place(w, h, &x, &y);
 	int id = add_hit(x, y, w, h, H_FIELD);
-	rect(x, y, w, h, C_SURFACE);
-	frame_rect(x, y, w, h, is_focused(id) ? C_INK : C_MUTED, is_focused(id) ? 2 : 1.2);
-	char shown[256];
-	if (password) { size_t n = strlen(f->buf); n = n > 64 ? 64 : n; for (size_t i = 0; i < n; i++) shown[i] = '*'; shown[n] = 0; }
-	else copy(shown, sizeof(shown), f->buf);
-	double ty = y + (h - F() * 1.25) / 2;
-	if (!shown[0] && !is_focused(id)) text(x + 10 * S, ty, placeholder, F(), false, C_MUTED, w - 20 * S);
-	else {
-		double tw; text_ex(x + 10 * S, ty, shown, F(), false, false, C_INK, w - 20 * S, false, &tw);
-		if (is_focused(id)) rect(x + 10 * S + fmin(tw, w - 22 * S) + 1, ty, 1.5, F() * 1.25, C_INK);
+	if (ui.frame_h <= 0 || (y + h + 4 >= 0 && y - 4 <= ui.frame_h)) {
+		rect(x, y, w, h, C_SURFACE);
+		frame_rect(x, y, w, h, is_focused(id) ? C_INK : C_MUTED, is_focused(id) ? 2 : 1.2);
+		char shown[256];
+		if (password) { size_t n = strlen(f->buf); n = n > 64 ? 64 : n; for (size_t i = 0; i < n; i++) shown[i] = '*'; shown[n] = 0; }
+		else copy(shown, sizeof(shown), f->buf);
+		double ty = y + (h - F() * 1.25) / 2;
+		if (!shown[0] && !is_focused(id)) text(x + 10 * S, ty, placeholder, F(), false, C_MUTED, w - 20 * S);
+		else {
+			double tw; text_ex(x + 10 * S, ty, shown, F(), false, false, C_INK, w - 20 * S, false, &tw);
+			if (is_focused(id)) rect(x + 10 * S + fmin(tw, w - 22 * S) + 1, ty, 1.5, F() * 1.25, C_INK);
+		}
 	}
 	if (is_focused(id)) { ui.edit = f; ui.edit_password = password; }
 	bool submit = ui.submit == id;
@@ -1093,15 +1132,17 @@ static bool list_row(const char *title, const char *detail, bool selected, const
 	flow_newline();
 	double h = 30 * S, x = ui.cx, y = ui.cy, w = ui.cw;
 	int id = add_hit(x, y, w, h, H_BUTTON);
-	if (selected) rect(x, y, w, h, C_INK);
-	else rect(x, y + h - 1, w, 1, C_LINE);
-	cube(x + 6 * S, y + (h - 12 * S) / 2, 12 * S, selected);
-	if (selected) frame_rect(x + 6 * S, y + (h - 12 * S) / 2, 12 * S, 12 * S, C_WHITE3, 1.5);
-	double dw = detail && *detail ? fmin(text_w(detail, 13 * S, false), w * .45) : 0;
-	text(x + 28 * S, y + (h - F() * 1.25) / 2, title, F(), selected, selected ? C_WHITE3 : C_INK, w - 40 * S - dw);
-	if (dw > 0) text(x + w - dw - 10 * S, y + (h - 13 * S * 1.25) / 2, detail, 13 * S, false,
-			 selected ? C_WHITE3 : detail_color ? detail_color : C_MUTED, dw);
-	focus_ring(x, y, w, h, id);
+	if (ui.frame_h <= 0 || (y + h + 4 >= 0 && y - 4 <= ui.frame_h)) {
+		if (selected) rect(x, y, w, h, C_INK);
+		else rect(x, y + h - 1, w, 1, C_LINE);
+		cube(x + 6 * S, y + (h - 12 * S) / 2, 12 * S, selected);
+		if (selected) frame_rect(x + 6 * S, y + (h - 12 * S) / 2, 12 * S, 12 * S, C_WHITE3, 1.5);
+		double dw = detail && *detail ? fmin(text_w(detail, 13 * S, false), w * .45) : 0;
+		text(x + 28 * S, y + (h - F() * 1.25) / 2, title, F(), selected, selected ? C_WHITE3 : C_INK, w - 40 * S - dw);
+		if (dw > 0) text(x + w - dw - 10 * S, y + (h - 13 * S * 1.25) / 2, detail, 13 * S, false,
+				 selected ? C_WHITE3 : detail_color ? detail_color : C_MUTED, dw);
+		focus_ring(x, y, w, h, id);
+	}
 	ui.cy += h;
 	bool hit = ui.clicked == id;
 	if (hit) ui.clicked = -1;
@@ -1620,6 +1661,49 @@ static void page_bus(void) {
 	}
 }
 
+struct pref_meta {
+	const char *key;
+	char *title, *desc, *fallback;
+	char config[64];
+	bool is_bool;
+};
+static struct pref_meta *pref_metas;
+static gsize pref_meta_count;
+
+static void pref_metas_free(void) {
+	if (!pref_metas) return;
+	for (gsize i = 0; i < pref_meta_count; i++) {
+		g_free(pref_metas[i].title);
+		g_free(pref_metas[i].desc);
+		g_free(pref_metas[i].fallback);
+	}
+	free(pref_metas);
+	pref_metas = NULL;
+	pref_meta_count = 0;
+}
+
+static void pref_metas_ensure(void) {
+	if (pref_metas) return;
+	gsize count = g_strv_length(wc_pref_keys);
+	qsort(wc_pref_keys, count, sizeof(char *), pref_compare);
+	pref_metas = calloc(count ? count : 1, sizeof(*pref_metas));
+	if (!pref_metas) return;
+	for (gsize i = 0; i < count; i++) {
+		GSettingsSchemaKey *sk = g_settings_schema_get_key(wc_schema, wc_pref_keys[i]);
+		GVariant *def = g_settings_schema_key_get_default_value(sk);
+		pref_metas[i].key = wc_pref_keys[i];
+		pref_metas[i].title = g_strdup(g_settings_schema_key_get_summary(sk));
+		pref_metas[i].desc = g_strdup(g_settings_schema_key_get_description(sk));
+		pref_metas[i].fallback = wc_pref_text(def);
+		pref_metas[i].is_bool = g_variant_is_of_type(def, G_VARIANT_TYPE_BOOLEAN);
+		copy(pref_metas[i].config, sizeof(pref_metas[i].config), wc_pref_keys[i]);
+		for (char *p = pref_metas[i].config; *p; p++) if (*p == '-') *p = '_';
+		g_variant_unref(def);
+		g_settings_schema_key_unref(sk);
+	}
+	pref_meta_count = count;
+}
+
 static void page_advanced(void) {
 	if (!wc_prefs_init()) { para("The Whitecube settings schema is missing. Reinstall the Whitecube bundle.", C_BAD); return; }
 	para("Whitecube preferences. Changes apply live in the updated desktop. Reset removes only the selected override and restores the inherited config or device default.", NULL);
@@ -1629,27 +1713,26 @@ static void page_advanced(void) {
 	}
 	if (toggle("Only my overrides", advanced.modified_only, true)) { advanced.modified_only = !advanced.modified_only; advanced.offset = 0; }
 	row_end();
-	static bool keys_sorted;
-	if (!keys_sorted) {
-		gsize count = g_strv_length(wc_pref_keys);
-		qsort(wc_pref_keys, count, sizeof(char *), pref_compare);
-		keys_sorted = true;
-	}
+	pref_metas_ensure();
 	int matches = 0;
-	for (char **key = wc_pref_keys; *key; key++) {
-		GSettingsSchemaKey *sk = g_settings_schema_get_key(wc_schema, *key);
-		const char *title = g_settings_schema_key_get_summary(sk), *description = g_settings_schema_key_get_description(sk);
-		GVariant *override = g_settings_get_user_value(wc_prefs, *key);
-		bool match = (!advanced.modified_only || override) && (!advanced.search.buf[0] ||
-			strcasestr(*key, advanced.search.buf) || strcasestr(title, advanced.search.buf) || strcasestr(description, advanced.search.buf));
+	const struct pref_meta *sel_meta = NULL;
+	for (gsize i = 0; i < pref_meta_count; i++) {
+		const struct pref_meta *pm = &pref_metas[i];
+		bool text_ok = !advanced.search.buf[0] ||
+			strcasestr(pm->key, advanced.search.buf) || strcasestr(pm->title, advanced.search.buf) || strcasestr(pm->desc, advanced.search.buf);
+		bool match = text_ok;
+		if (match && advanced.modified_only) {
+			GVariant *ov = g_settings_get_user_value(wc_prefs, pm->key);
+			match = ov != NULL;
+			if (ov) g_variant_unref(ov);
+		}
 		if (match && matches++ >= advanced.offset && matches <= advanced.offset + 6) {
-			if (list_row(title, *key, !strcmp(*key, advanced.selected), NULL)) {
-				copy(advanced.selected, sizeof(advanced.selected), *key);
+			if (list_row(pm->title, pm->key, !strcmp(pm->key, advanced.selected), NULL)) {
+				copy(advanced.selected, sizeof(advanced.selected), pm->key);
 				advanced.value.buf[0] = advanced.last_value[0] = 0;
 			}
 		}
-		if (override) g_variant_unref(override);
-		g_settings_schema_key_unref(sk);
+		if (!strcmp(pm->key, advanced.selected)) sel_meta = pm;
 	}
 	char total[80]; snprintf(total, sizeof(total), "%d preferences · showing %d–%d", matches,
 		matches ? advanced.offset + 1 : 0, matches < advanced.offset + 6 ? matches : advanced.offset + 6);
@@ -1657,30 +1740,24 @@ static void page_advanced(void) {
 	if (button_ex("Previous", false, false, advanced.offset > 0)) advanced.offset = advanced.offset < 6 ? 0 : advanced.offset - 6;
 	if (button_ex("Next", false, false, matches > advanced.offset + 6)) advanced.offset += 6;
 	row_end();
-	if (!advanced.selected[0]) { para("Select a preference to edit its value or reset it.", NULL); return; }
-	GSettingsSchemaKey *sk = g_settings_schema_get_key(wc_schema, advanced.selected);
-	char config[64]; copy(config, sizeof(config), advanced.selected);
-	for (char *p = config; *p; p++) if (*p == '-') *p = '_';
-	GVariant *def = g_settings_schema_key_get_default_value(sk);
-	char *fallback = wc_pref_text(def);
-	const char *effective = cfg_get(config, fallback);
+	if (!advanced.selected[0] || !sel_meta) { para("Select a preference to edit its value or reset it.", NULL); return; }
+	const char *effective = cfg_get(sel_meta->config, sel_meta->fallback);
 	/* Follow external edits only while the field has no unsaved draft. */
 	if (!strcmp(advanced.value.buf, advanced.last_value)) copy(advanced.value.buf, sizeof(advanced.value.buf), effective);
 	copy(advanced.last_value, sizeof(advanced.last_value), effective);
-	heading(g_settings_schema_key_get_summary(sk));
-	para(g_settings_schema_key_get_description(sk), NULL);
+	heading(sel_meta->title);
+	para(sel_meta->desc, NULL);
 	kv("Storage", "/org/whitecube/desktop/", NULL);
 	kv("Key", advanced.selected, NULL);
-	kv("Source", pref_origin(config), NULL);
+	kv("Source", pref_origin(sel_meta->config), NULL);
 	kv("Current value", effective[0] ? effective : "(empty)", NULL);
 	bool writable = g_settings_is_writable(wc_prefs, advanced.selected) && !any_action_running();
-	bool is_bool = g_variant_is_of_type(def, G_VARIANT_TYPE_BOOLEAN);
-	if (is_bool) {
-		if (toggle("Enabled", !strcmp(effective, "1"), writable)) cfg_set(config, !strcmp(effective, "1") ? "0" : "1");
+	if (sel_meta->is_bool) {
+		if (toggle("Enabled", !strcmp(effective, "1"), writable)) cfg_set(sel_meta->config, !strcmp(effective, "1") ? "0" : "1");
 	} else {
 		bool submit = textfield(&advanced.value, "Value", ui.cw, false); row_end();
 		if ((button_ex("Save value", true, false, writable && strcmp(advanced.value.buf, effective)) || submit) && writable)
-			cfg_set(config, advanced.value.buf);
+			cfg_set(sel_meta->config, advanced.value.buf);
 	}
 	GVariant *override = g_settings_get_user_value(wc_prefs, advanced.selected);
 	if (button_ex("Use inherited value", false, false, writable && override != NULL)) {
@@ -1690,7 +1767,6 @@ static void page_advanced(void) {
 	row_end();
 	if (!g_settings_is_writable(wc_prefs, advanced.selected)) para("This preference is locked by the administrator.", C_WARN);
 	if (override) g_variant_unref(override);
-	g_variant_unref(def); g_free(fallback); g_settings_schema_key_unref(sk);
 }
 
 static void page_sound(void) {
@@ -2221,17 +2297,17 @@ static void redraw(void) {
 			g.opaque_w = g.w; g.opaque_h = g.h;
 		}
 	}
-	cairo_surface_t *cs = cairo_image_surface_create_for_data(b->data, CAIRO_FORMAT_RGB24, g.w, g.h, g.w * 4);
-	cairo_t *cr = cairo_create(cs);
-	if (cairo_surface_status(cs) != CAIRO_STATUS_SUCCESS || cairo_status(cr) != CAIRO_STATUS_SUCCESS) {
-		cairo_destroy(cr); cairo_surface_destroy(cs);
+	cairo_t *cr = cairo_create(b->cs);
+	if (cairo_status(cr) != CAIRO_STATUS_SUCCESS) {
+		cairo_destroy(cr);
 		return;
 	}
 	g.dirty = false;
 	draw(cr, g.w, g.h);
 	// A click consumed by a widget changes state drawn earlier in this frame: draw once more.
 	if (g.dirty) { g.dirty = false; draw(cr, g.w, g.h); }
-	cairo_destroy(cr); cairo_surface_destroy(cs);
+	cairo_destroy(cr);
+	cairo_surface_flush(b->cs);
 	wl_surface_attach(g.surface, b->wb, 0, 0);
 	wl_surface_damage_buffer(g.surface, 0, 0, g.w, g.h);
 	wl_surface_commit(g.surface);
@@ -2529,7 +2605,9 @@ static void cleanup_settings(void) {
 		tables[i].data = NULL; tables[i].rows = NULL; tables[i].n = 0;
 	}
 	fonts_free();
+	pref_metas_free();
 	for (int i = 0; i < 2; i++) {
+		if (g.bufs[i].cs) cairo_surface_destroy(g.bufs[i].cs);
 		if (g.bufs[i].wb) wl_buffer_destroy(g.bufs[i].wb);
 		if (g.bufs[i].data) munmap(g.bufs[i].data, (size_t)g.bufs[i].w * g.bufs[i].h * 4);
 		memset(&g.bufs[i], 0, sizeof(g.bufs[i]));
@@ -2619,9 +2697,11 @@ static int render_png(int page, const char *path, int W, int H) {
 		return 1;
 	}
 	g.h = H;
+	g.dirty = false;
 	draw(cr, W, H); // first pass loads anything the page asks for (variants, ...)
+	bool spawned_jobs = any_job();
 	while (any_job() && now_s() < deadline) pump_jobs(200);
-	draw(cr, W, H);
+	if (spawned_jobs || g.dirty) { g.dirty = false; draw(cr, W, H); }
 	cairo_status_t cr_status = cairo_status(cr);
 	cairo_destroy(cr);
 	cairo_status_t s = cr_status == CAIRO_STATUS_SUCCESS ? cairo_surface_write_to_png(cs, path) : cr_status;
@@ -2703,7 +2783,8 @@ int main(int argc, char **argv) {
 	tick_fd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
 	if (g.repeat_fd < 0 || tick_fd < 0) { fprintf(stderr, "cube-settings: failed to create timers\n"); goto cleanup; }
 	sigset_t sigmask;
-	sigemptyset(&sigmask); sigaddset(&sigmask, SIGTERM); sigaddset(&sigmask, SIGINT); sigaddset(&sigmask, SIGHUP);
+	sigemptyset(&sigmask); sigaddset(&sigmask, SIGTERM); sigaddset(&sigmask, SIGINT);
+	sigaddset(&sigmask, SIGHUP); sigaddset(&sigmask, SIGCHLD);
 	if (sigprocmask(SIG_BLOCK, &sigmask, NULL) == 0)
 		sfd = signalfd(-1, &sigmask, SFD_NONBLOCK | SFD_CLOEXEC);
 	struct itimerspec tick = { {2, 0}, {2, 0} };
@@ -2726,7 +2807,7 @@ int main(int argc, char **argv) {
 			if (!jobs[i].used) continue;
 			if (jobs[i].out >= 0) { fds[n] = (struct pollfd){jobs[i].out, POLLIN, 0}; owner[n++] = &jobs[i]; }
 			if (jobs[i].err >= 0) { fds[n] = (struct pollfd){jobs[i].err, POLLIN, 0}; owner[n++] = &jobs[i]; }
-			if (jobs[i].out < 0 && jobs[i].err < 0 && !jobs[i].reaped) poll_ms = 10;
+			if (jobs[i].out < 0 && jobs[i].err < 0 && !jobs[i].reaped) poll_ms = sfd >= 0 ? 500 : 10;
 		}
 		if (poll(fds, n, poll_ms) < 0 && errno != EINTR) { wl_display_cancel_read(g.display); break; }
 		if (fds[0].revents & POLLIN) wl_display_read_events(g.display);
@@ -2743,8 +2824,9 @@ int main(int argc, char **argv) {
 			for (uint64_t i = 0; i < ticks && i < 8; i++) handle_key(g.repeat_key);
 		if (sig_idx >= 0 && (fds[sig_idx].revents & POLLIN)) {
 			struct signalfd_siginfo si;
-			while (read(sfd, &si, sizeof(si)) > 0) {}
-			g.closed = true;
+			while (read(sfd, &si, sizeof(si)) == sizeof(si)) {
+				if (si.ssi_signo != SIGCHLD) g.closed = true;
+			}
 		}
 		for (int i = poll_start; i < n; i++) if (fds[i].revents && owner[i] && owner[i]->used) job_read(owner[i]);
 		for (int i = 0; i < MAXJOBS; i++) if (jobs[i].used) job_read(&jobs[i]);

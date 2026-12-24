@@ -72,10 +72,33 @@ static size_t align_of(char t)
 }
 
 /* ---------------- validators ---------------- */
+#define SIG_BASIC  1u
+#define SIG_SINGLE 2u
+static const uint8_t SIG_CLASS[256] = {
+    ['y'] = SIG_BASIC | SIG_SINGLE, ['b'] = SIG_BASIC | SIG_SINGLE,
+    ['n'] = SIG_BASIC | SIG_SINGLE, ['q'] = SIG_BASIC | SIG_SINGLE,
+    ['i'] = SIG_BASIC | SIG_SINGLE, ['u'] = SIG_BASIC | SIG_SINGLE,
+    ['x'] = SIG_BASIC | SIG_SINGLE, ['t'] = SIG_BASIC | SIG_SINGLE,
+    ['d'] = SIG_BASIC | SIG_SINGLE, ['s'] = SIG_BASIC | SIG_SINGLE,
+    ['o'] = SIG_BASIC | SIG_SINGLE, ['g'] = SIG_BASIC | SIG_SINGLE,
+    ['h'] = SIG_BASIC | SIG_SINGLE, ['v'] = SIG_SINGLE,
+};
+
 bool wc_valid_utf8(const char *s, size_t n)
 {
     const unsigned char *p = (const unsigned char *)s;
-    for (size_t i = 0; i < n; ) {
+    size_t i = 0;
+    while (i + 8 <= n) {
+        uint64_t v;
+        memcpy(&v, p + i, 8);
+        if (((v & 0x8080808080808080ULL) |
+             ((v - 0x0101010101010101ULL) & ~v & 0x8080808080808080ULL)) == 0) {
+            i += 8;
+            continue;
+        }
+        break;
+    }
+    for (; i < n; ) {
         unsigned c = p[i];
         if (c == 0) return false;                 /* no embedded NUL */
         if (c < 0x80) { i++; continue; }
@@ -126,7 +149,7 @@ static size_t type_span(const char *s, size_t n)
         return 0;
     }
     default:
-        return strchr("ybnqiuxtdsogvh", s[0]) && s[0] ? 1 : 0;
+        return (SIG_CLASS[(unsigned char)s[0]] & SIG_SINGLE) ? 1 : 0;
     }
 }
 
@@ -145,7 +168,7 @@ static size_t sig_one(const char *s, size_t n, int depth, bool in_array)
         while (i < n && s[i] != close) {
             size_t k = sig_one(s + i, n - i, depth + 1, false);
             if (!k) return 0;
-            if (c == '{' && cnt == 0 && !strchr("ybnqiuxtdsogh", s[i])) return 0;
+            if (c == '{' && cnt == 0 && !(SIG_CLASS[(unsigned char)s[i]] & SIG_BASIC)) return 0;
             i += k; cnt++;
         }
         if (i >= n || s[i] != close) return 0;
@@ -153,7 +176,7 @@ static size_t sig_one(const char *s, size_t n, int depth, bool in_array)
         if (c == '(' && cnt == 0) return 0;
         return i + 1;
     }
-    return (strchr("ybnqiuxtdsogvh", c) && c) ? 1 : 0;
+    return (SIG_CLASS[(unsigned char)c] & SIG_SINGLE) ? 1 : 0;
 }
 
 bool wc_valid_signature(const char *s, size_t n)
@@ -454,7 +477,7 @@ WireResult wire_parse(const uint8_t *p, size_t len, Msg *m, size_t *need)
     case 4: if (!m->path || !m->iface || !m->member) return WIRE_BAD; break;
     default: return WIRE_BAD;
     }
-    if (m->path && !wc_valid_path_n(m->path, strlen(m->path))) return WIRE_BAD;
+    /* path (type 'o') and sig (type 'g') were already validated by skip_val(). */
     if (m->iface && !wc_valid_interface(m->iface)) return WIRE_BAD;
     if (m->member && !wc_valid_member(m->member)) return WIRE_BAD;
     if (m->error_name && !wc_valid_interface(m->error_name)) return WIRE_BAD;
@@ -466,7 +489,6 @@ WireResult wire_parse(const uint8_t *p, size_t len, Msg *m, size_t *need)
     size_t bend = body_off + bl;
     if (m->sig && *m->sig) {
         size_t sl = strlen(m->sig), i = 0, o = body_off;
-        if (!wc_valid_signature(m->sig, sl)) return WIRE_BAD;
         while (i < sl) {
             size_t k = type_span(m->sig + i, sl - i);
             if (!k) return WIRE_BAD;
@@ -486,43 +508,56 @@ WireResult wire_parse(const uint8_t *p, size_t len, Msg *m, size_t *need)
  * field 7 is dropped and re-appended with the broker-assigned unique name.
  * Each span is re-aligned to 8 in the destination, so padding stays legal.
  */
-bool wire_rebuild_scratch(const uint8_t *src, const Msg *m, const char *sender, Buf *out, Buf *f)
+bool wire_rebuild_header(const uint8_t *src, const Msg *m, const char *sender, Buf *out)
 {
-    f->len = 0; f->err = false;
+    out->len = 0; out->err = false;
     size_t slen = strlen(sender);
-    const uint8_t z = 0;
+    if (!buf_reserve(out, 16 + m->fields_len + slen + 24)) return false;
+    out->len = 16;
 
     for (size_t i = 0; i < m->nf; i++) {
         if (m->f[i].code == 7) continue;
-        buf_pad(f, 8);
-        buf_put(f, src + m->f[i].start, m->f[i].end - m->f[i].start);
+        buf_pad(out, 8);
+        buf_put(out, src + m->f[i].start, m->f[i].end - m->f[i].start);
     }
-    buf_pad(f, 8);
-    uint8_t head[4] = { 7, 1, 's', 0 };
-    buf_put(f, head, 4);
-    buf_pad(f, 4);
-    uint8_t lb[4]; wr32(lb, (uint32_t)slen, m->be);
-    buf_put(f, lb, 4);
-    buf_put(f, sender, slen);
-    buf_put(f, &z, 1);
+    buf_pad(out, 8);
+    uint8_t head[8] = { 7, 1, 's', 0, 0, 0, 0, 0 };
+    wr32(head + 4, (uint32_t)slen, m->be);
+    buf_put(out, head, 8);
+    buf_put(out, sender, slen);
+    const uint8_t z = 0;
+    buf_put(out, &z, 1);
+    if (out->err) return false;
 
-    bool ok = !f->err;
-    if (ok) {
-        size_t body_off = AL(16 + f->len, 8);
-        ok = body_off <= WC_MAX_MESSAGE && m->body_len <= WC_MAX_MESSAGE - body_off &&
-             buf_reserve(out, body_off + m->body_len);
-        if (ok) {
-            uint8_t *h = out->p + out->len;
-            memset(h, 0, body_off);
-            h[0] = m->be ? 'B' : 'l'; h[1] = m->type; h[2] = m->flags; h[3] = 1;
-            wr32(h + 4, m->body_len, m->be);
-            wr32(h + 8, m->serial, m->be);
-            wr32(h + 12, (uint32_t)f->len, m->be);
-            if (f->len) memcpy(h + 16, f->p, f->len);
-            if (m->body_len) memcpy(h + body_off, src + m->body_off, m->body_len);
-            out->len += body_off + m->body_len;
-        }
+    size_t fields_len = out->len - 16;
+    buf_pad(out, 8);
+    if (out->err) return false;
+
+    size_t body_off = out->len;
+    if (body_off > WC_MAX_MESSAGE || m->body_len > WC_MAX_MESSAGE - body_off)
+        return false;
+
+    uint8_t *h = out->p;
+    h[0] = m->be ? 'B' : 'l'; h[1] = m->type; h[2] = m->flags; h[3] = 1;
+    wr32(h + 4, m->body_len, m->be);
+    wr32(h + 8, m->serial, m->be);
+    wr32(h + 12, (uint32_t)fields_len, m->be);
+    return true;
+}
+
+bool wire_rebuild_scratch(const uint8_t *src, const Msg *m, const char *sender, Buf *out, Buf *f)
+{
+    (void)f;
+    if (out->len == 0) {
+        if (!wire_rebuild_header(src, m, sender, out)) return false;
+        if (m->body_len && !buf_put(out, src + m->body_off, m->body_len)) return false;
+        return true;
     }
+    Buf tmp; memset(&tmp, 0, sizeof tmp);
+    bool ok = wire_rebuild_header(src, m, sender, &tmp) &&
+              buf_put(out, tmp.p, tmp.len) &&
+              (!m->body_len || buf_put(out, src + m->body_off, m->body_len));
+    buf_free(&tmp);
     return ok;
 }
 

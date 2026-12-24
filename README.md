@@ -79,7 +79,7 @@ Optional pipeline checks use `TRAINING_PYTHON=/absolute/path/to/python ./BUILD.s
 ## Package
 
     bash packaging/build-deb.sh            # -> packaging/out/whitecube-desktop_<version>_amd64.deb
-    sudo apt install ./packaging/out/whitecube-desktop_0.16.0_amd64.deb
+    sudo apt install ./packaging/out/whitecube-desktop_0.16.1_amd64.deb
 
 Files land in `/usr/bin` (the compositor is `whitecube-compositor`, because the separate `whitecube` image
 tool owns `/usr/bin/whitecube`), `/usr/libexec/whitecube`, `/usr/share/whitecube`, `/usr/lib/whitecube`
@@ -97,6 +97,21 @@ Since version 0.8.1, Whitecube coexists with the standalone `chrootables` and `c
 packages. The bundled browser uses `whitecube-browser`; the bundled workspace
 desktop is `cube-chrootables` and its CLI is `whitecube-chrootable-manager`. Their existing standalone commands and
 launchers remain owned by their original packages. See [the packaging fix](docs/RELEASE-0.8.1.md).
+
+## Improvements in 0.16.1
+
+Deep follow-up performance optimization pass across the native desktop stack and workspace web frontend: `cube-ca`
+(baseline amd64 SSE2 compositing/gas upsampling, trig/glow LUTs, integer planet inner loops, bounding-box compositing —
+2.61× faster across all 13 Cosmos zoom levels and up to 4.41× faster during crossfades), `whitecube-compositor`
+(O(1) focused-window click fast path, debounced layout persistence, fixed tab-overflow label cache, diffed XKB/pointer
+reloads), `cube-status` (per-slot overlay backdrop caching with partial Wayland damage, pre-scaled icon caches, hash-table
+desktop catalog deduplication, throttled battery sysfs reads), `cube-settings` & `cube-settings-helper` (persistent SHM
+Cairo surfaces, width/palette/GSettings caches, off-screen widget culling, event-driven `SIGCHLD` reaping, batched
+`systemctl` service queries — 8.33× faster — and pruned `os.scandir` timezone walks), `whitecube-bus` & `whitecube-portal`
+(O(1) connection/name hash tables, header-only re-marshalling with zero-copy `sendmsg` for large payloads, SWAR UTF-8
+validation, zero-idle-wakeup `epoll_pwait`, zero-copy portal receive — 1.13×–1.75× higher throughput), `cube-audio`
+(reused mixer handle and direct resampling), and `workspace/web/{ca,wallpaper}.js` (3.88×–5.21× faster cellular
+automata and zero-allocation 3D painter's order). See [the release notes](docs/RELEASE-0.16.1.md).
 
 ## Improvements in 0.16.0
 
@@ -265,8 +280,8 @@ Download the Debian amd64 binary package and its checksum from
 Verify the downloaded artifact before installing:
 
 ```sh
-sha256sum --check whitecube-desktop_0.16.0_amd64.deb.sha256
-sudo apt install ./whitecube-desktop_0.16.0_amd64.deb
+sha256sum --check whitecube-desktop_0.16.1_amd64.deb.sha256
+sudo apt install ./whitecube-desktop_0.16.1_amd64.deb
 ```
 
 Log out and back in after upgrading to load the new native desktop programs.

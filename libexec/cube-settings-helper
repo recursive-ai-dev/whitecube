@@ -326,11 +326,35 @@ def updates():
 
 
 def timezones():
-    for path in sorted(ZONEINFO.rglob("*")):
-        rel = path.relative_to(ZONEINFO).as_posix()
-        if path.is_file() and re.fullmatch(r"[A-Z][A-Za-z_+-]*(/[A-Za-z0-9_+-]+){1,2}", rel) and \
-                not rel.startswith(("posix/", "right/", "Etc/", "SystemV/")):
-            emit("zone", rel)
+    skip = {"posix", "right", "Etc", "SystemV"}
+    pattern = re.compile(r"[A-Z][A-Za-z_+-]*(/[A-Za-z0-9_+-]+){1,2}")
+    zones = []
+
+    def walk(base, prefix, depth):
+        try:
+            entries = os.scandir(base)
+        except OSError:
+            return
+        with entries:
+            for entry in entries:
+                name = entry.name
+                if depth == 0:
+                    if name in skip or not ("A" <= name[0] <= "Z"):
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        walk(entry.path, name, 1)
+                else:
+                    rel = f"{prefix}/{name}"
+                    if entry.is_file(follow_symlinks=True):
+                        if pattern.fullmatch(rel):
+                            zones.append(rel)
+                    elif depth < 2 and entry.is_dir(follow_symlinks=False):
+                        walk(entry.path, rel, depth + 1)
+
+    walk(str(ZONEINFO), "", 0)
+    zones.sort(key=lambda rel: tuple(rel.split("/")))
+    for rel in zones:
+        emit("zone", rel)
     emit("zone", "UTC")
 
 
@@ -382,12 +406,23 @@ def toggle_mute():
 
 def services():
     require_root()
-    for unit, desc in list(SERVICES.items()) + list(PROTECTED.items()):
+    entries = list(SERVICES.items()) + list(PROTECTED.items())
+    units = [unit for unit, _ in entries]
+    enabled = run("/usr/bin/systemctl", "is-enabled", *units).stdout.splitlines()
+    active = run("/usr/bin/systemctl", "is-active", *units).stdout.splitlines()
+    if len(enabled) == len(units) and len(active) == len(units):
+        for (unit, desc), state, running in zip(entries, enabled, active):
+            state = state.strip()
+            if state in ("", "not-found") or "No such file" in state:
+                continue
+            emit("service", unit, desc, state, running.strip(), "protected" if unit in PROTECTED else "")
+        return
+    for unit, desc in entries:
         state = run("/usr/bin/systemctl", "is-enabled", unit).stdout.strip()
         if state in ("", "not-found") or "No such file" in state:
             continue
-        active = run("/usr/bin/systemctl", "is-active", unit).stdout.strip()
-        emit("service", unit, desc, state, active, "protected" if unit in PROTECTED else "")
+        running = run("/usr/bin/systemctl", "is-active", unit).stdout.strip()
+        emit("service", unit, desc, state, running, "protected" if unit in PROTECTED else "")
 
 
 def firewall():

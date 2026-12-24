@@ -22,6 +22,8 @@
 
 #define DRIVER "org.freedesktop.DBus"
 #define DPATH  "/org/freedesktop/DBus"
+#define CONN_HT_SIZE 512u
+#define NAME_HT_SIZE 2048u
 
 typedef struct OutMsg {
     struct OutMsg *next;
@@ -38,6 +40,7 @@ typedef struct {
 
 typedef struct {
     char *raw; int refs;
+    uint8_t type_code;
     char *type, *sender, *dest, *iface, *member, *path, *path_ns, *arg0ns;
     ArgRule args[WC_MAX_RULE_ARGS];
     int n_args;
@@ -69,15 +72,19 @@ struct Bus {
     uid_t uid; pid_t pid;
     Conn *conns; int n_conns, n_monitors;
     Name names[WC_MAX_NAMES]; int n_names;
+    Conn *conn_ht[CONN_HT_SIZE];
+    int name_ht[NAME_HT_SIZE];
     uint32_t next_id, next_serial;
     char guid[33], machine[33];
     bool destroying;
-    Buf tx_buf, fld_buf;
+    Buf tx_buf, drv_fields, drv_msg, drv_sig_body;
 };
 
 /* ---------------- forward declarations ---------------- */
 static void conn_shutdown(Conn *c);
 static void conn_flush(Conn *c);
+static bool conn_queue_iov(Conn *c, const uint8_t *hdr, size_t hlen,
+                           const uint8_t *body, size_t blen, const int *fds, int nfds);
 static bool conn_queue(Conn *c, const uint8_t *p, size_t len, const int *fds, int nfds);
 static void drv_error(Bus *b, Conn *c, const Msg *call, const char *name, const char *text);
 static void drv_reply(Bus *b, Conn *c, const Msg *call, const char *sig, Buf *body);
@@ -86,6 +93,115 @@ static void deliver(Bus *b, Conn *from, const char *sender, Msg *m, const uint8_
                     int *fds, int nfds);
 static Conn *resolve(Bus *b, const char *name);
 static void name_owner_changed(Bus *b, const char *name, const char *old, const char *neu);
+
+/* ---------------- O(1) connection & name hash tables ---------------- */
+static inline uint32_t conn_ht_slot(uint32_t id)
+{
+    return (id * 2654435761u) & (CONN_HT_SIZE - 1u);
+}
+
+static void conn_ht_put(Bus *b, Conn *c)
+{
+    uint32_t s = conn_ht_slot(c->id);
+    while (b->conn_ht[s]) s = (s + 1u) & (CONN_HT_SIZE - 1u);
+    b->conn_ht[s] = c;
+}
+
+static Conn *conn_ht_get(Bus *b, uint32_t id)
+{
+    uint32_t s = conn_ht_slot(id);
+    while (b->conn_ht[s]) {
+        if (b->conn_ht[s]->id == id) return b->conn_ht[s];
+        s = (s + 1u) & (CONN_HT_SIZE - 1u);
+    }
+    return NULL;
+}
+
+static void conn_ht_del(Bus *b, Conn *c)
+{
+    uint32_t mask = CONN_HT_SIZE - 1u;
+    uint32_t s = conn_ht_slot(c->id);
+    while (b->conn_ht[s]) {
+        if (b->conn_ht[s] == c) {
+            uint32_t hole = s;
+            s = (s + 1u) & mask;
+            while (b->conn_ht[s]) {
+                uint32_t home = conn_ht_slot(b->conn_ht[s]->id);
+                if (((s - home) & mask) >= ((s - hole) & mask)) {
+                    b->conn_ht[hole] = b->conn_ht[s];
+                    hole = s;
+                }
+                s = (s + 1u) & mask;
+            }
+            b->conn_ht[hole] = NULL;
+            return;
+        }
+        s = (s + 1u) & mask;
+    }
+}
+
+static inline uint32_t name_hash(const char *s)
+{
+    uint32_t h = 2166136261u;
+    for (const unsigned char *p = (const unsigned char *)s; *p; p++)
+        h = (h ^ *p) * 16777619u;
+    return h;
+}
+
+static void name_ht_put(Bus *b, const char *name, int idx)
+{
+    uint32_t mask = NAME_HT_SIZE - 1u;
+    uint32_t s = name_hash(name) & mask;
+    while (b->name_ht[s] >= 0) s = (s + 1u) & mask;
+    b->name_ht[s] = idx;
+}
+
+static void name_ht_set_idx(Bus *b, const char *name, int old_idx, int new_idx)
+{
+    uint32_t mask = NAME_HT_SIZE - 1u;
+    uint32_t s = name_hash(name) & mask;
+    while (b->name_ht[s] >= 0) {
+        if (b->name_ht[s] == old_idx) {
+            b->name_ht[s] = new_idx;
+            return;
+        }
+        s = (s + 1u) & mask;
+    }
+}
+
+static void name_ht_del(Bus *b, const char *name)
+{
+    uint32_t mask = NAME_HT_SIZE - 1u;
+    uint32_t s = name_hash(name) & mask;
+    while (b->name_ht[s] >= 0) {
+        if (strcmp(b->names[b->name_ht[s]].name, name) == 0) {
+            uint32_t hole = s;
+            s = (s + 1u) & mask;
+            while (b->name_ht[s] >= 0) {
+                uint32_t home = name_hash(b->names[b->name_ht[s]].name) & mask;
+                if (((s - home) & mask) >= ((s - hole) & mask)) {
+                    b->name_ht[hole] = b->name_ht[s];
+                    hole = s;
+                }
+                s = (s + 1u) & mask;
+            }
+            b->name_ht[hole] = -1;
+            return;
+        }
+        s = (s + 1u) & mask;
+    }
+}
+
+static void name_remove_at(Bus *b, int idx)
+{
+    name_ht_del(b, b->names[idx].name);
+    free(b->names[idx].name);
+    int last = --b->n_names;
+    if (idx < last) {
+        b->names[idx] = b->names[last];
+        name_ht_set_idx(b, b->names[idx].name, last, idx);
+    }
+}
 
 /* ---------------- audit ---------------- */
 static const char *tname(uint8_t t)
@@ -158,12 +274,14 @@ static void conn_free(Bus *b, Conn *c)
     for (int i = 0; i < b->n_names; i++) {
         if (b->names[i].owner == c) {
             name_owner_changed(b, b->names[i].name, c->uniq, "");
-            free(b->names[i].name);
-            b->names[i] = b->names[--b->n_names];
+            name_remove_at(b, i);
             i--;
         }
     }
-    if (c->registered) name_owner_changed(b, c->uniq, c->uniq, "");
+    if (c->registered) {
+        conn_ht_del(b, c);
+        name_owner_changed(b, c->uniq, c->uniq, "");
+    }
     if (c->monitor && b->n_monitors > 0) b->n_monitors--;
 
     OutMsg *o = c->out_head;
@@ -187,30 +305,48 @@ static void bus_reap(Bus *b)
 }
 
 /* ---------------- output ---------------- */
-static bool conn_queue(Conn *c, const uint8_t *p, size_t len, const int *fds, int nfds)
+static bool conn_queue_iov(Conn *c, const uint8_t *hdr, size_t hlen,
+                           const uint8_t *body, size_t blen, const int *fds, int nfds)
 {
     if (c->closing) return false;
-    if (c->out_bytes + len > WC_OUT_CAP) {
+    size_t total = hlen + blen;
+    if (c->out_bytes + total > WC_OUT_CAP) {
         audit_note(c->bus, "slow consumer %s disconnected (queue %zu B)", c->uniq, c->out_bytes);
         conn_shutdown(c);
         return false;
     }
-    /* Fast path: empty output queue — write directly with zero allocations or fd dups. */
+    /* Fast path: empty output queue — write directly with zero allocations or body copy. */
     size_t sent = 0;
     bool fds_sent = false;
     if (!c->out_head) {
         for (;;) {
             ssize_t n;
-            if (nfds == 0) {
-                n = sendto(c->fd, p + sent, len - sent, MSG_NOSIGNAL, NULL, 0);
+            if (nfds == 0 && (blen == 0 || sent >= hlen)) {
+                const uint8_t *src = sent < hlen ? hdr + sent : body + (sent - hlen);
+                n = sendto(c->fd, src, total - sent, MSG_NOSIGNAL, NULL, 0);
             } else {
                 union { char buf[CMSG_SPACE(sizeof(int) * WC_MAX_FDS_MSG)]; struct cmsghdr align; } ctl;
-                struct iovec iov = { .iov_base = (void *)(p + sent), .iov_len = len - sent };
+                struct iovec iov[2];
+                size_t niov = 0;
+                if (sent < hlen) {
+                    iov[niov].iov_base = (void *)(hdr + sent);
+                    iov[niov].iov_len = hlen - sent;
+                    niov++;
+                    if (blen > 0) {
+                        iov[niov].iov_base = (void *)body;
+                        iov[niov].iov_len = blen;
+                        niov++;
+                    }
+                } else {
+                    iov[niov].iov_base = (void *)(body + (sent - hlen));
+                    iov[niov].iov_len = total - sent;
+                    niov++;
+                }
                 struct msghdr mh;
                 memset(&mh, 0, sizeof mh);
-                mh.msg_iov = &iov;
-                mh.msg_iovlen = 1;
-                if (!fds_sent) {
+                mh.msg_iov = iov;
+                mh.msg_iovlen = niov;
+                if (nfds > 0 && !fds_sent) {
                     memset(ctl.buf, 0, sizeof ctl.buf);
                     mh.msg_control = ctl.buf;
                     mh.msg_controllen = CMSG_SPACE(sizeof(int) * (size_t)nfds);
@@ -225,7 +361,7 @@ static bool conn_queue(Conn *c, const uint8_t *p, size_t len, const int *fds, in
             if (n > 0) {
                 if (nfds > 0) fds_sent = true;
                 sent += (size_t)n;
-                if (sent == len) return true;
+                if (sent == total) return true;
                 continue;
             }
             if (n < 0 && errno == EINTR) continue;
@@ -234,12 +370,18 @@ static bool conn_queue(Conn *c, const uint8_t *p, size_t len, const int *fds, in
             return false;
         }
     }
-    size_t rem = len - sent;
+    size_t rem = total - sent;
     OutMsg *o = calloc(1, sizeof *o);
     if (!o) return false;
     o->p = malloc(rem);
     if (!o->p) { free(o); return false; }
-    memcpy(o->p, p + sent, rem);
+    if (sent < hlen) {
+        size_t hrem = hlen - sent;
+        memcpy(o->p, hdr + sent, hrem);
+        if (blen > 0) memcpy(o->p + hrem, body, blen);
+    } else if (rem > 0) {
+        memcpy(o->p, body + (sent - hlen), rem);
+    }
     o->len = rem;
     o->fds_sent = fds_sent;
     if (!fds_sent) {
@@ -255,6 +397,11 @@ static bool conn_queue(Conn *c, const uint8_t *p, size_t len, const int *fds, in
     if (sent == 0 && c->out_head == o && c->out_head != NULL) conn_arm(c);
     else conn_flush(c);
     return true;
+}
+
+static bool conn_queue(Conn *c, const uint8_t *p, size_t len, const int *fds, int nfds)
+{
+    return conn_queue_iov(c, p, len, NULL, 0, fds, nfds);
 }
 
 static void conn_flush(Conn *c)
@@ -428,8 +575,13 @@ static void auth_process(Bus *b, Conn *c)
 /* ---------------- names ---------------- */
 static int name_idx(Bus *b, const char *name)
 {
-    for (int i = 0; i < b->n_names; i++)
-        if (strcmp(b->names[i].name, name) == 0) return i;
+    uint32_t mask = NAME_HT_SIZE - 1u;
+    uint32_t s = name_hash(name) & mask;
+    while (b->name_ht[s] >= 0) {
+        int idx = b->name_ht[s];
+        if (strcmp(b->names[idx].name, name) == 0) return idx;
+        s = (s + 1u) & mask;
+    }
     return -1;
 }
 
@@ -442,14 +594,10 @@ static Conn *resolve(Bus *b, const char *name)
             const char *q = name + 3;
             while (*q >= '0' && *q <= '9' && v <= UINT32_MAX) { v = v * 10 + (uint64_t)(*q - '0'); q++; }
             if (*q == 0 && v <= UINT32_MAX) {
-                uint32_t id = (uint32_t)v;
-                for (Conn *c = b->conns; c; c = c->next)
-                    if (c->registered && !c->closing && c->id == id) return c;
-                return NULL;
+                Conn *c = conn_ht_get(b, (uint32_t)v);
+                return (c && c->registered && !c->closing) ? c : NULL;
             }
         }
-        for (Conn *c = b->conns; c; c = c->next)
-            if (c->registered && !c->closing && strcmp(c->uniq, name) == 0) return c;
         return NULL;
     }
     int i = name_idx(b, name);
@@ -460,16 +608,16 @@ static Conn *resolve(Bus *b, const char *name)
 static void name_owner_changed(Bus *b, const char *name, const char *old, const char *neu)
 {
     if (b->destroying) return;
-    Buf body; memset(&body, 0, sizeof body);
-    bld_s(&body, name); bld_s(&body, old); bld_s(&body, neu);
-    drv_signal(b, "NameOwnerChanged", "sss", &body, NULL);
+    b->drv_sig_body.len = 0; b->drv_sig_body.err = false;
+    bld_s(&b->drv_sig_body, name); bld_s(&b->drv_sig_body, old); bld_s(&b->drv_sig_body, neu);
+    drv_signal(b, "NameOwnerChanged", "sss", &b->drv_sig_body, NULL);
 }
 
 static void name_signal(Bus *b, Conn *c, const char *member, const char *name)
 {
-    Buf body; memset(&body, 0, sizeof body);
-    bld_s(&body, name);
-    drv_signal(b, member, "s", &body, c);
+    b->drv_sig_body.len = 0; b->drv_sig_body.err = false;
+    bld_s(&b->drv_sig_body, name);
+    drv_signal(b, member, "s", &b->drv_sig_body, c);
 }
 
 static bool allowlisted(Bus *b, const char *name)
@@ -615,9 +763,12 @@ static Match *match_parse(const char *rule, const char **err)
         *slot = val;
     }
 
-    if (r->type && strcmp(r->type, "signal") && strcmp(r->type, "method_call") &&
-        strcmp(r->type, "method_return") && strcmp(r->type, "error")) {
-        *err = "invalid type"; goto bad;
+    if (r->type) {
+        if (!strcmp(r->type, "signal")) r->type_code = T_SIG;
+        else if (!strcmp(r->type, "method_call")) r->type_code = T_CALL;
+        else if (!strcmp(r->type, "method_return")) r->type_code = T_RET;
+        else if (!strcmp(r->type, "error")) r->type_code = T_ERR;
+        else { *err = "invalid type"; goto bad; }
     }
     if (r->sender && !wc_valid_unique(r->sender) && !wc_valid_wellknown(r->sender) &&
         strcmp(r->sender, DRIVER) != 0) { *err = "invalid sender"; goto bad; }
@@ -636,22 +787,11 @@ bad:
     return NULL;
 }
 
-static const char *spec_tname(uint8_t t)
-{
-    switch (t) {
-    case T_CALL: return "method_call";
-    case T_RET:  return "method_return";
-    case T_ERR:  return "error";
-    case T_SIG:  return "signal";
-    default:     return "";
-    }
-}
-
 static bool match_hit(Bus *b, Match *r, Conn *from, const char *sender,
                       const Msg *m, const uint8_t *raw)
 {
     (void)from;
-    if (r->type && strcmp(r->type, spec_tname(m->type)) != 0) return false;
+    if (r->type_code && r->type_code != m->type) return false;
     if (r->sender) {
         if (r->sender[0] == ':' || strcmp(r->sender, DRIVER) == 0) {
             if (strcmp(sender, r->sender) != 0) return false;
@@ -709,11 +849,28 @@ static bool conn_add_match(Conn *c, Match *r)
 static void deliver(Bus *b, Conn *from, const char *sender, Msg *m, const uint8_t *raw,
                     int *fds, int nfds)
 {
-    b->tx_buf.len = 0; b->tx_buf.err = false;
-    if (!wire_rebuild_scratch(raw, m, sender, &b->tx_buf, &b->fld_buf)) {
+    if (!wire_rebuild_header(raw, m, sender, &b->tx_buf)) {
         audit_note(b, "re-marshal failed (oom)");
         return;
     }
+    const uint8_t *body = NULL;
+    size_t blen = 0;
+    if (m->body_len > 0) {
+        if (m->body_len <= 1024) {
+            /* Coalesce small bodies onto tx_buf so recipients use the faster sendto() path. */
+            if (!buf_put(&b->tx_buf, raw + m->body_off, m->body_len)) {
+                audit_note(b, "re-marshal failed (oom)");
+                return;
+            }
+        } else {
+            /* Large payloads stay zero-copy via 2-iovec sendmsg(). */
+            body = raw + m->body_off;
+            blen = m->body_len;
+        }
+    }
+    const uint8_t *hdr = b->tx_buf.p;
+    size_t hlen = b->tx_buf.len;
+
     if (m->dest && *m->dest) {
         Conn *d = resolve(b, m->dest);
         if (d && !d->closing) {
@@ -722,7 +879,7 @@ static void deliver(Bus *b, Conn *from, const char *sender, Msg *m, const uint8_
                     drv_error(b, from, m, "org.freedesktop.DBus.Error.InvalidArgs",
                               "recipient did not negotiate unix fd passing");
             } else {
-                conn_queue(d, b->tx_buf.p, b->tx_buf.len, fds, nfds);
+                conn_queue_iov(d, hdr, hlen, body, blen, fds, nfds);
             }
         } else if (m->type == T_CALL && !(m->flags & 0x01) && from) {
             drv_error(b, from, m, "org.freedesktop.DBus.Error.ServiceUnknown",
@@ -734,7 +891,7 @@ static void deliver(Bus *b, Conn *from, const char *sender, Msg *m, const uint8_
                 bool hit = !c->monitor_filtered;
                 for (int i = 0; i < c->n_match && !hit; i++)
                     hit = match_hit(b, c->match[i], from, sender, m, raw);
-                if (hit && (!nfds || c->fd_ok)) conn_queue(c, b->tx_buf.p, b->tx_buf.len, fds, nfds);
+                if (hit && (!nfds || c->fd_ok)) conn_queue_iov(c, hdr, hlen, body, blen, fds, nfds);
             }
         }
     } else {
@@ -743,7 +900,7 @@ static void deliver(Bus *b, Conn *from, const char *sender, Msg *m, const uint8_
             bool hit = c->monitor && !c->monitor_filtered;
             for (int i = 0; i < c->n_match && !hit; i++)
                 hit = match_hit(b, c->match[i], from, sender, m, raw);
-            if (hit && (!nfds || c->fd_ok)) conn_queue(c, b->tx_buf.p, b->tx_buf.len, fds, nfds);
+            if (hit && (!nfds || c->fd_ok)) conn_queue_iov(c, hdr, hlen, body, blen, fds, nfds);
         }
     }
 }
@@ -785,57 +942,95 @@ static void route(Bus *b, Conn *c, Msg *m, const uint8_t *raw, int *fds, int nfd
 }
 
 /* ---------------- driver replies ---------------- */
+static void drv_hdr_wr32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
+}
+
+static bool drv_build_header(Buf *out, uint8_t type, uint8_t flags, uint32_t serial,
+                             const Buf *fields, size_t body_len)
+{
+    out->len = 0; out->err = false;
+    if (fields->err) return false;
+    size_t body_off = (16 + fields->len + 7u) & ~(size_t)7u;
+    if (!buf_reserve(out, body_off)) return false;
+    uint8_t *h = out->p;
+    h[0] = 'l'; h[1] = type; h[2] = flags; h[3] = 1;
+    drv_hdr_wr32(h + 4, (uint32_t)body_len);
+    drv_hdr_wr32(h + 8, serial);
+    drv_hdr_wr32(h + 12, (uint32_t)fields->len);
+    if (fields->len) memcpy(h + 16, fields->p, fields->len);
+    if (body_off > 16 + fields->len)
+        memset(h + 16 + fields->len, 0, body_off - (16 + fields->len));
+    out->len = body_off;
+    return true;
+}
+
 static void drv_reply(Bus *b, Conn *c, const Msg *call, const char *sig, Buf *body)
 {
     if (call->flags & 0x01) { if (body) buf_free(body); return; }
+    b->drv_fields.len = 0; b->drv_fields.err = false;
     Build out;
-    bld_init(&out, T_RET, 0, b->next_serial++);
+    out.fields = b->drv_fields;
+    out.body = (Buf){0};
+    out.type = T_RET; out.flags = 0; out.serial = b->next_serial++;
     bld_field_u(&out, 5, call->serial);
     bld_field_s(&out, 6, c->uniq);
     bld_field_s(&out, 7, DRIVER);
     if (sig && *sig) bld_field_g(&out, 8, sig);
-    if (body && body->len) { buf_put(&out.body, body->p, body->len); out.body.err |= body->err; }
-    size_t n = 0;
-    uint8_t *p = bld_finish(&out, &n);
-    if (p) { conn_queue(c, p, n, NULL, 0); free(p); }
+    b->drv_fields = out.fields;
+    bool body_ok = !body || !body->err;
+    size_t blen = body ? body->len : 0;
+    if (body_ok && drv_build_header(&b->drv_msg, out.type, out.flags, out.serial, &b->drv_fields, blen))
+        conn_queue_iov(c, b->drv_msg.p, b->drv_msg.len, blen ? body->p : NULL, blen, NULL, 0);
     if (body) buf_free(body);
 }
 
 static void drv_error(Bus *b, Conn *c, const Msg *call, const char *name, const char *text)
 {
+    b->drv_fields.len = 0; b->drv_fields.err = false;
     Build out;
-    bld_init(&out, T_ERR, 0, b->next_serial++);
+    out.fields = b->drv_fields;
+    out.body = (Buf){0};
+    out.type = T_ERR; out.flags = 0; out.serial = b->next_serial++;
     bld_field_s(&out, 4, name);
     bld_field_u(&out, 5, call->serial);
     bld_field_s(&out, 6, c->uniq);
     bld_field_s(&out, 7, DRIVER);
     bld_field_g(&out, 8, "s");
-    bld_s(&out.body, text);
-    size_t n = 0;
-    uint8_t *p = bld_finish(&out, &n);
-    if (p) { conn_queue(c, p, n, NULL, 0); free(p); }
+    b->drv_fields = out.fields;
+    b->drv_sig_body.len = 0; b->drv_sig_body.err = false;
+    bld_s(&b->drv_sig_body, text);
+    if (!b->drv_sig_body.err &&
+        drv_build_header(&b->drv_msg, out.type, out.flags, out.serial, &b->drv_fields, b->drv_sig_body.len))
+        conn_queue_iov(c, b->drv_msg.p, b->drv_msg.len, b->drv_sig_body.p, b->drv_sig_body.len, NULL, 0);
     audit_note(b, "error to %s: %s (%s)", c->registered ? c->uniq : "-", name, text);
 }
 
 static void drv_signal(Bus *b, const char *member, const char *sig, Buf *body, Conn *dest)
 {
+    b->drv_fields.len = 0; b->drv_fields.err = false;
     Build out;
-    bld_init(&out, T_SIG, 0, b->next_serial++);
+    out.fields = b->drv_fields;
+    out.body = (Buf){0};
+    out.type = T_SIG; out.flags = 0; out.serial = b->next_serial++;
     bld_field_s(&out, 1, DPATH);
     bld_field_s(&out, 2, DRIVER);
     bld_field_s(&out, 3, member);
     bld_field_s(&out, 7, DRIVER);
     if (dest) bld_field_s(&out, 6, dest->uniq);
     if (sig && *sig) bld_field_g(&out, 8, sig);
-    if (body && body->len) { buf_put(&out.body, body->p, body->len); out.body.err |= body->err; }
-    size_t n = 0;
-    uint8_t *p = bld_finish(&out, &n);
-    if (body) buf_free(body);
-    if (!p) return;
+    b->drv_fields = out.fields;
+    if (body && body->err) return;
+    size_t blen = body ? body->len : 0;
+    if (!drv_build_header(&b->drv_msg, out.type, out.flags, out.serial, &b->drv_fields, blen))
+        return;
+    if (blen && !buf_put(&b->drv_msg, body->p, blen)) return;
+
     Msg m; size_t need = 0;
-    if (wire_parse(p, n, &m, &need) == WIRE_OK)
-        deliver(b, NULL, DRIVER, &m, p, NULL, 0);
-    free(p);
+    if (wire_parse(b->drv_msg.p, b->drv_msg.len, &m, &need) == WIRE_OK)
+        deliver(b, NULL, DRIVER, &m, b->drv_msg.p, NULL, 0);
 }
 
 /* ---------------- driver methods ---------------- */
@@ -1050,8 +1245,7 @@ void whitecube_driver(Bus *b, Conn *c, Msg *m, const uint8_t *raw)
         for (int i = 0; i < b->n_names; i++) {
             if (b->names[i].owner == c) {
                 name_owner_changed(b, b->names[i].name, c->uniq, "");
-                free(b->names[i].name);
-                b->names[i] = b->names[--b->n_names];
+                name_remove_at(b, i);
                 i--;
             }
         }
@@ -1073,6 +1267,7 @@ void whitecube_driver(Bus *b, Conn *c, Msg *m, const uint8_t *raw)
         c->id = b->next_id++;
         snprintf(c->uniq, sizeof c->uniq, ":1.%u", c->id);
         c->registered = true;
+        conn_ht_put(b, c);
         bld_s(&body, c->uniq);
         drv_reply(b, c, m, "s", &body);
         name_owner_changed(b, c->uniq, "", c->uniq);
@@ -1113,6 +1308,7 @@ void whitecube_driver(Bus *b, Conn *c, Msg *m, const uint8_t *raw)
             }
             b->names[b->n_names].owner = c;
             b->names[b->n_names].flags = flags;
+            name_ht_put(b, b->names[b->n_names].name, b->n_names);
             b->n_names++;
             rc = 1;
             name_owner_changed(b, name, "", c->uniq);
@@ -1147,8 +1343,7 @@ void whitecube_driver(Bus *b, Conn *c, Msg *m, const uint8_t *raw)
             rc = 1;
             name_owner_changed(b, name, c->uniq, "");
             name_signal(b, c, "NameLost", name);
-            free(b->names[idx].name);
-            b->names[idx] = b->names[--b->n_names];
+            name_remove_at(b, idx);
         }
         bld_u(&body, rc);
         drv_reply(b, c, m, "u", &body);
@@ -1451,6 +1646,7 @@ Bus *bus_new(Options *opt, int lfd)
     b->pid = getpid();
     b->next_id = 1;
     b->next_serial = 1;
+    for (size_t i = 0; i < NAME_HT_SIZE; i++) b->name_ht[i] = -1;
 
     uint8_t rnd[16];
     if (getrandom(rnd, sizeof rnd, 0) != (ssize_t)sizeof rnd) { free(b); return NULL; }
@@ -1489,8 +1685,10 @@ Bus *bus_new(Options *opt, int lfd)
 int bus_loop(Bus *b, volatile sig_atomic_t *stop)
 {
     struct epoll_event evs[32];
+    sigset_t empty;
+    sigemptyset(&empty);
     while (!*stop) {
-        int n = epoll_wait(b->epfd, evs, 32, 1000);
+        int n = epoll_pwait(b->epfd, evs, 32, -1, &empty);
         if (n < 0) {
             if (errno == EINTR) continue;
             return -1;
@@ -1520,7 +1718,9 @@ void bus_destroy(Bus *b)
     }
     for (int i = 0; i < b->n_names; i++) free(b->names[i].name);
     buf_free(&b->tx_buf);
-    buf_free(&b->fld_buf);
+    buf_free(&b->drv_fields);
+    buf_free(&b->drv_msg);
+    buf_free(&b->drv_sig_body);
     if (b->epfd >= 0) close(b->epfd);
     free(b);
 }

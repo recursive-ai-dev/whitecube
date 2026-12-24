@@ -109,7 +109,8 @@ typedef struct {
     const uint8_t *body;
     size_t body_len;
     bool big_endian;
-    uint8_t *raw;      /* owned */
+    bool owned;        /* true when raw was heap-allocated by caller */
+    uint8_t *raw;      /* owned when owned is true, else slice of bus->in */
     size_t raw_len;
 } wc_msg;
 
@@ -133,6 +134,7 @@ typedef struct {
     size_t   in_off, in_len, in_cap;
     uint8_t *out;
     size_t   out_len, out_cap, out_sent;
+    wc_writer hdr_w;
     bool     dead;
 } wc_bus;
 

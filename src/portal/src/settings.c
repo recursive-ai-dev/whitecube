@@ -101,18 +101,17 @@ struct portal_file_cache {
     uint32_t value;
 };
 
-static bool resolve_config_path(wc_portal *p, char *out, size_t cap, bool *allow_root)
+static bool resolve_config_path(wc_portal *p, char *out, size_t cap, bool *allow_root, struct stat *st_out)
 {
     const char *xdg_cfg = getenv("XDG_CONFIG_HOME");
-    struct stat st;
     if (xdg_cfg && wc_is_absolute_path(xdg_cfg) &&
-        wc_fmt(out, cap, "%s/whitecube/config", xdg_cfg) && stat(out, &st) == 0) {
+        wc_fmt(out, cap, "%s/whitecube/config", xdg_cfg) && stat(out, st_out) == 0) {
         *allow_root = false; return true;
     }
-    if (p->home[0] && wc_fmt(out, cap, "%s/.config/whitecube/config", p->home) && stat(out, &st) == 0) {
+    if (p->home[0] && wc_fmt(out, cap, "%s/.config/whitecube/config", p->home) && stat(out, st_out) == 0) {
         *allow_root = false; return true;
     }
-    if (stat("/etc/whitecube/config", &st) == 0 && wc_fmt(out, cap, "%s", "/etc/whitecube/config")) {
+    if (stat("/etc/whitecube/config", st_out) == 0 && wc_fmt(out, cap, "%s", "/etc/whitecube/config")) {
         *allow_root = true; return true;
     }
     out[0] = 0; *allow_root = false;
@@ -124,9 +123,8 @@ static uint32_t detect_color_scheme(wc_portal *p, uint32_t fallback)
     static struct portal_file_cache cache;
     char path[PATH_MAX];
     bool allow_root = false;
-    bool exists = resolve_config_path(p, path, sizeof path, &allow_root);
     struct stat st;
-    if (exists && stat(path, &st) != 0) exists = false;
+    bool exists = resolve_config_path(p, path, sizeof path, &allow_root, &st);
     if (cache.valid && cache.exists == exists && !strcmp(cache.path, path) &&
         (!exists || (st.st_dev == cache.dev && st.st_ino == cache.ino &&
                      st.st_size == cache.size &&
@@ -172,14 +170,13 @@ static uint32_t detect_color_scheme(wc_portal *p, uint32_t fallback)
     return result;
 }
 
-static bool resolve_acc_path(wc_portal *p, char *out, size_t cap)
+static bool resolve_acc_path(wc_portal *p, char *out, size_t cap, struct stat *st_out)
 {
     const char *xdg_state = getenv("XDG_STATE_HOME");
-    struct stat st;
     if (xdg_state && wc_is_absolute_path(xdg_state) &&
-        wc_fmt(out, cap, "%s/whitecube/accessibility.json", xdg_state) && stat(out, &st) == 0)
+        wc_fmt(out, cap, "%s/whitecube/accessibility.json", xdg_state) && stat(out, st_out) == 0)
         return true;
-    if (p->home[0] && wc_fmt(out, cap, "%s/.local/state/whitecube/accessibility.json", p->home) && stat(out, &st) == 0)
+    if (p->home[0] && wc_fmt(out, cap, "%s/.local/state/whitecube/accessibility.json", p->home) && stat(out, st_out) == 0)
         return true;
     out[0] = 0;
     return false;
@@ -189,9 +186,8 @@ static uint32_t detect_contrast(wc_portal *p, uint32_t fallback)
 {
     static struct portal_file_cache cache;
     char path[PATH_MAX];
-    bool exists = resolve_acc_path(p, path, sizeof path);
     struct stat st;
-    if (exists && stat(path, &st) != 0) exists = false;
+    bool exists = resolve_acc_path(p, path, sizeof path, &st);
     if (cache.valid && cache.exists == exists && !strcmp(cache.path, path) &&
         (!exists || (st.st_dev == cache.dev && st.st_ino == cache.ino &&
                      st.st_size == cache.size &&
