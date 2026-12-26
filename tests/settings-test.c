@@ -202,6 +202,44 @@ static void test_launch_errors(void) {
 	copy(preferences_helper, sizeof(preferences_helper), saved_prefs);
 }
 
+static void test_tooltips(void) {
+	const int W = 800, H = 600;
+	g.render_only = false; g.w = W; g.h = H; S = 1;
+	ui.active = -1; ui.pointer_inside = false; ui.hover_id = -1;
+	ui.nhits = 1; ui.idc = 1; ui.modal_first = 1 << 30; modal.kind = M_NONE;
+	ui.hits[0] = (struct hit){.x = 300, .y = 100, .w = 120, .h = 34, .id = 7,
+		.kind = H_BUTTON, .tip = "A helpful tooltip that should follow the current hit."};
+	g.px = 310; g.py = 110;
+	update_hover();
+	assert(ui.pointer_inside && ui.hover_id == 7);
+	// Hit IDs are rebuilt for each layout; a stale ID must not suppress the
+	// tooltip for the control currently under the pointer.
+	ui.hover_id = 999;
+	cairo_surface_t *with_tip = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, W, H);
+	cairo_t *cr = cairo_create(with_tip);
+	ui.cr = cr; ui.layout = NULL; ui.frame_h = H;
+	draw_tooltip(W, H);
+	assert(cairo_status(cr) == CAIRO_STATUS_SUCCESS);
+	cairo_destroy(cr); ui.cr = NULL;
+	cairo_surface_flush(with_tip);
+
+	ptr_leave(NULL, NULL, 0, NULL);
+	assert(!ui.pointer_inside && ui.hover_id == -1 && g.dirty);
+	cairo_surface_t *without_tip = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, W, H);
+	cr = cairo_create(without_tip);
+	ui.cr = cr; ui.layout = NULL; ui.frame_h = H;
+	draw_tooltip(W, H);
+	assert(cairo_status(cr) == CAIRO_STATUS_SUCCESS);
+	cairo_destroy(cr); ui.cr = NULL;
+	cairo_surface_flush(without_tip);
+	int stride = cairo_image_surface_get_stride(with_tip);
+	assert(stride == cairo_image_surface_get_stride(without_tip));
+	size_t bytes = (size_t)stride * H;
+	assert(memcmp(cairo_image_surface_get_data(with_tip), cairo_image_surface_get_data(without_tip), bytes) != 0);
+	cairo_surface_destroy(with_tip); cairo_surface_destroy(without_tip);
+	ui.nhits = 0; ui.hits[0].tip = NULL; ui.frame_h = 0; g.dirty = false;
+}
+
 int main(int argc, char **argv) {
 	if (argc == 3 && !strcmp(argv[1], "--transactions")) return test_real_transactions(argv[2]);
 	char temporary[] = "/tmp/whitecube-settings-test-XXXXXX";
@@ -213,6 +251,7 @@ int main(int argc, char **argv) {
 	test_config(); test_navigation(); test_theme(); test_accessibility_and_display(); test_advanced();
 	test_text_input();
 	test_launch_errors();
+	test_tooltips();
 	char *ver_argv[] = {"cube-settings", "--version", NULL};
 	assert(settings_app_main(2, ver_argv) == 0);
 	char *help_argv[] = {"cube-settings", "--help", NULL};

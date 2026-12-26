@@ -804,9 +804,10 @@ static const char *page_keys[PG_COUNT] = { "network", "display", "appearance", "
 	"power", "privacy", "firewall", "services", "users", "updates", "system", "pointer", "bus", "advanced" };
 
 enum hit_kind { H_BUTTON, H_FIELD, H_SLIDER, H_SIDEBAR };
-struct hit { double x, y, w, h; int id; enum hit_kind kind; };
+struct hit { double x, y, w, h; int id; enum hit_kind kind; const char *tip; };
 static struct {
-	enum page page; int focus, idc, clicked, submit, active, released, key_step;
+	enum page page; int focus, idc, clicked, submit, active, released, key_step, hover_id;
+	bool pointer_inside;
 	double drag_x; struct field *edit; bool edit_password;
 	struct hit hits[MAXHITS]; int nhits, modal_first;
 	double scroll[PG_COUNT], content_h, view_top, view_h, sidebar_scroll;
@@ -815,7 +816,9 @@ static struct {
 	cairo_t *cr; PangoLayout *layout; double frame_h; bool focus_visible;
 	double cx, cy, cw; // flow cursor for the page content
 	double row_x, row_h; bool in_row;
-} ui = { .focus = -1, .clicked = -1, .submit = -1, .active = -1, .released = -1 };
+} ui = { .focus = -1, .clicked = -1, .submit = -1, .active = -1, .released = -1, .hover_id = -1 };
+
+static struct hit *hit_at(double x, double y);
 
 static void toast(const char *fmt, ...) {
 	va_list ap; va_start(ap, fmt);
@@ -959,11 +962,14 @@ static void frame_rect(double x, double y, double w, double h, const double c[3]
 	cairo_rectangle(ui.cr, x + lw / 2, y + lw / 2, w - lw, h - lw); cairo_stroke(ui.cr);
 }
 
-static int add_hit(double x, double y, double w, double h, enum hit_kind kind) {
+static int add_hit_tip(double x, double y, double w, double h, enum hit_kind kind, const char *tip) {
 	int id = ++ui.idc;
 	if (ui.nhits < MAXHITS)
-		ui.hits[ui.nhits++] = (struct hit){x, y, w, h, id, kind};
+		ui.hits[ui.nhits++] = (struct hit){x, y, w, h, id, kind, tip};
 	return id;
+}
+static int add_hit(double x, double y, double w, double h, enum hit_kind kind) {
+	return add_hit_tip(x, y, w, h, kind, NULL);
 }
 static bool is_focused(int id) { return ui.focus == id; }
 static void focus_ring(double x, double y, double w, double h, int id) {
@@ -1016,11 +1022,11 @@ static void cube(double x, double y, double s, bool filled) {
 	if (filled) rect(x + 3.5, y + 3.5, s - 7, s - 7, C_INK);
 }
 
-static bool button_ex(const char *label, bool primary, bool danger, bool enabled) {
+static bool button_ex_tip(const char *label, bool primary, bool danger, bool enabled, const char *tip) {
 	double tw = text_w(label, F(), primary);
 	double w = fmin(ui.cw, tw + 28 * S), h = RH(), x, y;
 	place(w, h, &x, &y);
-	int id = add_hit(x, y, w, h, H_BUTTON);
+	int id = add_hit_tip(x, y, w, h, H_BUTTON, tip);
 	if (ui.frame_h <= 0 || (y + h + 4 >= 0 && y - 4 <= ui.frame_h)) {
 		const double *fg = !enabled ? C_LINE : danger ? C_BAD : C_INK;
 		if (primary && enabled) rect(x, y, w, h, danger ? C_BAD : C_INK);
@@ -1033,13 +1039,16 @@ static bool button_ex(const char *label, bool primary, bool danger, bool enabled
 	if (hit) ui.clicked = -1;
 	return hit;
 }
+static bool button_ex(const char *label, bool primary, bool danger, bool enabled) {
+	return button_ex_tip(label, primary, danger, enabled, NULL);
+}
 static bool button(const char *label) { return button_ex(label, false, false, true); }
 
-static bool toggle(const char *label, bool on, bool enabled) {
+static bool toggle_ex(const char *label, bool on, bool enabled, const char *tip) {
 	double s = 18 * S, tw = text_w(label, F(), false);
 	double w = fmin(ui.cw, s + 10 * S + tw + 6 * S), h = RH(), x, y;
 	place(w, h, &x, &y);
-	int id = add_hit(x, y, w, h, H_BUTTON);
+	int id = add_hit_tip(x, y, w, h, H_BUTTON, tip);
 	if (ui.frame_h <= 0 || (y + h + 4 >= 0 && y - 4 <= ui.frame_h)) {
 		cube(x, y + (h - s) / 2, s, on);
 		text(x + s + 10 * S, y + (h - F() * 1.25) / 2, label, F(), false, enabled ? C_INK : C_MUTED, w - s - 16 * S);
@@ -1049,11 +1058,14 @@ static bool toggle(const char *label, bool on, bool enabled) {
 	if (hit) ui.clicked = -1;
 	return hit;
 }
+static bool toggle(const char *label, bool on, bool enabled) {
+	return toggle_ex(label, on, enabled, NULL);
+}
 // Integer slider: live value in *v while dragging; returns true when committed.
-static bool slider(const char *label, int *v, int lo, int hi, const char *unit, bool enabled) {
+static bool slider_ex(const char *label, int *v, int lo, int hi, const char *unit, bool enabled, const char *tip) {
 	flow_newline();
 	double lw = 190 * S, x = ui.cx + lw, y = ui.cy, w = fmin(ui.cw - lw - 80 * S, 420 * S), h = RH();
-	int id = add_hit(x, y, w, h, H_SLIDER);
+	int id = add_hit_tip(x, y, w, h, H_SLIDER, tip);
 	bool commit = false;
 	if (enabled && ui.active == id) {
 		double t = (ui.drag_x - x) / w; t = t < 0 ? 0 : t > 1 ? 1 : t;
@@ -1079,15 +1091,18 @@ static bool slider(const char *label, int *v, int lo, int hi, const char *unit, 
 	ui.cy += h + 6 * S;
 	return commit;
 }
+static bool slider(const char *label, int *v, int lo, int hi, const char *unit, bool enabled) {
+	return slider_ex(label, v, lo, hi, unit, enabled, NULL);
+}
 // "◀ value ▶" stepper; returns -1, 0 or +1.
-static int stepper(const char *label, const char *value) {
+static int stepper_ex(const char *label, const char *value, const char *tip) {
 	flow_newline();
 	double lw = 190 * S, h = RH(), b = h, x = ui.cx + lw, y = ui.cy;
 	double tw = text_w(value, F(), true);
 	double vw = fmax(tw + 24 * S, 150 * S);
 	int r = 0;
-	int idl = add_hit(x, y, b, h, H_BUTTON);
-	int idr = add_hit(x + b + vw - 3, y, b, h, H_BUTTON);
+	int idl = add_hit_tip(x, y, b, h, H_BUTTON, tip);
+	int idr = add_hit_tip(x + b + vw - 3, y, b, h, H_BUTTON, tip);
 	if (ui.frame_h <= 0 || (y + h + 4 >= 0 && y - 4 <= ui.frame_h)) {
 		text(ui.cx, y + (h - F() * 1.25) / 2, label, F(), false, C_MUTED, lw - 8);
 		frame_rect(x, y, b, h, C_INK, 1.5);
@@ -1103,6 +1118,9 @@ static int stepper(const char *label, const char *value) {
 	if (ui.clicked == idr) { r = 1; ui.clicked = -1; }
 	ui.cy += h + 6 * S;
 	return r;
+}
+static int stepper(const char *label, const char *value) {
+	return stepper_ex(label, value, NULL);
 }
 // Single-line text field; returns true on Enter.
 static bool textfield(struct field *f, const char *placeholder, double w, bool password) {
@@ -1128,10 +1146,10 @@ static bool textfield(struct field *f, const char *placeholder, double w, bool p
 	return submit;
 }
 // Selectable list row with optional right-hand detail; returns true when clicked.
-static bool list_row(const char *title, const char *detail, bool selected, const double *detail_color) {
+static bool list_row_ex(const char *title, const char *detail, bool selected, const double *detail_color, const char *tip) {
 	flow_newline();
 	double h = 30 * S, x = ui.cx, y = ui.cy, w = ui.cw;
-	int id = add_hit(x, y, w, h, H_BUTTON);
+	int id = add_hit_tip(x, y, w, h, H_BUTTON, tip);
 	if (ui.frame_h <= 0 || (y + h + 4 >= 0 && y - 4 <= ui.frame_h)) {
 		if (selected) rect(x, y, w, h, C_INK);
 		else rect(x, y + h - 1, w, 1, C_LINE);
@@ -1147,6 +1165,9 @@ static bool list_row(const char *title, const char *detail, bool selected, const
 	bool hit = ui.clicked == id;
 	if (hit) ui.clicked = -1;
 	return hit;
+}
+static bool list_row(const char *title, const char *detail, bool selected, const double *detail_color) {
+	return list_row_ex(title, detail, selected, detail_color, NULL);
 }
 static void row_end(void) { flow_newline(); }
 static void status_line(int t) {
@@ -1437,6 +1458,11 @@ static void page_appearance(void) {
 
 	heading("Wallpaper");
 	para("The wallpaper is the living cube field (cube-ca).", NULL);
+	bool cosmos = !strcmp(cfg_boolean("cosmos", "0"), "1");
+	if (toggle_ex("Cosmic zoom (next login)", cosmos, !any_action_running(),
+		"Start cube-ca with the cosmic-zoom journey instead of the plain cube field. This is more visually rich but more CPU-intensive; the saved choice is applied the next time the wallpaper starts.") )
+		cfg_set("cosmos", cosmos ? "0" : "1");
+	row_end();
 	if (button("Next wallpaper")) spawn_detached("whitecube-next-wallpaper");
 	if (button("Field controls…")) spawn_detached("/usr/bin/whitecube-terminal -T 'Cube field controls' cube-ca --menu");
 	row_end();
@@ -1727,7 +1753,7 @@ static void page_advanced(void) {
 			if (ov) g_variant_unref(ov);
 		}
 		if (match && matches++ >= advanced.offset && matches <= advanced.offset + 6) {
-			if (list_row(pm->title, pm->key, !strcmp(pm->key, advanced.selected), NULL)) {
+			if (list_row_ex(pm->title, pm->key, !strcmp(pm->key, advanced.selected), NULL, pm->desc)) {
 				copy(advanced.selected, sizeof(advanced.selected), pm->key);
 				advanced.value.buf[0] = advanced.last_value[0] = 0;
 			}
@@ -1787,8 +1813,14 @@ static void page_sound(void) {
 	heading("Sound system");
 	const char *mode = cfg_get("audio", "alsa");
 	bool pw = !strcmp(mode, "pipewire");
-	if (list_row("ALSA direct", "no sound server; one app at a time", !pw, NULL) && pw) { if (cfg_set("audio", "alsa")) toast("ALSA direct from next login"); }
-	if (list_row("PipeWire in the session", "mixing; needed for Firefox audio", pw, NULL) && !pw) { if (cfg_set("audio", "pipewire")) toast("PipeWire starts with whitecube from next login"); }
+	if (list_row_ex("ALSA direct", "no sound server; one app at a time", !pw, NULL,
+		"Use the kernel ALSA mixer without a sound server. This has less overhead, but mixing is limited and some applications may not produce sound.") && pw) {
+		if (cfg_set("audio", "alsa")) toast("ALSA direct from next login");
+	}
+	if (list_row_ex("PipeWire in the session", "mixing; needed for Firefox audio", pw, NULL,
+		"Run PipeWire inside the Whitecube session for mixing and broader application compatibility. It starts with Whitecube at the next login.") && !pw) {
+		if (cfg_set("audio", "pipewire")) toast("PipeWire starts with whitecube from next login");
+	}
 	para("PipeWire runs as your user inside the whitecube session (started by whitecube-session), never as a system service. Changes take effect at next login.", NULL);
 	heading("Sound cards");
 	for (int i = 0; i < tables[T_SOUND].n; i++) {
@@ -1834,6 +1866,13 @@ static void page_power(void) {
 	st.bright_drag = ui.active >= 0 && st.bright != before ? true : st.bright_drag && ui.active >= 0;
 	if (commit) { char v[8]; snprintf(v, sizeof(v), "%d", st.bright); action("Brightness", P_FREE, 2, "brightness", v); st.bright_drag = false; }
 	if (!*b && tables[T_POWER].loaded) para("No adjustable backlight found.", NULL);
+	heading("Performance");
+	bool gpu_save = !strcmp(cfg_boolean("gpu_power_save", "1"), "1");
+	if (toggle_ex("GPU power saving (next login)", gpu_save, !any_action_running(),
+		"At login, leave a disconnected NVIDIA GPU closed on hybrid graphics systems so it can power down. This can reduce idle power use, but a display connected later may require another login. Explicit WLR_DRM_DEVICES or WLR_BACKENDS settings override it.") )
+		cfg_set("gpu_power_save", gpu_save ? "0" : "1");
+	row_end();
+
 	heading("Session");
 	if (button("Lock screen")) spawn_detached("swaylock -f -c ffffff");
 	if (button("Suspend")) action("Suspend", P_SUSPEND, 0);
@@ -2189,6 +2228,29 @@ static void draw_modal(double W, double H) {
 	ui.cx = save_cx; ui.cy = save_cy; ui.cw = save_cw; ui.view_top = save_top; ui.view_h = save_vh;
 }
 
+static void draw_tooltip(double W, double H) {
+	if (g.render_only || ui.active >= 0 || modal.kind != M_NONE || !ui.pointer_inside) return;
+	// Hit IDs are layout-local and can change between frames. The pointer
+	// position and current hit determine the tooltip; hover_id is only a
+	// redraw hint, not the tooltip's identity.
+	struct hit *hit = hit_at(g.px, g.py);
+	if (!hit || !hit->tip || !*hit->tip) return;
+	double maxw = fmin(380 * S, W - 40 * S);
+	if (maxw < 80 * S) return;
+	double natural_w = 0;
+	text_ex(0, 0, hit->tip, 13 * S, false, false, NULL, 0, false, &natural_w);
+	double w = fmin(maxw, natural_w + 24 * S), text_width = w - 24 * S;
+	double th = text_ex(0, 0, hit->tip, 13 * S, false, false, NULL, text_width, true, NULL);
+	double h = th + 20 * S;
+	double x = hit->x + hit->w + 12 * S, y = hit->y;
+	if (x + w > W - 8 * S) x = hit->x - w - 12 * S;
+	x = fmax(8 * S, fmin(x, W - w - 8 * S));
+	y = fmax(8 * S, fmin(y, H - h - 8 * S));
+	rect(x, y, w, h, C_INK);
+	frame_rect(x, y, w, h, C_LINE, 1);
+	text_ex(x + 12 * S, y + 10 * S, hit->tip, 13 * S, false, false, C_WHITE3, text_width, true, NULL);
+}
+
 static void draw(cairo_t *cr, double W, double H) {
 	ui.cr = cr; ui.frame_h = H; ui.layout = pango_cairo_create_layout(cr);
 	ui.idc = 0; ui.nhits = 0; ui.edit = NULL; ui.modal_first = 1 << 30;
@@ -2280,6 +2342,7 @@ static void draw(cairo_t *cr, double W, double H) {
 		text(tx + 16 * S, ty + (th - 14 * S * 1.25) / 2, ui.toast, 14 * S, false, C_WHITE3, tw - 32 * S);
 	}
 	if (modal.kind != M_NONE) draw_modal(W, H);
+	draw_tooltip(W, H);
 	ui.clicked = ui.submit = ui.released = -1; ui.key_step = 0;
 	if (ui.layout) { g_object_unref(ui.layout); ui.layout = NULL; }
 }
@@ -2325,6 +2388,12 @@ static struct hit *hit_at(double x, double y) {
 		if (x >= h->x && x < h->x + h->w && y >= h->y && y < h->y + h->h) return h;
 	}
 	return NULL;
+}
+static void update_hover(void) {
+	ui.pointer_inside = true;
+	struct hit *hit = hit_at(g.px, g.py);
+	int id = hit && hit->tip && *hit->tip ? hit->id : -1;
+	if (id != ui.hover_id) { ui.hover_id = id; request_redraw(); }
 }
 static void focus_move(int dir) {
 	int best = -1;
@@ -2482,11 +2551,16 @@ static void set_cursor(uint32_t serial) {
 	wl_pointer_set_cursor(g.ptr, serial, g.cursor_surface, g.cursor_hx, g.cursor_hy);
 }
 static void ptr_enter(void *d, struct wl_pointer *p, uint32_t serial, struct wl_surface *s, wl_fixed_t x, wl_fixed_t y) {
-	g.px = wl_fixed_to_double(x); g.py = wl_fixed_to_double(y); set_cursor(serial);
+	g.px = wl_fixed_to_double(x); g.py = wl_fixed_to_double(y); set_cursor(serial); update_hover();
 }
-static void ptr_leave(void *d, struct wl_pointer *p, uint32_t serial, struct wl_surface *s) {}
+static void ptr_leave(void *d, struct wl_pointer *p, uint32_t serial, struct wl_surface *s) {
+	if (ui.pointer_inside || ui.hover_id != -1) request_redraw();
+	ui.pointer_inside = false;
+	ui.hover_id = -1;
+}
 static void ptr_motion(void *d, struct wl_pointer *p, uint32_t time, wl_fixed_t x, wl_fixed_t y) {
 	g.px = wl_fixed_to_double(x); g.py = wl_fixed_to_double(y);
+	update_hover();
 	if (ui.active >= 0) { ui.drag_x = g.px; request_redraw(); }
 }
 static void ptr_button(void *d, struct wl_pointer *p, uint32_t serial, uint32_t time, uint32_t button, uint32_t state) {
@@ -2809,7 +2883,12 @@ int main(int argc, char **argv) {
 			if (jobs[i].err >= 0) { fds[n] = (struct pollfd){jobs[i].err, POLLIN, 0}; owner[n++] = &jobs[i]; }
 			if (jobs[i].out < 0 && jobs[i].err < 0 && !jobs[i].reaped) poll_ms = sfd >= 0 ? 500 : 10;
 		}
-		if (poll(fds, n, poll_ms) < 0 && errno != EINTR) { wl_display_cancel_read(g.display); break; }
+		int poll_result = poll(fds, n, poll_ms);
+		if (poll_result < 0 && errno != EINTR) { wl_display_cancel_read(g.display); break; }
+		// Helper I/O, SIGCHLD, the maintenance timer and interrupted polls are
+		// reasons to sweep every job. Pointer and Wayland wakeups must not waitpid() repeatedly.
+		bool jobs_dirty = poll_result <= 0 || fds[1].revents ||
+			(sig_idx >= 0 && fds[sig_idx].revents);
 		if (fds[0].revents & POLLIN) wl_display_read_events(g.display);
 		else wl_display_cancel_read(g.display);
 		if (fds[0].revents & (POLLERR | POLLHUP)) break;
@@ -2828,8 +2907,8 @@ int main(int argc, char **argv) {
 				if (si.ssi_signo != SIGCHLD) g.closed = true;
 			}
 		}
-		for (int i = poll_start; i < n; i++) if (fds[i].revents && owner[i] && owner[i]->used) job_read(owner[i]);
-		for (int i = 0; i < MAXJOBS; i++) if (jobs[i].used) job_read(&jobs[i]);
+		for (int i = poll_start; i < n; i++) if (fds[i].revents && owner[i] && owner[i]->used) jobs_dirty = true;
+		if (jobs_dirty) for (int i = 0; i < MAXJOBS; i++) if (jobs[i].used) job_read(&jobs[i]);
 	}
 	rc = 0;
 cleanup:

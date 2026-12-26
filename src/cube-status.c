@@ -2995,7 +2995,11 @@ int main(int argc, char **argv) {
 		else wl_display_cancel_read(s.dpy);
 		if (fds[0].revents & (POLLERR | POLLHUP)) break;
 		if (wl_display_dispatch_pending(s.dpy) < 0) break;
-        if (jobs_pump(&s) && s.qs_open) paint(&s, &s.qs, draw_qs);
+        // Do not sweep every helper on unrelated Wayland or pointer wakeups.
+        // The timer covers deadlines; signalfd and helper pipes cover completion.
+        bool jobs_dirty = fds[1].revents || fds[2].revents;
+        for (int i = 4; i < nf; i++) if (fds[i].revents) jobs_dirty = true;
+        if (jobs_dirty && jobs_pump(&s) && s.qs_open) paint(&s, &s.qs, draw_qs);
         if (fds[3].revents & POLLIN) {
             uint64_t repeats;
             if (read(s.repeat_fd, &repeats, sizeof(repeats)) > 0 && s.repeat_key)
