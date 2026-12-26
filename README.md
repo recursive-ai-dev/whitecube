@@ -79,7 +79,7 @@ Optional pipeline checks use `TRAINING_PYTHON=/absolute/path/to/python ./BUILD.s
 ## Package
 
     bash packaging/build-deb.sh            # -> packaging/out/whitecube-desktop_<version>_amd64.deb
-    sudo apt install ./packaging/out/whitecube-desktop_0.16.1_amd64.deb
+    sudo apt install ./packaging/out/whitecube-desktop_0.17.0_amd64.deb
 
 Files land in `/usr/bin` (the compositor is `whitecube-compositor`, because the separate `whitecube` image
 tool owns `/usr/bin/whitecube`), `/usr/libexec/whitecube`, `/usr/share/whitecube`, `/usr/lib/whitecube`
@@ -97,6 +97,16 @@ Since version 0.8.1, Whitecube coexists with the standalone `chrootables` and `c
 packages. The bundled browser uses `whitecube-browser`; the bundled workspace
 desktop is `cube-chrootables` and its CLI is `whitecube-chrootable-manager`. Their existing standalone commands and
 launchers remain owned by their original packages. See [the packaging fix](docs/RELEASE-0.8.1.md).
+
+## Improvements in 0.17.0
+
+Long-session efficiency and settings polish follow-up: `cube-settings` now shows hover tooltips on buttons, toggles,
+sliders and steppers, and its helper-job wakeups are event-driven instead of polled; failed helper loads are stamped so
+a persistently failing helper is no longer re-forked every 2 s indefinitely, and a failed `signalfd` after blocking
+termination signals is fatal at startup instead of leaving the process killable only via SIGKILL. The shared GSettings
+preference drain in `native-preferences.h` is bounded so a self-rescheduling GLib source cannot stall the compositor,
+bar or settings event loops, and `cube-audio` bounds its ESTRPIPE resume wait to ~2 s instead of spinning at 100
+wakeups/s for an entire playback. See [the release notes](docs/RELEASE-0.17.0.md).
 
 ## Improvements in 0.16.1
 
@@ -280,8 +290,8 @@ Download the Debian amd64 binary package and its checksum from
 Verify the downloaded artifact before installing:
 
 ```sh
-sha256sum --check whitecube-desktop_0.16.1_amd64.deb.sha256
-sudo apt install ./whitecube-desktop_0.16.1_amd64.deb
+sha256sum --check whitecube-desktop_0.17.0_amd64.deb.sha256
+sudo apt install ./whitecube-desktop_0.17.0_amd64.deb
 ```
 
 Log out and back in after upgrading to load the new native desktop programs.
