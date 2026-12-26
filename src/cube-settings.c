@@ -322,7 +322,12 @@ static void job_finish(struct job *j, int status) {
 		struct table *t = &tables[j->table];
 		t->loading = false;
 		if (ok) table_set(t, j->obuf ? j->obuf : "");
-		else { copy(t->err, sizeof(t->err), last_line(j->ebuf, line, sizeof(line))); t->loaded = true; }
+		else {
+			copy(t->err, sizeof(t->err), last_line(j->ebuf, line, sizeof(line)));
+			/* Stamp the failure too: otherwise STALE() stays true forever and the
+			 * maintenance tick re-launches a failing helper every 2 s indefinitely. */
+			t->loaded = true; t->stamp = now_s();
+		}
 	} else if (ok) {
 		if (j->chain == C_CONNECT_ADDED && j->obuf) {
 			char id[32] = "";
@@ -2859,8 +2864,13 @@ int main(int argc, char **argv) {
 	sigset_t sigmask;
 	sigemptyset(&sigmask); sigaddset(&sigmask, SIGTERM); sigaddset(&sigmask, SIGINT);
 	sigaddset(&sigmask, SIGHUP); sigaddset(&sigmask, SIGCHLD);
-	if (sigprocmask(SIG_BLOCK, &sigmask, NULL) == 0)
+	if (sigprocmask(SIG_BLOCK, &sigmask, NULL) == 0) {
 		sfd = signalfd(-1, &sigmask, SFD_NONBLOCK | SFD_CLOEXEC);
+		/* With SIGTERM/SIGINT/SIGHUP/SIGCHLD blocked, a failed signalfd leaves
+		 * no way to receive them: refuse to run rather than become killable
+		 * only via SIGKILL (matches cube-status and the cube-ca supervisor). */
+		if (sfd < 0) { perror("cube-settings: signalfd"); goto cleanup; }
+	}
 	struct itimerspec tick = { {2, 0}, {2, 0} };
 	timerfd_settime(tick_fd, 0, &tick, NULL);
 	poll_external_settings();
@@ -2881,7 +2891,7 @@ int main(int argc, char **argv) {
 			if (!jobs[i].used) continue;
 			if (jobs[i].out >= 0) { fds[n] = (struct pollfd){jobs[i].out, POLLIN, 0}; owner[n++] = &jobs[i]; }
 			if (jobs[i].err >= 0) { fds[n] = (struct pollfd){jobs[i].err, POLLIN, 0}; owner[n++] = &jobs[i]; }
-			if (jobs[i].out < 0 && jobs[i].err < 0 && !jobs[i].reaped) poll_ms = sfd >= 0 ? 500 : 10;
+			if (jobs[i].out < 0 && jobs[i].err < 0 && !jobs[i].reaped) poll_ms = sfd >= 0 ? 500 : 100;
 		}
 		int poll_result = poll(fds, n, poll_ms);
 		if (poll_result < 0 && errno != EINTR) { wl_display_cancel_read(g.display); break; }

@@ -530,7 +530,13 @@ static int pcm_open_playback(struct pcm *pcm, struct target t, unsigned rate, un
 static int pcm_recover(struct pcm *pcm, int err) {
 	if (err == EPIPE) return ioctl(pcm->fd, SNDRV_PCM_IOCTL_PREPARE) < 0 ? -errno : 0;
 	if (err == ESTRPIPE) {
-		while (!g_stop && ioctl(pcm->fd, SNDRV_PCM_IOCTL_RESUME) < 0 && errno == EAGAIN) usleep(10000);
+		/* Bound the resume wait (~2 s): a device that never leaves EAGAIN must
+		 * not spin at 100 wakeups/s for the whole playback. Fall through to
+		 * PREPARE, which reports the failure instead of retrying forever. */
+		for (int tries = 0; !g_stop && tries < 200; tries++) {
+			if (ioctl(pcm->fd, SNDRV_PCM_IOCTL_RESUME) == 0 || errno != EAGAIN) break;
+			usleep(10000);
+		}
 		return ioctl(pcm->fd, SNDRV_PCM_IOCTL_PREPARE) < 0 ? -errno : 0;
 	}
 	return -err;

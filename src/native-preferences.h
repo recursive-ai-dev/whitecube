@@ -138,10 +138,22 @@ static inline char *wc_pref_override(const char *config) {
     if (!wc_prefs_init() || !g_settings_schema_has_key(wc_schema, key)) return NULL;
     return wc_pref_override_key(key);
 }
+/* Pump pending GSettings change notifications on the default main context.
+ * The bound matters: the host daemons run poll()-driven event loops, not a GLib
+ * main loop, so a self-rescheduling source must never spin this drain forever.
+ * A change still in flight is picked up by the next periodic wc_prefs_changed(). */
+#define WC_PREF_DRAIN_MAX 8
+static inline gboolean wc_prefs_drain(void) {
+    gboolean dispatched = FALSE;
+    for (int i = 0; i < WC_PREF_DRAIN_MAX && g_main_context_iteration(NULL, FALSE); i++)
+        dispatched = TRUE;
+    return dispatched;
+}
+
 typedef void (*wc_pref_visitor)(const char *, const char *, void *);
 static inline void wc_prefs_visit(wc_pref_visitor visitor, void *data) {
     if (!wc_prefs_init()) return;
-    while (g_main_context_iteration(NULL, FALSE)) {}
+    wc_prefs_drain();
     for (char **key = wc_pref_keys; *key; key++) {
         char *value = wc_pref_override_key(*key);
         if (value) {
@@ -157,8 +169,7 @@ static inline gboolean wc_prefs_changed(void) {
     static bool have_stat;
     static struct wc_dconf_stamp prev_cfg, prev_shm;
     if (!wc_prefs_init()) return FALSE;
-    gboolean dispatched = FALSE;
-    while (g_main_context_iteration(NULL, FALSE)) dispatched = TRUE;
+    gboolean dispatched = wc_prefs_drain();
     char cfg_path[512], shm_path[512];
     bool use_stat = wc_prefs_dconf_paths(cfg_path, sizeof(cfg_path), shm_path, sizeof(shm_path));
     struct wc_dconf_stamp pre_cfg, pre_shm;
