@@ -6,6 +6,8 @@ Also: a CubeApp base class, small file-dialog helpers, a cube icon generator,
 and CUBE_SHOT=<path> to render the window to a PNG and quit (for testing in
 the headless compositor).
 """
+import ctypes
+import errno
 import os
 import stat
 import sys
@@ -16,7 +18,7 @@ import tempfile
 import time
 from pathlib import Path
 
-APP_VERSION = "0.14.0"
+APP_VERSION = "0.17.1"
 
 import gi
 
@@ -180,10 +182,14 @@ class CubeApp(Adw.Application):
 
     def pick(self):
         win = self.window()
+        if hasattr(win, 'open_picker'):
+            win.open_picker()
+            return
         if getattr(win, 'busy', False):
             return
+        app_id = self.get_application_id() or ''
         pick_files(win, 'Choose files', win.add_files,
-                   'application/pdf' if 'Pdf' in self.get_application_id() else None)
+                   'application/pdf' if ('Pdf' in app_id or 'Lock' in app_id) else None)
 
     def run_current(self):
         win = self.window()
@@ -351,11 +357,39 @@ def unique_path(path: Path) -> Path:
     return candidate
 
 
+_LIBC = None
+_SYS_RENAMEAT2 = {"x86_64": 316, "aarch64": 276}.get(os.uname().machine)
+_RENAME_NOREPLACE = 1
+_AT_FDCWD = -100
+
+
+def _rename_noreplace(src: Path, dst: Path) -> None:
+    global _LIBC
+    if _SYS_RENAMEAT2 is None:
+        raise OSError(errno.ENOSYS, "renameat2 unsupported on this architecture")
+    if _LIBC is None:
+        _LIBC = ctypes.CDLL(None, use_errno=True)
+    ret = _LIBC.syscall(
+        ctypes.c_long(_SYS_RENAMEAT2),
+        ctypes.c_int(_AT_FDCWD),
+        ctypes.c_char_p(os.fsencode(src)),
+        ctypes.c_int(_AT_FDCWD),
+        ctypes.c_char_p(os.fsencode(dst)),
+        ctypes.c_uint(_RENAME_NOREPLACE),
+    )
+    if ret != 0:
+        err = ctypes.get_errno()
+        if err == errno.EEXIST:
+            raise FileExistsError(err, os.strerror(err), str(dst))
+        raise OSError(err, os.strerror(err), str(src), None, str(dst))
+
+
 def write_output(path, writer):
     """Publish a complete private file without replacing any existing directory entry."""
     path = Path(path)
     fd, temporary = tempfile.mkstemp(prefix='.cube-output-', suffix=path.suffix, dir=path.parent)
     os.close(fd)
+    moved = False
     try:
         writer(Path(temporary))
         with open(temporary, 'rb') as stream:
@@ -367,8 +401,21 @@ def write_output(path, writer):
                 return destination
             except FileExistsError:
                 continue
+            except OSError as exc:
+                if exc.errno not in (errno.EPERM, errno.EOPNOTSUPP, errno.EXDEV, errno.EMLINK):
+                    raise
+                try:
+                    _rename_noreplace(Path(temporary), destination)
+                    moved = True
+                    return destination
+                except FileExistsError:
+                    continue
     finally:
-        os.unlink(temporary)
+        if not moved:
+            try:
+                os.unlink(temporary)
+            except FileNotFoundError:
+                pass
 
 
 def run_task(fn, done):

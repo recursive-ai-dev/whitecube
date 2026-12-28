@@ -534,7 +534,8 @@ def bright(args):
          "wc-display\nwc-display --settings", "optional wlr-randr; cube-settings for settings")
 def display(args):
     if args.settings:
-        return detach([BIN / "cube-settings", "--page", "display"], "display")
+        settings_cmd = BIN / "cube-settings" if (BIN / "cube-settings").exists() else "cube-settings"
+        return detach([settings_cmd, "--page", "display"], "display")
     if not args.json and shutil.which("wlr-randr") and os.environ.get("WAYLAND_DISPLAY"):
         return run(["wlr-randr"])
     data = {}
@@ -618,7 +619,10 @@ def audio_backend(request):
         executable({"pipewire": "wpctl", "alsa": "amixer", "cube": "cube-audio"}[request])
         return request
     # Probe read-only; never repeat a failed write using another backend.
-    if shutil.which("wpctl"):
+    # Avoid invoking wpctl (which may block for seconds) when no PipeWire socket is live.
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    pipewire_live = (Path(runtime) / "pipewire-0").exists() if runtime else True
+    if pipewire_live and shutil.which("wpctl"):
         try:
             if run(["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"], capture=True, check=False, timeout=3).returncode == 0:
                 return "pipewire"
@@ -969,8 +973,14 @@ def lock(args):
 
 
 @command("suspend", "Power", "Lock successfully before suspending to RAM",
-         "wc-suspend\nwc-suspend --dry-run", "swaylock, systemctl, sudo")
+         "wc-suspend\nwc-suspend --dry-run", "whitecube-suspend, or swaylock, systemctl, sudo")
 def suspend(args):
+    if shutil.which("whitecube-suspend"):
+        if args.dry_run:
+            print("whitecube-suspend")
+            return
+        run(["whitecube-suspend"], timeout=None)
+        return
     if args.dry_run:
         print("swaylock -f -c ffffff\nsudo systemctl suspend")
         return
@@ -997,7 +1007,8 @@ def power(args):
 @command("logout", "Power", "End your Whitecube session after confirmation",
          "wc-logout\nwc-logout -y\nwc-logout --dry-run", "pkill")
 def logout(args):
-    argv = ["pkill", "-u", str(os.getuid()), "-x", "whitecube"]
+    # Packaged compositor installs as whitecube-compositor (comm truncated to whitecube-compo).
+    argv = ["pkill", "-u", str(os.getuid()), "-x", "whitecube(-compo)?"]
     if args.dry_run:
         print(shlex.join(argv))
         return

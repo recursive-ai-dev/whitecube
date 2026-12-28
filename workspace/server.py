@@ -41,7 +41,7 @@ if str(BASE) not in sys.path:
 from workspace_data import arguments, load_manifests, loopback_url, RunStore
 from session_broker import BrokerError
 
-VERSION = '0.14.0'
+VERSION = '0.17.1'
 MAX_BODY = 131072
 MAX_OUTPUT = 4 * 1024 * 1024
 STATIC_EXTENSIONS = {'.html','.js','.mjs','.css','.json','.png','.jpg','.jpeg','.webp','.gif','.svg','.ico','.woff','.woff2','.ttf','.otf','.mp3','.ogg','.wav','.mp4','.webm','.glb','.gltf','.bin','.wasm','.txt'}
@@ -621,7 +621,7 @@ class Workspace:
 
 
 def lab_status():
-    for path in (Path('/usr/bin/cube-lab'), BASE/'containers/cube-lab'):
+    for path in (Path('/usr/bin/cube-lab'), BASE.parent/'bin/cube-lab', BASE/'containers/cube-lab'):
         if path.is_file():
             try:
                 result = subprocess.run([sys.executable, str(path), 'status'], capture_output=True, text=True, timeout=3)
@@ -635,7 +635,7 @@ def lab_status():
 
 
 def network_status():
-    for path in (Path('/usr/bin/cube-net'), BASE/'network/cube-net'):
+    for path in (Path('/usr/bin/cube-net'), BASE.parent/'net/cube-net', BASE/'network/cube-net'):
         if path.is_file():
             try:
                 result = subprocess.run([sys.executable, str(path), 'status'], capture_output=True, text=True, timeout=3)

@@ -102,7 +102,7 @@ struct tab {
     cairo_surface_t *frame; void *pixels; size_t pixels_size;
     bool busy, layout_pending, relayout, ready, error, history_saved, find_wrapping;
     int http_status;
-    unsigned find_matches;
+    unsigned find_index, find_matches;
 
     unsigned page_focus, interaction_pending;
     unsigned interaction_head; unsigned char interaction_permissions[128];
@@ -802,7 +802,7 @@ static void navigate_tab(struct browser *b, struct tab *t, const char *input, bo
     snprintf(t->url, sizeof(t->url), "%s", url);
     snprintf(t->address, sizeof(t->address), "%s", url);
     if (t == T(b)) b->cursor = strlen(t->address);
-    t->desired_scroll = 0; t->find_y = -1; t->find_matches = 0;
+    t->desired_scroll = 0; t->find_y = -1; t->find_index = 0; t->find_matches = 0;
     snprintf(t->status, sizeof(t->status), "Opening %.500s", url);
     snprintf(t->title, sizeof(t->title), "Loading…");
     if (history) remember_trail(t, url);
@@ -1950,11 +1950,14 @@ static void check_worker_tab(struct browser *b, struct tab *t, bool network) {
             }
         }
     } else if (m.type == CB_FOUND) {
-        t->find_matches = m.c;
+        unsigned idx = m.c >> 16, total = m.c & 0xffffu;
+        t->find_index = idx;
+        t->find_matches = total;
         if (m.a) {
             t->find_y = m.b; t->desired_scroll = m.b; t->find_wrapping = false;
             request_layout_tab(b, t);
-            if (m.c > 0) snprintf(t->status, sizeof(t->status), "%u match%s · Enter next · Shift+Enter prev", m.c, m.c == 1 ? "" : "es");
+            if (total > 0 && idx > 0) snprintf(t->status, sizeof(t->status), "Match %u of %u · Enter next · Shift+Enter prev", idx, total);
+            else if (total > 0) snprintf(t->status, sizeof(t->status), "%u match%s · Enter next · Shift+Enter prev", total, total == 1 ? "" : "es");
             else snprintf(t->status, sizeof(t->status), "Match found · Enter for next");
         } else if (t->find_y >= 0 && !t->find_wrapping) {
             t->find_y = -1; t->find_wrapping = true; find_next(b);
@@ -2267,7 +2270,8 @@ static void draw(void *data, cairo_t *c, int w, int h) {
     if (b->find_visible) {
         box(c, w - 380 * s, b->view_y, 380 * s, 52 * s, dark ? 0x242a34 : 0xefefef);
         char hint[96];
-        if (t->find_matches > 0) snprintf(hint, sizeof hint, "Find (%u matches) · Enter next · Shift+Enter prev · Esc", t->find_matches);
+        if (t->find_matches > 0 && t->find_index > 0) snprintf(hint, sizeof hint, "Find (%u/%u) · Enter next · Shift+Enter prev · Esc", t->find_index, t->find_matches);
+        else if (t->find_matches > 0) snprintf(hint, sizeof hint, "Find (%u match%s) · Enter next · Shift+Enter prev · Esc", t->find_matches, t->find_matches == 1 ? "" : "es");
         else snprintf(hint, sizeof hint, "Find in page · Enter next · Shift+Enter prev · Esc");
         text(c, w - 366 * s, b->view_y + 7 * s, hint, 10 * s, muted, 354 * s, false);
         text(c, w - 366 * s, b->view_y + 25 * s, *t->find ? t->find : "Type to find…", 13 * s, ink, 354 * s, false);
@@ -2729,7 +2733,7 @@ static void key(void *data, xkb_keysym_t sym, const char *utf8, bool ctrl, bool 
     else if ((ctrl && lower == XKB_KEY_r) || sym == XKB_KEY_F5) navigate(b, t->url, false, false);
     else if (ctrl && lower == XKB_KEY_f && !(b->config_ui.active && !strcmp(t->url, "about:config"))) {
         blur_page(b); b->find_visible = true; b->find_focus = true; b->address_focus = false;
-        t->find[0] = 0; t->find_y = -1; t->find_wrapping = false; t->find_matches = 0;
+        t->find[0] = 0; t->find_y = -1; t->find_wrapping = false; t->find_index = 0; t->find_matches = 0;
     } else if (sym == XKB_KEY_F3) find_step(b, shift);
     else if (alt && sym == XKB_KEY_Left) go(b, -1);
     else if (alt && sym == XKB_KEY_Right) go(b, 1);

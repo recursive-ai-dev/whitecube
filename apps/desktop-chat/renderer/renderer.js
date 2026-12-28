@@ -249,15 +249,19 @@ async function send() {
   const bubble = appendBubble('user', text);
   currentAssistantEl = null;
   setSending(true);
-  function restoreDraft() {
-    bubble.classList.add('failed-send');
+  function restoreDraft(removeBubble = false) {
+    if (removeBubble) bubble.remove();
+    else bubble.classList.add('failed-send');
     if (!inputEl.value) { inputEl.value = text; saveDraft(); }
   }
   try {
     const result = await window.api.sendMessage(text);
-    if (result?.ok === false) restoreDraft();
+    if (result?.ok === false) {
+      if (result.persisted === false) restoreDraft(true);
+      else if (!result.cancelled) bubble.classList.add('failed-send');
+    }
   }
-  catch (err) { restoreDraft(); finishAssistant(); appendBubble('error', err.message || String(err)); setSending(false); }
+  catch (err) { restoreDraft(true); finishAssistant(); appendBubble('error', err.message || String(err)); setSending(false); }
 }
 
 sendBtn.addEventListener('click', send);

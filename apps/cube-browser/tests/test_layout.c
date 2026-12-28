@@ -138,4 +138,20 @@ static void modern_css_and_elements(void){
     assert(det->open);
     cb_page_free(p);
 }
-int main(void){image_placeholders();effective_zoom_limits();variables_and_selectors();flexible_rows();grid_and_position();clipping_and_recovery();modern_css_and_elements();puts("layout compatibility passed");}
+static void fixed_position_hit_after_scroll(void){
+    struct cb_page *p=page(
+        "<body style='margin:0'>"
+        "<div style='position:fixed;top:0;left:0;width:200px;height:40px'>"
+        "<a id=nav href='https://example.test/nav' style='display:block;width:200px;height:40px'>Nav</a>"
+        "</div>"
+        "<div style='height:2000px'></div>"
+        "</body>");
+    cb_page_set_scroll(p, 500);
+    const char *url=cb_page_link_at(p, 20, 515);
+    assert(url && !strcmp(url, "https://example.test/nav"));
+    struct cb_interaction res;
+    assert(!cb_page_interact(p, CB_INTERACT_CLICK, 20, 515, "", &res));
+    assert(res.kind==CB_INTERACTION_NAVIGATE && !strcmp(res.text, "https://example.test/nav"));
+    cb_page_free(p);
+}
+int main(void){image_placeholders();effective_zoom_limits();variables_and_selectors();flexible_rows();grid_and_position();clipping_and_recovery();modern_css_and_elements();fixed_position_hit_after_scroll();puts("layout compatibility passed");}

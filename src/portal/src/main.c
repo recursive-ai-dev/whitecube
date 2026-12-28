@@ -21,6 +21,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/inotify.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/signalfd.h>
@@ -256,7 +257,8 @@ static const char *infer_interface(const char *member)
     if (!strcmp(member, "Get") || !strcmp(member, "GetAll") ||
         !strcmp(member, "Set"))
         return "org.freedesktop.DBus.Properties";
-    if (!strcmp(member, "Read") || !strcmp(member, "ReadAll"))
+    if (!strcmp(member, "Read") || !strcmp(member, "ReadOne") ||
+        !strcmp(member, "ReadAll"))
         return "org.freedesktop.portal.Settings";
     if (!strcmp(member, "OpenFile") || !strcmp(member, "SaveFile"))
         return "org.freedesktop.portal.FileChooser";
@@ -437,10 +439,111 @@ static void handle_signals(wc_portal *p, int fd)
     }
 }
 
+struct settings_watch {
+    int fd;
+    int wd_cfg_dir;
+    int wd_cfg_parent;
+    int wd_state_dir;
+    int wd_state_parent;
+    int wd_etc;
+};
+
+static void watch_arm_dir(int fd, const char *dir, const char *parent,
+                          int *wd_dir, int *wd_parent)
+{
+    uint32_t child_mask = IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE |
+                          IN_DELETE | IN_ATTRIB | IN_DELETE_SELF | IN_MOVE_SELF;
+    uint32_t parent_mask = IN_CREATE | IN_MOVED_TO;
+
+    if (fd < 0)
+        return;
+    if (*wd_dir < 0 && dir && dir[0])
+        *wd_dir = inotify_add_watch(fd, dir, child_mask);
+    if (*wd_dir >= 0) {
+        if (*wd_parent >= 0) {
+            inotify_rm_watch(fd, *wd_parent);
+            *wd_parent = -1;
+        }
+    } else if (*wd_parent < 0 && parent && parent[0]) {
+        *wd_parent = inotify_add_watch(fd, parent, parent_mask);
+    }
+}
+
+static void settings_watch_refresh(wc_portal *p, struct settings_watch *sw)
+{
+    char cfg_parent[PATH_MAX], cfg_dir[PATH_MAX];
+    char st_parent[PATH_MAX], st_dir[PATH_MAX];
+    const char *xdg_cfg = getenv("XDG_CONFIG_HOME");
+    const char *xdg_state = getenv("XDG_STATE_HOME");
+
+    if (sw->fd < 0)
+        return;
+    cfg_parent[0] = cfg_dir[0] = st_parent[0] = st_dir[0] = 0;
+    if (xdg_cfg && wc_is_absolute_path(xdg_cfg)) {
+        wc_fmt(cfg_parent, sizeof cfg_parent, "%s", xdg_cfg);
+        wc_fmt(cfg_dir, sizeof cfg_dir, "%s/whitecube", xdg_cfg);
+    } else if (p->home[0]) {
+        wc_fmt(cfg_parent, sizeof cfg_parent, "%s/.config", p->home);
+        wc_fmt(cfg_dir, sizeof cfg_dir, "%s/.config/whitecube", p->home);
+    }
+    if (xdg_state && wc_is_absolute_path(xdg_state)) {
+        wc_fmt(st_parent, sizeof st_parent, "%s", xdg_state);
+        wc_fmt(st_dir, sizeof st_dir, "%s/whitecube", xdg_state);
+    } else if (p->home[0]) {
+        wc_fmt(st_parent, sizeof st_parent, "%s/.local/state", p->home);
+        wc_fmt(st_dir, sizeof st_dir, "%s/.local/state/whitecube", p->home);
+    }
+    watch_arm_dir(sw->fd, cfg_dir, cfg_parent, &sw->wd_cfg_dir, &sw->wd_cfg_parent);
+    watch_arm_dir(sw->fd, st_dir, st_parent, &sw->wd_state_dir, &sw->wd_state_parent);
+    if (sw->wd_etc < 0)
+        sw->wd_etc = inotify_add_watch(sw->fd, "/etc/whitecube",
+                                       IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE | IN_DELETE | IN_ATTRIB);
+}
+
+static void settings_watch_open(wc_portal *p, struct settings_watch *sw)
+{
+    sw->fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    sw->wd_cfg_dir = sw->wd_cfg_parent = -1;
+    sw->wd_state_dir = sw->wd_state_parent = -1;
+    sw->wd_etc = -1;
+    settings_watch_refresh(p, sw);
+}
+
+static void settings_watch_drain(wc_portal *p, struct settings_watch *sw)
+{
+    char buf[4096] __attribute__((aligned(__alignof__(struct inotify_event))));
+    bool need_rearm = false;
+
+    for (;;) {
+        ssize_t n = read(sw->fd, buf, sizeof buf);
+        if (n <= 0)
+            break;
+        for (ssize_t off = 0; off < n; ) {
+            const struct inotify_event *ev = (const struct inotify_event *)(buf + off);
+            if (ev->mask & (IN_DELETE_SELF | IN_MOVE_SELF | IN_IGNORED)) {
+                if (ev->wd == sw->wd_cfg_dir) sw->wd_cfg_dir = -1;
+                if (ev->wd == sw->wd_state_dir) sw->wd_state_dir = -1;
+                if (ev->wd == sw->wd_etc) sw->wd_etc = -1;
+                need_rearm = true;
+            }
+            if (ev->wd == sw->wd_cfg_parent || ev->wd == sw->wd_state_parent)
+                need_rearm = true;
+            off += (ssize_t)(sizeof(*ev) + ev->len);
+        }
+    }
+    if (need_rearm)
+        settings_watch_refresh(p, sw);
+    wc_settings_sync(p, true);
+}
+
 static void run_loop(wc_portal *p, int sigfd)
 {
+    struct settings_watch sw;
+    settings_watch_open(p, &sw);
+
     while (p->running && !p->bus.dead) {
-        struct pollfd fds[2];
+        struct pollfd fds[3];
+        nfds_t nfds = 2;
         int timeout = -1;
         int64_t now = wc_now_ms();
         int64_t next = wc_req_next_deadline(p);
@@ -462,8 +565,14 @@ static void run_loop(wc_portal *p, int sigfd)
         fds[1].fd = sigfd;
         fds[1].events = POLLIN;
         fds[1].revents = 0;
+        if (sw.fd >= 0) {
+            fds[2].fd = sw.fd;
+            fds[2].events = POLLIN;
+            fds[2].revents = 0;
+            nfds = 3;
+        }
 
-        rc = poll(fds, 2, timeout);
+        rc = poll(fds, nfds, timeout);
         if (rc < 0) {
             if (errno == EINTR)
                 continue;
@@ -472,6 +581,8 @@ static void run_loop(wc_portal *p, int sigfd)
         }
         if (fds[1].revents & POLLIN)
             handle_signals(p, sigfd);
+        if (nfds == 3 && (fds[2].revents & POLLIN))
+            settings_watch_drain(p, &sw);
 
         if (fds[0].revents & POLLOUT)
             (void)wc_bus_flush(&p->bus);
@@ -484,10 +595,16 @@ static void run_loop(wc_portal *p, int sigfd)
                     dispatch(p, &m);
                     wc_msg_clear(&m);
                 }
+                if (n < 0) {
+                    wc_err("malformed message from bus, disconnecting");
+                    p->bus.dead = true;
+                }
             }
         }
         (void)wc_bus_flush(&p->bus);
     }
+    if (sw.fd >= 0)
+        close(sw.fd);
 }
 
 int main(int argc, char **argv)

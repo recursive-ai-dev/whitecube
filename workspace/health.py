@@ -21,12 +21,12 @@ import time
 BASE = Path(__file__).resolve().parent
 if str(BASE) not in sys.path:
     sys.path.insert(0, str(BASE))
-VERSION = '0.14.0'
+VERSION = '0.17.1'
 ROLES = ('bash', 'web', 'build', 'clean')
 BIN = Path('/usr/bin')
 SMOKE_REPORT = Path('/var/lib/whitecube/health/containers.json')
 THERMAL = Path('/sys/class/thermal')
-BINARY_NAMES = ('whitecube', 'cube-ca', 'cube-scripts', 'whitecube-web', 'cube-net', 'cube-lab')
+BINARY_NAMES = ('whitecube-compositor', 'cube-ca', 'cube-scripts', 'whitecube-web', 'cube-net', 'cube-lab')
 
 
 def utc_now():
@@ -288,8 +288,16 @@ def container_checks():
     return result
 
 
+def _binary_present(name):
+    if os.access(BIN / name, os.X_OK):
+        return True
+    if name == 'whitecube-compositor' and os.access(BIN / 'whitecube', os.X_OK):
+        return True
+    return False
+
+
 def health_report(projects=None):
-    missing = [name for name in BINARY_NAMES if not os.access(BIN / name, os.X_OK)]
+    missing = [name for name in BINARY_NAMES if not _binary_present(name)]
     if not shutil.which('foot'):
         missing.append('foot')
     checks = [check('desktop-binaries', 'Desktop and panel programs', 'pending' if missing else 'pass',

@@ -43,6 +43,7 @@ int cb_page_set_resource(struct cb_page *page, size_t index, const void *bytes,
 void cb_page_set_environment(struct cb_page *page, int physical_height,
                               int reduced_motion, int strong_contrast);
 void cb_page_layout(struct cb_page *page, int width, double zoom);
+void cb_page_set_scroll(struct cb_page *page, double scroll);
 void cb_page_paint(struct cb_page *page, cairo_t *cr, double scroll, int viewport_height);
 const char *cb_page_title(const struct cb_page *page);
 double cb_page_height(const struct cb_page *page);

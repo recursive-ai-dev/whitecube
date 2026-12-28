@@ -36,6 +36,7 @@ static int frame(int socket,struct cb_page *page,struct cb_dom *dom,const struct
     double height=cb_page_height(page);scroll=fmax(0,fmin(scroll,fmax(0,height-h)));
     if(cb_dom_viewport(dom,scroll))cb_page_layout(page,w,zoom);
     height=cb_page_height(page);scroll=fmin(scroll,fmax(0,height-h));
+    cb_page_set_scroll(page,scroll);
     size_t size=(size_t)w*h*4;int fd=cb_memfd("cube-frame",size);if(fd<0)return -1;
     pid_t parent=getpid(),pid=fork();
     if(pid==0){

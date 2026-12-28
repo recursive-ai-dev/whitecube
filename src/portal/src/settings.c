@@ -92,81 +92,125 @@ static bool parse_hex6(const char *s, unsigned *r, unsigned *g, unsigned *b)
     return true;
 }
 
-struct portal_file_cache {
-    bool valid;
-    char path[PATH_MAX];
+struct portal_stat_stamp {
     bool exists;
+    char path[PATH_MAX];
     dev_t dev; ino_t ino; off_t size;
     struct timespec mtim;
+};
+
+struct portal_file_cache {
+    bool valid;
+    struct portal_stat_stamp a;
+    struct portal_stat_stamp b;
     uint32_t value;
 };
 
-static bool resolve_config_path(wc_portal *p, char *out, size_t cap, bool *allow_root, struct stat *st_out)
+static bool stamp_same(const struct portal_stat_stamp *x,
+                       const struct portal_stat_stamp *y)
+{
+    if (x->exists != y->exists) return false;
+    if (!x->exists) return true;
+    return !strcmp(x->path, y->path) &&
+           x->dev == y->dev && x->ino == y->ino && x->size == y->size &&
+           x->mtim.tv_sec == y->mtim.tv_sec &&
+           x->mtim.tv_nsec == y->mtim.tv_nsec;
+}
+
+static void stamp_from_stat(struct portal_stat_stamp *out, const char *path,
+                            bool exists, const struct stat *st)
+{
+    out->exists = exists;
+    snprintf(out->path, sizeof out->path, "%s", path ? path : "");
+    if (exists && st) {
+        out->dev = st->st_dev; out->ino = st->st_ino;
+        out->size = st->st_size; out->mtim = st->st_mtim;
+    } else {
+        out->dev = 0; out->ino = 0; out->size = 0;
+        out->mtim.tv_sec = 0; out->mtim.tv_nsec = 0;
+    }
+}
+
+static bool resolve_user_config_path(wc_portal *p, char *out, size_t cap, struct stat *st_out)
 {
     const char *xdg_cfg = getenv("XDG_CONFIG_HOME");
     if (xdg_cfg && wc_is_absolute_path(xdg_cfg) &&
         wc_fmt(out, cap, "%s/whitecube/config", xdg_cfg) && stat(out, st_out) == 0) {
-        *allow_root = false; return true;
+        return true;
     }
     if (p->home[0] && wc_fmt(out, cap, "%s/.config/whitecube/config", p->home) && stat(out, st_out) == 0) {
-        *allow_root = false; return true;
+        return true;
     }
-    if (stat("/etc/whitecube/config", st_out) == 0 && wc_fmt(out, cap, "%s", "/etc/whitecube/config")) {
-        *allow_root = true; return true;
-    }
-    out[0] = 0; *allow_root = false;
+    out[0] = 0;
     return false;
+}
+
+static void parse_color_config_file(const char *path, bool allow_root, uint32_t *result)
+{
+    char buf[16384];
+    char *line, *save = NULL;
+    bool has_explicit = false;
+    uint32_t explicit_val = 0;
+    bool has_bg = false;
+    uint32_t bg_val = 0;
+
+    if (!read_safe_file(path, buf, sizeof buf, allow_root))
+        return;
+    for (line = strtok_r(buf, "\r\n", &save); line; line = strtok_r(NULL, "\r\n", &save)) {
+        char *eq, *k, *v, *end;
+        while (*line == ' ' || *line == '\t') line++;
+        if (!*line || *line == '#') continue;
+        eq = strchr(line, '=');
+        if (!eq) continue;
+        *eq = 0;
+        k = line;
+        v = eq + 1;
+        end = eq;
+        while (end > k && (end[-1] == ' ' || end[-1] == '\t')) *--end = 0;
+        while (*v == ' ' || *v == '\t') v++;
+        end = v + strlen(v);
+        while (end > v && (end[-1] == ' ' || end[-1] == '\t')) *--end = 0;
+        if (!strcmp(k, "color_scheme")) {
+            if (!strcmp(v, "dark") || !strcmp(v, "1")) { explicit_val = 1; has_explicit = true; }
+            else if (!strcmp(v, "light") || !strcmp(v, "2")) { explicit_val = 2; has_explicit = true; }
+            else if (!strcmp(v, "none") || !strcmp(v, "0")) { explicit_val = 0; has_explicit = true; }
+        } else if (!strcmp(k, "bg")) {
+            unsigned r, g, b;
+            if (parse_hex6(v, &r, &g, &b)) {
+                double lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                bg_val = (lum >= 128.0) ? 2u : 1u;
+                has_bg = true;
+            }
+        }
+    }
+    if (has_explicit) *result = explicit_val;
+    else if (has_bg) *result = bg_val;
 }
 
 static uint32_t detect_color_scheme(wc_portal *p, uint32_t fallback)
 {
     static struct portal_file_cache cache;
-    char path[PATH_MAX];
-    bool allow_root = false;
-    struct stat st;
-    bool exists = resolve_config_path(p, path, sizeof path, &allow_root, &st);
-    if (cache.valid && cache.exists == exists && !strcmp(cache.path, path) &&
-        (!exists || (st.st_dev == cache.dev && st.st_ino == cache.ino &&
-                     st.st_size == cache.size &&
-                     st.st_mtim.tv_sec == cache.mtim.tv_sec &&
-                     st.st_mtim.tv_nsec == cache.mtim.tv_nsec))) {
-        return cache.value;
-    }
+    char user_path[PATH_MAX];
+    struct stat sys_st, user_st;
+    bool sys_exists = (stat("/etc/whitecube/config", &sys_st) == 0);
+    bool user_exists = resolve_user_config_path(p, user_path, sizeof user_path, &user_st);
+    struct portal_stat_stamp sa, sb;
+    stamp_from_stat(&sa, "/etc/whitecube/config", sys_exists, &sys_st);
+    stamp_from_stat(&sb, user_path, user_exists, &user_st);
 
-    char buf[16384];
-    char *line, *save = NULL;
+    if (cache.valid && stamp_same(&cache.a, &sa) && stamp_same(&cache.b, &sb))
+        return cache.value;
+
     uint32_t result = fallback;
-    if (exists && read_safe_file(path, buf, sizeof buf, allow_root)) {
-        for (line = strtok_r(buf, "\r\n", &save); line; line = strtok_r(NULL, "\r\n", &save)) {
-            char *eq, *k, *v, *end;
-            while (*line == ' ' || *line == '\t') line++;
-            if (!*line || *line == '#') continue;
-            eq = strchr(line, '=');
-            if (!eq) continue;
-            *eq = 0;
-            k = line;
-            v = eq + 1;
-            end = eq;
-            while (end > k && (end[-1] == ' ' || end[-1] == '\t')) *--end = 0;
-            while (*v == ' ' || *v == '\t') v++;
-            end = v + strlen(v);
-            while (end > v && (end[-1] == ' ' || end[-1] == '\t')) *--end = 0;
-            if (!strcmp(k, "color_scheme")) {
-                if (!strcmp(v, "dark") || !strcmp(v, "1")) { result = 1; break; }
-                if (!strcmp(v, "light") || !strcmp(v, "2")) { result = 2; break; }
-                if (!strcmp(v, "none") || !strcmp(v, "0")) { result = 0; break; }
-            } else if (!strcmp(k, "bg")) {
-                unsigned r, g, b;
-                if (parse_hex6(v, &r, &g, &b)) {
-                    double lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-                    result = (lum >= 128.0) ? 2u : 1u;
-                }
-            }
-        }
-    }
-    cache.valid = true; cache.exists = exists; cache.value = result;
-    snprintf(cache.path, sizeof cache.path, "%s", path);
-    if (exists) { cache.dev = st.st_dev; cache.ino = st.st_ino; cache.size = st.st_size; cache.mtim = st.st_mtim; }
+    if (sys_exists)
+        parse_color_config_file("/etc/whitecube/config", true, &result);
+    if (user_exists)
+        parse_color_config_file(user_path, false, &result);
+
+    cache.valid = true;
+    cache.a = sa;
+    cache.b = sb;
+    cache.value = result;
     return result;
 }
 
@@ -188,32 +232,43 @@ static uint32_t detect_contrast(wc_portal *p, uint32_t fallback)
     char path[PATH_MAX];
     struct stat st;
     bool exists = resolve_acc_path(p, path, sizeof path, &st);
-    if (cache.valid && cache.exists == exists && !strcmp(cache.path, path) &&
-        (!exists || (st.st_dev == cache.dev && st.st_ino == cache.ino &&
-                     st.st_size == cache.size &&
-                     st.st_mtim.tv_sec == cache.mtim.tv_sec &&
-                     st.st_mtim.tv_nsec == cache.mtim.tv_nsec))) {
+    struct portal_stat_stamp sa;
+    stamp_from_stat(&sa, path, exists, &st);
+    if (cache.valid && stamp_same(&cache.a, &sa))
         return cache.value;
-    }
 
     char buf[16384];
     uint32_t result = fallback;
     if (exists && read_safe_file(path, buf, sizeof buf, false)) {
         const char *q = strstr(buf, "\"contrast\"");
+        bool matched = false;
         if (q) {
             q += 10;
             while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') q++;
             if (*q == ':') {
                 q++;
                 while (*q == ' ' || *q == '\t' || *q == '\r' || *q == '\n') q++;
-                if (!strncmp(q, "\"strong\"", 8)) result = 1;
-                else if (!strncmp(q, "\"normal\"", 8)) result = 0;
+                if (!strncmp(q, "\"strong\"", 8)) { result = 1; matched = true; }
+                else if (!strncmp(q, "\"normal\"", 8)) { result = 0; matched = true; }
+            }
+        }
+        if (!matched) {
+            const char *h = strstr(buf, "\"high_contrast\"");
+            if (h) {
+                h += 15;
+                while (*h == ' ' || *h == '\t' || *h == '\r' || *h == '\n') h++;
+                if (*h == ':') {
+                    h++;
+                    while (*h == ' ' || *h == '\t' || *h == '\r' || *h == '\n') h++;
+                    if (!strncmp(h, "true", 4)) result = 1;
+                    else if (!strncmp(h, "false", 5)) result = 0;
+                }
             }
         }
     }
-    cache.valid = true; cache.exists = exists; cache.value = result;
-    snprintf(cache.path, sizeof cache.path, "%s", path);
-    if (exists) { cache.dev = st.st_dev; cache.ino = st.st_ino; cache.size = st.st_size; cache.mtim = st.st_mtim; }
+    cache.valid = true;
+    cache.a = sa;
+    cache.value = result;
     return result;
 }
 
@@ -308,6 +363,45 @@ static void settings_read_impl(wc_portal *p, const wc_msg *m, bool double_wrap)
     wc_w_free(&w);
 }
 
+static bool ns_matches_appearance(const char *pat)
+{
+    size_t len;
+    if (!pat || !*pat || !strcmp(pat, "*") || !strcmp(pat, NS_APPEARANCE))
+        return true;
+    len = strlen(pat);
+    if (len >= 2 && pat[len - 1] == '*' && pat[len - 2] == '.') {
+        size_t plen = len - 2;
+        return !strncmp(NS_APPEARANCE, pat, plen) &&
+               (NS_APPEARANCE[plen] == '\0' || NS_APPEARANCE[plen] == '.');
+    }
+    return false;
+}
+
+static bool ns_is_glob(const char *pat)
+{
+    return !pat || !*pat || strchr(pat, '*') != NULL;
+}
+
+static void emit_appearance_ns(wc_portal *p, wc_writer *w)
+{
+    static const setting_key keys[] = { KEY_COLOR_SCHEME, KEY_ACCENT_COLOR,
+                                        KEY_CONTRAST };
+    static const char *const names[] = { "color-scheme", "accent-color",
+                                         "contrast" };
+    wc_array_mark inner;
+    size_t j;
+
+    wc_w_struct_begin(w);
+    wc_w_string(w, NS_APPEARANCE);
+    inner = wc_w_array_begin(w, 8);          /* a{sv} */
+    for (j = 0; j < sizeof keys / sizeof keys[0]; j++) {
+        wc_w_struct_begin(w);
+        wc_w_string(w, names[j]);
+        write_value(p, w, keys[j]);
+    }
+    wc_w_array_end(w, inner);
+}
+
 /* Settings.ReadAll(in as namespaces) -> (out a{sa{sv}} values) */
 static void settings_read_all(wc_portal *p, const wc_msg *m)
 {
@@ -317,8 +411,7 @@ static void settings_read_all(wc_portal *p, const wc_msg *m)
     wc_writer w;
     const char *namespaces[WC_VALUE_MAX_ITEMS];
     size_t n_ns = 0, i;
-    static const setting_key keys[] = { KEY_COLOR_SCHEME, KEY_ACCENT_COLOR,
-                                        KEY_CONTRAST };
+    bool emitted_appearance = false;
 
     wc_settings_sync(p, p->running);
     wc_r_init(&r, m->body, m->body_len, m->big_endian);
@@ -340,26 +433,30 @@ static void settings_read_all(wc_portal *p, const wc_msg *m)
     dict = wc_w_array_begin(&w, 8);          /* a{sa{sv}} */
     if (n_ns == 0) {
         /* Empty list means "everything we know about". */
-        namespaces[n_ns++] = NS_APPEARANCE;
-    }
-    for (i = 0; i < n_ns; i++) {
-        size_t j;
-        bool known = !strcmp(namespaces[i], NS_APPEARANCE);
-
-        wc_w_struct_begin(&w);
-        wc_w_string(&w, namespaces[i]);
-        inner = wc_w_array_begin(&w, 8);     /* a{sv} */
-        if (known) {
-            for (j = 0; j < sizeof keys / sizeof keys[0]; j++) {
-                static const char *const names[] = { "color-scheme",
-                                                     "accent-color",
-                                                     "contrast" };
-                wc_w_struct_begin(&w);
-                wc_w_string(&w, names[j]);
-                write_value(p, &w, keys[j]);
+        emit_appearance_ns(p, &w);
+    } else {
+        for (i = 0; i < n_ns; i++) {
+            if (ns_matches_appearance(namespaces[i])) {
+                if (!emitted_appearance) {
+                    emit_appearance_ns(p, &w);
+                    emitted_appearance = true;
+                }
+            } else if (!ns_is_glob(namespaces[i])) {
+                bool dup = false;
+                for (size_t k = 0; k < i; k++) {
+                    if (!strcmp(namespaces[k], namespaces[i])) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) {
+                    wc_w_struct_begin(&w);
+                    wc_w_string(&w, namespaces[i]);
+                    inner = wc_w_array_begin(&w, 8); /* a{sv} */
+                    wc_w_array_end(&w, inner);
+                }
             }
         }
-        wc_w_array_end(&w, inner);
     }
     wc_w_array_end(&w, dict);
 

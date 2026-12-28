@@ -274,7 +274,7 @@ void wc_close_inherited_fds(void)
         (void)close(fd);
 }
 
-pid_t wc_spawn(char *const argv[])
+pid_t wc_spawn_opts(char *const argv[], bool kill_on_exit)
 {
     pid_t pid;
 
@@ -302,10 +302,13 @@ pid_t wc_spawn(char *const argv[])
         (void)signal(SIGINT, SIG_DFL);
         (void)signal(SIGHUP, SIG_DFL);
         (void)setsid();
-        /* If the portal dies, do not leave a floating picker behind. */
-        (void)prctl(PR_SET_PDEATHSIG, SIGTERM);
-        if (getppid() == 1)
-            _exit(127);
+        /* Tie ephemeral helper pickers to the portal lifetime, but never kill
+         * detached user applications such as browsers launched via OpenURI. */
+        if (kill_on_exit) {
+            (void)prctl(PR_SET_PDEATHSIG, SIGTERM);
+            if (getppid() == 1)
+                _exit(127);
+        }
         wc_close_inherited_fds();
         fd = open("/dev/null", O_RDONLY | O_CLOEXEC);
         if (fd >= 0) {
@@ -319,6 +322,11 @@ pid_t wc_spawn(char *const argv[])
         execve(argv[0], argv, environ);
         _exit(127);
     }
+}
+
+pid_t wc_spawn(char *const argv[])
+{
+    return wc_spawn_opts(argv, true);
 }
 
 bool wc_find_exec(const char *name, char *out, size_t cap)

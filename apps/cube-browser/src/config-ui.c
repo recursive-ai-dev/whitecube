@@ -461,6 +461,10 @@ void cb_config_ui_draw(struct cb_config_ui *ui, const struct cb_prefs *prefs,
     double rows_y = cur_y + 28 * s;
     double rh = row_height(s);
     size_t vis = visible_rows(ui, h, s);
+    if (ui->follow_selection) {
+        ensure_visible(ui, h, s);
+        ui->follow_selection = false;
+    }
     if (ui->scroll > ui->count) ui->scroll = 0;
 
     if (ui->count == 0) {
@@ -672,23 +676,24 @@ int cb_config_ui_key(struct cb_config_ui *ui, struct cb_prefs *prefs,
         return 0;
     }
     if (sym == XKB_KEY_Down) {
-        if (ui->count && ui->selected + 1 < ui->count) ui->selected++;
+        if (ui->count && ui->selected + 1 < ui->count) { ui->selected++; ui->follow_selection = true; }
         return 0;
     }
     if (sym == XKB_KEY_Up) {
-        if (ui->selected > 0) ui->selected--;
+        if (ui->selected > 0) { ui->selected--; ui->follow_selection = true; }
         return 0;
     }
     if (sym == XKB_KEY_Page_Down) {
-        if (ui->count) ui->selected = ui->selected + 10 < ui->count ? ui->selected + 10 : ui->count - 1;
+        if (ui->count) { ui->selected = ui->selected + 10 < ui->count ? ui->selected + 10 : ui->count - 1; ui->follow_selection = true; }
         return 0;
     }
     if (sym == XKB_KEY_Page_Up) {
         ui->selected = ui->selected > 10 ? ui->selected - 10 : 0;
+        ui->follow_selection = true;
         return 0;
     }
-    if (sym == XKB_KEY_Home) { ui->selected = 0; ui->scroll = 0; return 0; }
-    if (sym == XKB_KEY_End && ui->count) { ui->selected = ui->count - 1; return 0; }
+    if (sym == XKB_KEY_Home) { ui->selected = 0; ui->scroll = 0; ui->follow_selection = true; return 0; }
+    if (sym == XKB_KEY_End && ui->count) { ui->selected = ui->count - 1; ui->follow_selection = true; return 0; }
     if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter || sym == XKB_KEY_space) {
         return activate_selected(ui, prefs);
     }

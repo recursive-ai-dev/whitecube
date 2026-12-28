@@ -169,6 +169,7 @@ class HashWindow(Adw.ApplicationWindow):
         super().__init__(application=app, title="Cube Hash",
                          default_width=620, default_height=780)
         self.results: list[tuple[Path, str]] = []
+        self.result_algos: dict[Path, str] = {}
         self.manifest: dict[str, tuple[str, str]] | None = None
         self.busy = False
         self.cancel = threading.Event()
@@ -247,6 +248,15 @@ class HashWindow(Adw.ApplicationWindow):
         if not self.busy:
             self.files.add_paths(paths)
 
+    def _manifest_entry(self, path: Path):
+        if not self.manifest:
+            return None
+        entry = self.manifest.get(str(path)) or self.manifest.get(path.name)
+        if entry is None:
+            matches = [v for k, v in self.manifest.items() if Path(k).name == path.name]
+            entry = matches[0] if len(matches) == 1 else None
+        return entry
+
     def on_load_manifest(self, _b):
         if self.busy:
             return
@@ -262,6 +272,13 @@ class HashWindow(Adw.ApplicationWindow):
                 self.status.set_text(f'Manifest error: {exc}')
                 return
             self.manifest = manifest
+            manifest_algos = {entry_algo for _, entry_algo in manifest.values()}
+            if len(manifest_algos) == 1:
+                only_algo = next(iter(manifest_algos))
+                for idx, (_, code) in enumerate(ALGOS):
+                    if code == only_algo and self.algo.get_selected() != idx:
+                        self.algo.set_selected(idx)
+                        break
             if not self.files.paths:
                 resolved = []
                 base = mpath.parent.resolve()
@@ -271,7 +288,12 @@ class HashWindow(Adw.ApplicationWindow):
                         resolved.append(candidate)
                 if resolved:
                     self.files.add_paths(resolved)
-            if self.results:
+            algo_mismatch = any(
+                (entry := self._manifest_entry(p)) is not None
+                and self.result_algos.get(p, self.result_algo) != entry[1]
+                for p, _ in self.results
+            )
+            if self.results and not algo_mismatch:
                 self.show_results()
             elif self.files.paths:
                 self.compute()
@@ -283,6 +305,7 @@ class HashWindow(Adw.ApplicationWindow):
     def invalidate(self, *_):
         if not self.busy:
             self.results = []
+            self.result_algos = {}
             self.show_results()
             self.on_change()
 
@@ -301,6 +324,11 @@ class HashWindow(Adw.ApplicationWindow):
             return
         paths, algo = list(self.files.paths), ALGOS[self.algo.get_selected()][1]
         self.result_algo = algo
+        file_algos = {
+            p: (entry[1] if (entry := self._manifest_entry(p)) is not None else algo)
+            for p in paths
+        }
+        self.result_algos = file_algos
         self.busy = True
         self.cancel.clear()
         self.files.set_sensitive(False)
@@ -320,7 +348,7 @@ class HashWindow(Adw.ApplicationWindow):
                 if self.cancel.is_set():
                     break
                 try:
-                    out.append((p, hash_file(p, algo, lambda f, i=i: bump(f, i), self.cancel)))
+                    out.append((p, hash_file(p, file_algos[p], lambda f, i=i: bump(f, i), self.cancel)))
                 except InterruptedError:
                     break
                 except (OSError, ValueError) as exc:
@@ -362,15 +390,13 @@ class HashWindow(Adw.ApplicationWindow):
                 badge.add_css_class("cube-ok" if ok else "cube-bad")
                 row.add_suffix(badge)
             elif self.manifest and not digest.startswith("error"):
-                entry = self.manifest.get(str(path)) or self.manifest.get(path.name)
-                if entry is None:
-                    matches = [v for k, v in self.manifest.items() if Path(k).name == path.name]
-                    entry = matches[0] if len(matches) == 1 else None
+                entry = self._manifest_entry(path)
                 if entry is None:
                     badge = Gtk.Label(label="UNLISTED", valign=Gtk.Align.CENTER)
                     badge.add_css_class("dim-label")
                 else:
-                    ok = (entry[1] == self.result_algo and digest == entry[0])
+                    file_algo = self.result_algos.get(path, self.result_algo)
+                    ok = (entry[1] == file_algo and digest == entry[0])
                     badge = Gtk.Label(label="MATCH" if ok else "NO MATCH", valign=Gtk.Align.CENTER)
                     badge.add_css_class("cube-ok" if ok else "cube-bad")
                 row.add_suffix(badge)

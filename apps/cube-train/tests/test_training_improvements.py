@@ -355,6 +355,26 @@ class WatchdogAndPacingTests(unittest.TestCase):
         child.terminate.side_effect = ProcessLookupError()
         watchdog.stop_child(child, 1)
 
+    def test_watchdog_supervises_cpu_only_runs_when_gpu_probe_is_none(self):
+        with tempfile.TemporaryDirectory() as temp:
+            run = Path(temp) / 'run'
+            run.mkdir()
+            child = Mock()
+            child.poll.return_value = None
+            child.wait.side_effect = [subprocess.TimeoutExpired('train', .01), 0]
+            def launch(command, env):
+                Path(env['TENSEGRITY_RUN_REPORT']).write_text(str(run))
+                return child
+            with patch.dict(os.environ, {'XDG_STATE_HOME': temp}), \
+                 patch.object(watchdog.subprocess, 'Popen', side_effect=launch):
+                result = watchdog.supervise(['unused'], probe=None,
+                                            cpu_probe=Mock(side_effect=[55, 92]),
+                                            max_cpu_temp=85, interval=.01, grace=.01)
+            self.assertEqual(result, 2)
+            child.terminate.assert_called_once()
+            failure = json.loads((run / 'failure.json').read_text())
+            self.assertIn('CPU temperature 92 C', failure['reason'])
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -23,7 +23,7 @@ State (input history, last conversation): ~/.local/state/cube-chat/
 Flags: --endpoint --model --api-key --cwd --no-confirm (useful for tests)
        --prompt TEXT|- (single shot, '-' reads stdin).
 """
-import argparse, fnmatch, glob, json, os, re, shutil, subprocess, sys, tempfile, time
+import argparse, difflib, fnmatch, glob, json, os, re, shutil, signal, subprocess, sys, tempfile, time
 
 try:
     import requests
@@ -294,8 +294,10 @@ def tg_ensure():
         return False
     if "--port" not in cmd:
         cmd += ["--port", str(TG_PORT)]  # the endpoint we will poll for health
-    log_path = os.path.join(tempfile.gettempdir(), "tg-serve.log")
-    log = open(log_path, "ab")
+    os.makedirs(STATE_DIR, mode=0o700, exist_ok=True)
+    log_path = os.path.join(STATE_DIR, "tg-serve.log")
+    log_fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+    log = os.fdopen(log_fd, "ab")
     say("starting local model server ...")
     try:
         proc = subprocess.Popen(cmd, stdout=log, stderr=log, start_new_session=True)
@@ -423,11 +425,18 @@ def atomic_write(target, data):
         raise
 
 
+MAX_READ_BYTES = 16 * 1024 * 1024
+
+
 def snapshot(path):
     """Bytes of path now, or None if it does not exist (for /undo)."""
     try:
-        with open(os.path.realpath(path), "rb") as f:
-            return f.read()
+        real = os.path.realpath(path)
+        with open(real, "rb") as f:
+            size = os.fstat(f.fileno()).st_size
+            if size > MAX_READ_BYTES:
+                raise ValueError(f"{path} is too large to snapshot ({size} bytes; limit {MAX_READ_BYTES})")
+            return f.read(MAX_READ_BYTES + 1)
     except FileNotFoundError:
         return None
 
@@ -440,9 +449,13 @@ def tool_read_file(a):
         more = f"\n... {len(names) - 300} more ({len(names)} total)" if len(names) > 300 else ""
         return f"[directory listing for {target}]\n" + "\n".join(shown) + more
     with open(target, "rb") as f:
-        raw = f.read()
-    if is_binary(raw):
-        return f"[binary file {target}, {len(raw)} bytes - not shown]"
+        size = os.fstat(f.fileno()).st_size
+        head = f.read(8192)
+        if is_binary(head):
+            return f"[binary file {target}, {size} bytes - not shown]"
+        if size > MAX_READ_BYTES:
+            return f"[file too large {target}, {size} bytes; limit {MAX_READ_BYTES} bytes]"
+        raw = head + f.read(MAX_READ_BYTES - len(head))
     lines = raw.decode("utf-8", errors="replace").split("\n")
     start = max(0, (a.get("offset") or 1) - 1)
     limit = a.get("limit") or 800
@@ -570,12 +583,26 @@ def tool_run_command(a):
     if not cmd.strip():
         raise ValueError("command is required")
     timeout = min(int(a.get("timeout") or 120), 600)
+    proc = subprocess.Popen(["bash", "-c", cmd], cwd=os.getcwd(), stdin=subprocess.DEVNULL,
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
     try:
-        p = subprocess.run(["bash", "-c", cmd], cwd=os.getcwd(), stdin=subprocess.DEVNULL,
-                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=timeout)
-        out, status = p.stdout, f"exit {p.returncode}"
+        out, _ = proc.communicate(timeout=timeout)
+        status = f"exit {proc.returncode}"
     except subprocess.TimeoutExpired as e:
-        out, status = e.stdout or b"", f"timed out after {timeout}s"
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        try:
+            extra, _ = proc.communicate(timeout=1)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            extra, _ = proc.communicate()
+        out = (e.output or b"") + (extra or b"")
+        status = f"timed out after {timeout}s"
     text = out.decode("utf-8", errors="replace")
     if len(text) > OUTPUT_MAX:  # the end of a log usually holds the error
         text = f"[... {len(text) - OUTPUT_MAX} chars cut ...]\n" + text[-OUTPUT_MAX:]
@@ -606,26 +633,21 @@ def undo_last(undo):
 
 def diff_lines(old, new):
     a, b = old.split("\n"), new.split("\n")
-    if len(a) * len(b) > 4_000_000:
-        return "(diff omitted - file too large)"
-    m, n = len(a), len(b)
-    dp = [[0] * (n + 1) for _ in range(m + 1)]
-    for i in range(m - 1, -1, -1):
-        ai = a[i]
-        row, nrow = dp[i], dp[i + 1]
-        for j in range(n - 1, -1, -1):
-            row[j] = nrow[j + 1] + 1 if ai == b[j] else (nrow[j] if nrow[j] >= row[j + 1] else row[j + 1])
+    raw = list(difflib.unified_diff(a, b, lineterm="", n=3))
+    if not raw:
+        return "(no changes)"
     out = []
-    i = j = 0
-    while i < m and j < n:
-        if a[i] == b[j]:
-            out.append("  " + a[i]); i += 1; j += 1
-        elif dp[i + 1][j] >= dp[i][j + 1]:
-            out.append("- " + a[i]); i += 1
+    for line in raw[2:]:  # skip --- / +++ file headers
+        if line.startswith("@@"):
+            out.append(line)
+        elif line.startswith("+"):
+            out.append("+ " + line[1:])
+        elif line.startswith("-"):
+            out.append("- " + line[1:])
+        elif line.startswith(" "):
+            out.append("  " + line[1:])
         else:
-            out.append("+ " + b[j]); j += 1
-    out += ["- " + a[k] for k in range(i, m)]
-    out += ["+ " + b[k] for k in range(j, n)]
+            out.append(line)
     s = "\n".join(out)
     return s if len(s) <= PREVIEW_MAX else s[:PREVIEW_MAX] + "\n... (truncated)"
 

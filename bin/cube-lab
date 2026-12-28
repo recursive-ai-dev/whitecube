@@ -27,7 +27,6 @@ DEFAULT_RESOURCES = {'cpu': 2.0, 'memory_mib': 2048}
 # A dash-free slice name lives directly below cgroup root. A name such as
 # whitecube-labs.slice would create an extra whitecube.slice parent.
 CGROUP_SLICE = 'whitecubelabs.slice'
-TARGET_MACHINE_HASH = 'f90edfb1a671958f6cf1855d6c2eff8e5bd086db8936a947d8c61f542803f156'
 HOST_REQUEST = ('debootstrap', 'systemd-container')
 HOST_ALLOWLIST = frozenset(('debootstrap', 'distro-info', 'systemd-container'))
 DROP_CAPS = 'CAP_NET_ADMIN,CAP_NET_RAW,CAP_SYS_MODULE,CAP_SYS_RAWIO,CAP_SYS_TIME'
@@ -109,17 +108,14 @@ def parse_os_release(path):
 
 def require_booted_target():
     if os.geteuid() != 0:
-        raise LabError('Run this command with sudo on the booted NVMe system.')
+        raise LabError('Run this command with sudo on the booted host system.')
     release = parse_os_release(Path('/etc/os-release'))
     if release.get('ID') != 'debian' or release.get('VERSION_CODENAME') != SUITE:
-        raise LabError('Provision/enter is restricted to the booted Debian 13 NVMe system.')
-    actual = hashlib.sha256(Path('/etc/machine-id').read_bytes().strip()).hexdigest()
-    if actual != TARGET_MACHINE_HASH:
-        raise LabError('This is not the inspected NVMe system (machine identity differs).')
+        raise LabError('Provision/enter requires a booted Debian 13 (trixie) host.')
     if not os.path.samefile('/', '/proc/1/root'):
-        raise LabError('Boot the NVMe normally; provisioning from a chroot is unsupported.')
+        raise LabError('Boot the host normally; provisioning from a chroot is unsupported.')
     if os.uname().machine != 'x86_64':
-        raise LabError('These labs require the inspected amd64 host.')
+        raise LabError('These labs require an amd64 host.')
 
 
 def require_tools(names):

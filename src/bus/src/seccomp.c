@@ -22,7 +22,7 @@ int wc_seccomp_apply(int mode)
 {
     static const int allowed[] = {
         SYS_read, SYS_write, SYS_writev, SYS_recvmsg, SYS_sendmsg, SYS_sendto,
-        SYS_socket, SYS_accept4, SYS_close,
+        SYS_accept4, SYS_close,
 #ifdef SYS_epoll_wait
         SYS_epoll_wait,
 #endif

@@ -584,7 +584,10 @@ static void layout_positioned(struct cb_page *p,struct node *n){
         double dx=s->inset[3].kind==L_AUTO&&s->inset[1].kind!=L_AUTO?width-right-n->w:0;
         double dy=s->inset[0].kind==L_AUTO&&s->inset[2].kind!=L_AUTO?height-bottom-n->h:0;
         if(dx||dy)cb_engine_translate(p,n,items,p->item_count,hits,p->hit_count,dx,dy);
-        if(is_fixed)for(size_t i=items;i<p->item_count;i++)p->items[i].fixed=1;
+        if(is_fixed){
+            for(size_t i=items;i<p->item_count;i++)p->items[i].fixed=1;
+            for(size_t i=hits;i<p->hit_count;i++)p->hits[i].fixed=1;
+        }
     }
     for(struct node *c=n->first;c;c=c->next)layout_positioned(p,c);
 }
@@ -732,9 +735,15 @@ static void paint_item(struct cb_page *p, cairo_t *cr, const struct item *item, 
     cairo_restore(cr);
 }
 
+void cb_page_set_scroll(struct cb_page *p, double scroll) {
+    if(!p)return;
+    p->scroll=isfinite(scroll)&&scroll>0?scroll:0;
+}
+
 void cb_page_paint(struct cb_page *p, cairo_t *cr, double scroll, int viewport_height) {
     if(!p || !cr)return;
     if(!isfinite(scroll))scroll=0;
+    p->scroll=scroll>0?scroll:0;
     cairo_save(cr);
     cairo_rectangle(cr,0,0,p->width,MAX(0,viewport_height));cairo_clip(cr);
     if(p->dark_scheme)cairo_set_source_rgb(cr,0.09,0.10,0.12);
@@ -768,7 +777,9 @@ void cb_page_paint(struct cb_page *p, cairo_t *cr, double scroll, int viewport_h
     if(p->focus && p->focus->href) {
         cb_engine_source_color(cr,cb_engine_rgb(0x2367c5));cairo_set_line_width(cr,1.5*p->zoom);
         for(size_t i=0;i<p->hit_count;i++)if(p->hits[i].node==p->focus) {
-            const struct hit *h=&p->hits[i];cairo_rectangle(cr,h->x-2,h->y-1,h->w+4,h->h+2);cairo_stroke(cr);
+            const struct hit *h=&p->hits[i];
+            double hy=h->fixed?h->y+scroll:h->y;
+            cairo_rectangle(cr,h->x-2,hy-1,h->w+4,h->h+2);cairo_stroke(cr);
         }
     }
     cairo_restore(cr);
@@ -778,9 +789,14 @@ double cb_page_height(const struct cb_page *p) { return p?p->height:0; }
 size_t cb_page_node_count(const struct cb_page *p) { return p?p->node_count:0; }
 const char *cb_page_link_at(const struct cb_page *p, double x, double y) {
     if(!p)return NULL;
-    for(size_t i=p->hit_count;i>0;i--) {
-        const struct hit *h=&p->hits[i-1];
-        if(x>=h->x && x<h->x+h->w && y>=h->y && y<h->y+h->h)return h->url;
+    for(int pass=0;pass<2;pass++) {
+        int want_fixed=pass==0;
+        for(size_t i=p->hit_count;i>0;i--) {
+            const struct hit *h=&p->hits[i-1];
+            if((h->fixed!=0)!=want_fixed)continue;
+            double hy=h->fixed?h->y+p->scroll:h->y;
+            if(x>=h->x && x<h->x+h->w && y>=hy && y<hy+h->h)return h->url;
+        }
     }
     return NULL;
 }

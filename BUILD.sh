@@ -67,11 +67,12 @@ mkdir -p "$out/schemas"
 cp data/schemas/org.whitecube.desktop.gschema.xml "$out/schemas/"
 glib-compile-schemas --strict "$out/schemas"
 if [[ -n $sysroot ]]; then
-  "$cc" "${flags[@]}" -DWLR_USE_UNSTABLE src/whitecube.c -o $out/whitecube "${compositor_flags[@]}" -lm
-  "$cc" "${flags[@]}" src/cube-ca.c src/protocols/wlr-layer-shell-protocol.c src/protocols/xdg-shell-protocol.c -o $out/cube-ca "${client_flags[@]}" -lm
-  "$cc" "${flags[@]}" src/cube-settings.c src/protocols/xdg-shell-protocol.c src/protocols/wlr-output-management-protocol.c -o $out/cube-settings "${settings_flags[@]}" -lm
-  "$cc" "${flags[@]}" src/cube-status.c src/protocols/wlr-layer-shell-protocol.c src/protocols/xdg-shell-protocol.c -o $out/cube-status "${settings_flags[@]}" -lm
-  "$cc" "${flags[@]}" src/cube-audio/cube-audio.c -o $out/cube-audio -lm
+  wc_ver=$(tr -d ' \t\r\n' < packaging/VERSION)
+  "$cc" "${flags[@]}" -DWHITECUBE_VERSION="\"$wc_ver\"" -DWLR_USE_UNSTABLE src/whitecube.c -o $out/whitecube "${compositor_flags[@]}" -lm
+  "$cc" "${flags[@]}" -DWHITECUBE_VERSION="\"$wc_ver\"" src/cube-ca.c src/protocols/wlr-layer-shell-protocol.c src/protocols/xdg-shell-protocol.c -o $out/cube-ca "${client_flags[@]}" -lm
+  "$cc" "${flags[@]}" -DWHITECUBE_VERSION="\"$wc_ver\"" src/cube-settings.c src/protocols/xdg-shell-protocol.c src/protocols/wlr-output-management-protocol.c -o $out/cube-settings "${settings_flags[@]}" -lm
+  "$cc" "${flags[@]}" -DWHITECUBE_VERSION="\"$wc_ver\"" src/cube-status.c src/protocols/wlr-layer-shell-protocol.c src/protocols/xdg-shell-protocol.c -o $out/cube-status "${settings_flags[@]}" -lm
+  "$cc" "${flags[@]}" -DWHITECUBE_VERSION="\"$wc_ver\"" src/cube-audio/cube-audio.c -o $out/cube-audio -lm
   "$cc" "${flags[@]}" -Wno-unused-function src/cube-audio/test-cube-audio.c -o $out/test-cube-audio -lm
   "$cc" "${flags[@]}" -D_GNU_SOURCE -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3 -Wl,-z,noexecstack -Isrc/bus/include \
     src/bus/src/main.c src/bus/src/wire.c src/bus/src/bus.c src/bus/src/seccomp.c -o $out/whitecube-bus

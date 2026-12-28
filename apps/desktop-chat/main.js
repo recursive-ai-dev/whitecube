@@ -433,6 +433,8 @@ handle('chat:send', async (evt, userText) => {
   currentAbort = new AbortController();
   const controller = currentAbort;
   let failure = null;
+  let persisted = false;
+  let cancelled = false;
   controller.signal.addEventListener('abort', () => {
     for (const resolve of pendingConfirms.values()) resolve(false);
     pendingConfirms.clear();
@@ -477,6 +479,7 @@ handle('chat:send', async (evt, userText) => {
     const message = { role: 'user', content: userText.trim() };
     transcriptAssistant = null;
     activeChat.messages.push({ ...message });
+    persisted = true;
     if (!activeChat.customTitle && activeChat.messages.filter(m => m.role === 'user').length === 1) {
       activeChat.title = userText.trim().replace(/[\x00-\x1f\x7f]/g, ' ').replace(/\s+/g, ' ').slice(0, 80);
     }
@@ -491,8 +494,9 @@ handle('chat:send', async (evt, userText) => {
       signal: controller.signal
     });
   } catch (err) {
-    failure = err.name === 'AbortError' ? 'Cancelled.' : err.message;
-    if (err.name === 'AbortError') {
+    cancelled = err.name === 'AbortError';
+    failure = cancelled ? 'Cancelled.' : err.message;
+    if (cancelled) {
       onEvent({ type: 'error', message: 'Cancelled.' });
     } else {
       onEvent({ type: 'error', message: err.message });
@@ -510,7 +514,7 @@ handle('chat:send', async (evt, userText) => {
     sendToRenderer(evt.sender, 'chat:done');
   }
 
-  return failure ? { ok: false, error: failure } : { ok: true };
+  return failure ? { ok: false, error: failure, persisted, cancelled } : { ok: true, persisted, cancelled: false };
 });
 
 listen('clipboard:write', (evt, text) => {

@@ -179,6 +179,23 @@ def net():
         emit("profile", profile.get("id", ""), profile.get("ssid", ""))
 
 
+def choose_backlights():
+    """Return usable backlight devices ranked raw > platform > firmware, then max_brightness."""
+    rank = {"raw": 0, "platform": 1, "firmware": 2}
+    found = []
+    for device in sorted(BACKLIGHT.glob("*")):
+        try:
+            maximum = int(read(device / "max_brightness", "0") or 0)
+            current = int(read(device / "brightness", "0") or 0)
+        except ValueError:
+            continue
+        if maximum > 0:
+            kind = read(device / "type")
+            found.append((rank.get(kind, 3), -maximum, device.name, device, maximum, current))
+    found.sort()
+    return [(device, maximum, current) for _, _, _, device, maximum, current in found]
+
+
 def power():
     for supply in sorted(POWER.glob("*")):
         kind = read(supply / "type")
@@ -188,17 +205,11 @@ def power():
             emit("battery", supply.name, read(supply / "capacity", "?"), read(supply / "status", "Unknown"),
                  read(supply / "energy_full", read(supply / "charge_full", "")),
                  read(supply / "energy_full_design", read(supply / "charge_full_design", "")))
-        elif kind == "Mains":
+        elif kind == "Mains" or kind.startswith("USB"):
             emit("ac", supply.name, "online" if read(supply / "online") == "1" else "offline")
-    for device in sorted(BACKLIGHT.glob("*")):
-        try:
-            maximum = int(read(device / "max_brightness", "0") or 0)
-            current = int(read(device / "brightness", "0") or 0)
-        except ValueError:
-            continue
-        if maximum > 0:
-            pct = max(0, min(100, round(current * 100 / maximum)))
-            emit("backlight", device.name, pct)
+    for device, maximum, current in choose_backlights():
+        pct = max(0, min(100, round(current * 100 / maximum)))
+        emit("backlight", device.name, pct)
 
 
 def audio_mode():
@@ -495,19 +506,10 @@ def brightness(percent):
     devices = sorted(BACKLIGHT.glob("*"))
     if not devices:
         fail("No backlight on this machine")
-    chosen = None
-    chosen_max = 0
-    for device in devices:
-        try:
-            maximum = int(read(device / "max_brightness", "0") or 0)
-        except ValueError:
-            continue
-        if maximum > 0:
-            chosen = device
-            chosen_max = maximum
-            break
-    if chosen is None:
+    usable = choose_backlights()
+    if not usable:
         fail("No adjustable backlight on this machine")
+    chosen, chosen_max, _ = usable[0]
     value = max(1, min(chosen_max, round(chosen_max * int(percent) / 100)))
     (chosen / "brightness").write_text(str(value))
     emit("ok", "brightness", percent)
@@ -807,13 +809,22 @@ def bus_set(socket, audit, seccomp, insecure, allow_file, allows, file_patterns)
     user = caller()
 
     def restart():
-        env = dict(os.environ)
-        env["XDG_RUNTIME_DIR"] = f"/run/user/{user.pw_uid}"
-        env["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path=/run/user/{user.pw_uid}/bus"
+        env = {
+            "PATH": "/usr/sbin:/usr/bin:/sbin:/bin",
+            "HOME": user.pw_dir,
+            "USER": user.pw_name,
+            "LOGNAME": user.pw_name,
+            "XDG_RUNTIME_DIR": f"/run/user/{user.pw_uid}",
+            "DBUS_SESSION_BUS_ADDRESS": f"unix:path=/run/user/{user.pw_uid}/bus",
+        }
+        kwargs = {"env": env, "capture_output": True, "timeout": 15}
+        if os.geteuid() == 0:
+            kwargs.update(user=user.pw_uid, group=user.pw_gid, extra_groups=[])
         try:
-            subprocess.run(["/usr/bin/sudo", "-u", user.pw_name, "/usr/bin/systemctl", "--user",
-                            "restart", "whitecube-bus.service"], env=env,
-                           capture_output=True, timeout=15)
+            res = subprocess.run(["/usr/bin/systemctl", "--user",
+                                  "restart", "whitecube-bus.service"], **kwargs)
+            if res.returncode != 0:
+                audit_log("bus-set-restart-failed", str(res.returncode))
         except (OSError, subprocess.TimeoutExpired):
             pass  # settings are saved even if the session bus cannot be restarted
 
@@ -846,7 +857,7 @@ def main():
         print("usage: cube-settings-helper " + "|".join(sorted(COMMANDS)))
         return
     if len(sys.argv) == 2 and sys.argv[1] in ("-v", "--version"):
-        print("cube-settings-helper 0.14.0")
+        print("cube-settings-helper 0.17.1")
         return
     if len(sys.argv) < 2 or sys.argv[1] not in COMMANDS:
         fail("usage: cube-settings-helper " + "|".join(sorted(COMMANDS)))

@@ -81,4 +81,15 @@ test('move refuses to overwrite a destination and write previews show actual dif
   assert.match(await previewTool('write_file', { path: file, content: 'new' }), /- old\n\+ new/);
   await execute('write_file', { path: file, content: 'new' });
   assert.equal(await fs.readFile(file, 'utf8'), 'new');
+
+  // Edits deep inside a long file must appear in the approval preview rather than being hidden behind truncated prefix lines.
+  const lines = Array.from({ length: 220 }, (_, i) => `line ${String(i + 1).padStart(3, '0')}: ${'x'.repeat(40)}`);
+  const longFile = path.join(directory, 'long.txt');
+  await fs.writeFile(longFile, lines.join('\n'));
+  const updated = [...lines];
+  updated[180] = 'line 181: CHANGED_SECRET_VALUE';
+  const preview = await previewTool('write_file', { path: longFile, content: updated.join('\n') });
+  assert.match(preview, /@@ -178,/);
+  assert.match(preview, /- line 181: x+/);
+  assert.match(preview, /\+ line 181: CHANGED_SECRET_VALUE/);
 });

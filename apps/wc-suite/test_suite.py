@@ -244,20 +244,25 @@ class SuiteTests(unittest.TestCase):
             run.assert_called_once_with(["sudo", "systemctl", "poweroff"], timeout=None)
 
     def test_suspend_aborts_when_lock_fails(self):
-        with patch.object(wc, "executable", return_value="tool"), patch.object(wc, "lock", side_effect=wc.Error("lock failed")), patch.object(wc, "run") as run:
+        with patch.object(wc.shutil, "which", return_value=None), patch.object(wc, "executable", return_value="tool"), patch.object(wc, "lock", side_effect=wc.Error("lock failed")), patch.object(wc, "run") as run:
             self.assertEqual(wc.main(["suspend"]), 1)
             run.assert_not_called()
 
     def test_suspend_locks_before_power_operation(self):
         calls = []
-        with patch.object(wc, "executable", return_value="tool"), patch.object(wc, "lock", side_effect=lambda a: calls.append("lock")), patch.object(wc, "run", side_effect=lambda *a, **kw: calls.append("suspend")):
+        with patch.object(wc.shutil, "which", return_value=None), patch.object(wc, "executable", return_value="tool"), patch.object(wc, "lock", side_effect=lambda a: calls.append("lock")), patch.object(wc, "run", side_effect=lambda *a, **kw: calls.append("suspend")):
             wc.suspend(self.args("suspend"))
         self.assertEqual(calls, ["lock", "suspend"])
+
+    def test_suspend_prefers_whitecube_suspend_when_installed(self):
+        with patch.object(wc.shutil, "which", return_value="/usr/bin/whitecube-suspend"), patch.object(wc, "run") as run:
+            wc.suspend(self.args("suspend"))
+        run.assert_called_once_with(["whitecube-suspend"], timeout=None)
 
     def test_logout_targets_current_uid(self):
         with patch.object(wc, "run") as run:
             wc.logout(self.args("logout", "-y"))
-        self.assertEqual(run.call_args.args[0], ["pkill", "-u", str(os.getuid()), "-x", "whitecube"])
+        self.assertEqual(run.call_args.args[0], ["pkill", "-u", str(os.getuid()), "-x", "whitecube(-compo)?"])
 
     def test_screenshot_does_not_overwrite(self):
         path = self.file(self.home / "image.png", "original")

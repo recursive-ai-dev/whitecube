@@ -43,6 +43,19 @@ class TestTheme(Base):
         (self.d / "x-2.pdf").write_text("1")
         self.assertEqual(ct.unique_path(a).name, "x-3.pdf")
 
+    def test_write_output_falls_back_when_hard_links_unsupported(self):
+        import errno as _errno
+        target = self.d / "fat-usb.txt"
+        with patch.object(ct.os, "link", side_effect=OSError(_errno.EPERM, "Operation not permitted")):
+            written = ct.write_output(target, lambda p: p.write_text("payload", encoding="utf-8"))
+        self.assertEqual(written, target)
+        self.assertEqual(written.read_text(encoding="utf-8"), "payload")
+        with patch.object(ct.os, "link", side_effect=OSError(_errno.EPERM, "Operation not permitted")):
+            second = ct.write_output(target, lambda p: p.write_text("second", encoding="utf-8"))
+        self.assertEqual(second.name, "fat-usb-2.txt")
+        self.assertEqual(target.read_text(encoding="utf-8"), "payload")
+        self.assertEqual(second.read_text(encoding="utf-8"), "second")
+
 
 class TestLastFolder(Base):
     def test_pickers_reopen_where_the_last_pick_happened(self):

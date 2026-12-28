@@ -101,6 +101,10 @@ static void handle_open_uri(wc_portal *p, const wc_msg *m)
         wc_bus_error(&p->bus, m, WC_ERR_INVALID_ARGS, "malformed arguments");
         return;
     }
+    char token[WC_TOKEN_MAX];
+    bool have_token = false;
+
+    token[0] = 0;
     it = wc_r_array_begin(&r, 8);
     while (wc_r_array_more(&r, it)) {
         const char *key;
@@ -109,6 +113,10 @@ static void handle_open_uri(wc_portal *p, const wc_msg *m)
         key = wc_r_string(&r);
         if (!key || !wc_value_read(&r, &v))
             break;
+        if (!strcmp(key, "handle_token") && !strcmp(v.sig, "s")) {
+            wc_sanitize_token(v.str, 0, token, sizeof token);
+            have_token = true;
+        }
         wc_r_struct_end(&r);
     }
     wc_r_array_end(&r, it);
@@ -132,7 +140,7 @@ static void handle_open_uri(wc_portal *p, const wc_msg *m)
         wc_bus_error(&p->bus, m, WC_ERR_LIMITS, "too many concurrent requests");
         return;
     }
-    req = wc_req_new(p, m, NULL, WC_REQ_URI);
+    req = wc_req_new(p, m, have_token ? token : NULL, WC_REQ_URI);
     if (!req) {
         wc_bus_error(&p->bus, m, WC_ERR_INVALID_ARG, "cannot create request");
         return;
@@ -141,7 +149,7 @@ static void handle_open_uri(wc_portal *p, const wc_msg *m)
     argv[0] = p->browser;
     argv[1] = (char *)uri;
     argv[2] = NULL;
-    pid = wc_spawn(argv);
+    pid = wc_spawn_opts(argv, false);
     if (pid < 0) {
         wc_req_free(p, req);
         wc_bus_error(&p->bus, m, WC_ERR_FAILED, "cannot launch browser");

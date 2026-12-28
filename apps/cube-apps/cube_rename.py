@@ -134,9 +134,10 @@ def apply(rows):
     except OSError as error:
         # Vacate every committed destination before restoring originals: chains
         # and swaps would otherwise overwrite each other's contents on rollback.
+        done_set = set(done)
         failures = []
         for tmp, old, new in temps:
-            if (new, old) in done:
+            if (new, old) in done_set:
                 try:
                     move_no_replace(new, tmp)
                 except OSError as exc:
@@ -305,7 +306,7 @@ class RenameWindow(Adw.ApplicationWindow):
         try:
             apply([(cur, orig, None) for cur, orig in pairs])
         except (OSError, ValueError) as exc:
-            self.toast(f"Undo failed: {exc.strerror or exc}")
+            self.toast(f"Undo failed: {getattr(exc, 'strerror', None) or exc}")
             return
         back = {cur: orig for cur, orig in pairs}
         self.undo = []

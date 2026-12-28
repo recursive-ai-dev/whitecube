@@ -1348,10 +1348,12 @@ static void page_display(void) {
 		flow_newline();
 		text(ui.cx, ui.cy + 8 * S, "Position (x, y)", F(), false, C_MUTED, 0);
 		ui.in_row = true; ui.row_x = ui.cx + 190 * S; ui.row_h = 0;
-		struct field before_x = hd->fx, before_y = hd->fy;
+		char orig_x[24], orig_y[24];
+		snprintf(orig_x, sizeof(orig_x), "%d", hd->x);
+		snprintf(orig_y, sizeof(orig_y), "%d", hd->y);
 		textfield(&hd->fx, "0", 100 * S, false);
 		textfield(&hd->fy, "0", 100 * S, false);
-		if (strcmp(before_x.buf, hd->fx.buf) || strcmp(before_y.buf, hd->fy.buf)) hd->edited = true;
+		if (strcmp(hd->fx.buf, orig_x) || strcmp(hd->fy.buf, orig_y)) hd->edited = true;
 		row_end();
 	}
 	if (!om.n) para("No screens reported yet.", NULL);
@@ -1673,7 +1675,7 @@ static void page_bus(void) {
 	heading("Security");
 	if (toggle("Audit routing log", bs.audit, true)) bs.audit = !bs.audit;
 	const char *modes[3] = { "kill", "errno", "off" };
-	const char *descs[3] = { "kill process on policy violation (recommended)", "return errno (default)", "no syscall filter" };
+	const char *descs[3] = { "kill process on policy violation (default)", "return EPERM errno on violation", "no syscall filter" };
 	for (int i = 0; i < 3; i++)
 		if (list_row(modes[i], descs[i], bs.seccomp == i, NULL)) bs.seccomp = i;
 	if (toggle("Allow insecure socket directory (testing only)", bs.insecure, true)) bs.insecure = !bs.insecure;
@@ -1688,7 +1690,6 @@ static void page_bus(void) {
 		snprintf(insecure, sizeof(insecure), "%d", bs.insecure);
 		action("Save bus settings", P_PASS, 8, "bus-set", bs.socket.buf, audit, modes[bs.seccomp], insecure,
 		       bs.allow_file.buf, bs.allows.buf, bs.file_patterns.buf);
-		toast("Saving bus settings…");
 	}
 }
 
@@ -1863,7 +1864,12 @@ static void page_power(void) {
 	}
 	heading("Screen");
 	const char *b = "";
-	for (int i = 0; i < tables[T_POWER].n; i++) if (!strcmp(tables[T_POWER].rows[i].f[0], "backlight")) b = tables[T_POWER].rows[i].f[2];
+	for (int i = 0; i < tables[T_POWER].n; i++) {
+		if (!strcmp(tables[T_POWER].rows[i].f[0], "backlight")) {
+			b = tables[T_POWER].rows[i].f[2];
+			break;
+		}
+	}
 	if (!st.bright_drag && *b) st.bright = atoi(b);
 	if (st.bright < 1) st.bright = 1;
 	int before = st.bright;
@@ -2188,10 +2194,16 @@ static void page_system(void) {
 static void draw_modal(double W, double H) {
 	ui.modal_first = ui.idc + 1;
 	cairo_set_source_rgba(ui.cr, 0, 0, 0, .35); cairo_paint(ui.cr);
-	double w = fmin(W - 40, 560 * S), h = 250 * S, x = (W - w) / 2, y = (H - h) / 2;
+	double w = fmin(W - 40, 560 * S), cw = w - 48 * S;
+	double title_h = text_ex(0, 0, modal.title, 18 * S, true, false, NULL, cw, false, NULL);
+	double desc_h = text_ex(0, 0, modal.text, 13 * S, false, false, NULL, cw, true, NULL);
+	int nfields = modal.kind == M_ADD_WIFI ? 2 : (modal.kind == M_PASSWORD ? 1 : 0);
+	double content_h = 20 * S + title_h + 8 * S + desc_h + 14 * S + nfields * (RH() + 10 * S) + 12 * S + RH() + 20 * S;
+	double h = fmin(H - 40, fmax(220 * S, content_h));
+	double x = (W - w) / 2, y = (H - h) / 2;
 	rect(x, y, w, h, C_BG); frame_rect(x, y, w, h, C_INK, 2);
 	double save_cx = ui.cx, save_cy = ui.cy, save_cw = ui.cw, save_top = ui.view_top, save_vh = ui.view_h;
-	ui.cx = x + 24 * S; ui.cy = y + 20 * S; ui.cw = w - 48 * S; ui.in_row = false; ui.view_top = 0; ui.view_h = H;
+	ui.cx = x + 24 * S; ui.cy = y + 20 * S; ui.cw = cw; ui.in_row = false; ui.view_top = 0; ui.view_h = H;
 	ui.cy += text(ui.cx, ui.cy, modal.title, 18 * S, true, C_INK, ui.cw) + 8 * S;
 	ui.cy += text_ex(ui.cx, ui.cy, modal.text, 13 * S, false, false, C_MUTED, ui.cw, true, NULL) + 14 * S;
 	bool submit = false;
@@ -2200,7 +2212,7 @@ static void draw_modal(double W, double H) {
 		submit |= textfield(&modal.a, "Network name (SSID)", ui.cw, false); row_end();
 		submit |= textfield(&modal.b, "Passphrase (8-63 characters)", ui.cw, true); row_end();
 	}
-	ui.cy = y + h - RH() - 20 * S;
+	ui.cy = fmax(ui.cy + 4 * S, y + h - RH() - 20 * S);
 	bool ok = button_ex(modal.ok_label, true, modal.danger, true) || submit;
 	bool cancel = button("Cancel");
 	row_end();

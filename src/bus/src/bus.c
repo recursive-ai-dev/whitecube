@@ -372,9 +372,9 @@ static bool conn_queue_iov(Conn *c, const uint8_t *hdr, size_t hlen,
     }
     size_t rem = total - sent;
     OutMsg *o = calloc(1, sizeof *o);
-    if (!o) return false;
+    if (!o) { conn_shutdown(c); return false; }
     o->p = malloc(rem);
-    if (!o->p) { free(o); return false; }
+    if (!o->p) { free(o); conn_shutdown(c); return false; }
     if (sent < hlen) {
         size_t hrem = hlen - sent;
         memcpy(o->p, hdr + sent, hrem);
@@ -387,15 +387,14 @@ static bool conn_queue_iov(Conn *c, const uint8_t *hdr, size_t hlen,
     if (!fds_sent) {
         for (int i = 0; i < nfds; i++) {
             int nd = fcntl(fds[i], F_DUPFD_CLOEXEC, 3);
-            if (nd < 0) { outmsg_free(o); return false; }
+            if (nd < 0) { outmsg_free(o); conn_shutdown(c); return false; }
             o->fds[o->nfds++] = nd;
         }
     }
     if (c->out_tail) c->out_tail->next = o; else c->out_head = o;
     c->out_tail = o;
     c->out_bytes += rem;
-    if (sent == 0 && c->out_head == o && c->out_head != NULL) conn_arm(c);
-    else conn_flush(c);
+    if (c->out_head == o) conn_arm(c);
     return true;
 }
 
@@ -706,19 +705,43 @@ static Match *match_parse(const char *rule, const char **err)
         while (klen > 0 && (k[klen - 1] == ' ' || k[klen - 1] == '\t')) klen--;
         p++;
         while (*p == ' ' || *p == '\t') p++;
-        if (*p != '\'') { *err = "value must be single quoted"; goto bad; }
-        p++;
         Buf v; memset(&v, 0, sizeof v);
-        while (*p && *p != '\'') {
-            char ch = *p;
-            if (ch == '\\' && p[1]) { p++; ch = *p; }
-            buf_put(&v, &ch, 1);
+        if (*p == '\'') {
             p++;
+            while (*p && *p != '\'') {
+                char ch = *p;
+                if (ch == '\\' && p[1]) { p++; ch = *p; }
+                buf_put(&v, &ch, 1);
+                p++;
+            }
+            if (*p != '\'') { buf_free(&v); *err = "unterminated value"; goto bad; }
+            p++;
+            while (*p == ' ' || *p == '\t') p++;
+            if (*p && *p != ',') { buf_free(&v); *err = "expected comma between fields"; goto bad; }
+        } else {
+            /* D-Bus spec permits unquoted values terminated by ',' or end-of-string. */
+            const char *start = p;
+            while (*p && *p != ',') {
+                if (*p == '\'') {
+                    p++;
+                    while (*p && *p != '\'') {
+                        char ch = *p;
+                        if (ch == '\\' && p[1]) { p++; ch = *p; }
+                        buf_put(&v, &ch, 1);
+                        p++;
+                    }
+                    if (*p != '\'') { buf_free(&v); *err = "unterminated value"; goto bad; }
+                    p++;
+                    continue;
+                }
+                char ch = *p;
+                if (ch == '\\' && p[1]) { p++; ch = *p; }
+                buf_put(&v, &ch, 1);
+                p++;
+            }
+            (void)start;
+            while (v.len > 0 && (v.p[v.len - 1] == ' ' || v.p[v.len - 1] == '\t')) v.len--;
         }
-        if (*p != '\'') { buf_free(&v); *err = "unterminated value"; goto bad; }
-        p++;
-        while (*p == ' ' || *p == '\t') p++;
-        if (*p && *p != ',') { buf_free(&v); *err = "expected comma between fields"; goto bad; }
         buf_put(&v, "", 1);
         if (v.err) { buf_free(&v); *err = "out of memory"; goto bad; }
         char *val = (char *)v.p;   /* ownership transferred */
@@ -967,6 +990,13 @@ static bool drv_build_header(Buf *out, uint8_t type, uint8_t flags, uint32_t ser
     return true;
 }
 
+static uint32_t bus_next_serial(Bus *b)
+{
+    uint32_t s = b->next_serial++;
+    if (s == 0) s = b->next_serial++;
+    return s;
+}
+
 static void drv_reply(Bus *b, Conn *c, const Msg *call, const char *sig, Buf *body)
 {
     if (call->flags & 0x01) { if (body) buf_free(body); return; }
@@ -974,7 +1004,7 @@ static void drv_reply(Bus *b, Conn *c, const Msg *call, const char *sig, Buf *bo
     Build out;
     out.fields = b->drv_fields;
     out.body = (Buf){0};
-    out.type = T_RET; out.flags = 0; out.serial = b->next_serial++;
+    out.type = T_RET; out.flags = 0; out.serial = bus_next_serial(b);
     bld_field_u(&out, 5, call->serial);
     bld_field_s(&out, 6, c->uniq);
     bld_field_s(&out, 7, DRIVER);
@@ -993,7 +1023,7 @@ static void drv_error(Bus *b, Conn *c, const Msg *call, const char *name, const 
     Build out;
     out.fields = b->drv_fields;
     out.body = (Buf){0};
-    out.type = T_ERR; out.flags = 0; out.serial = b->next_serial++;
+    out.type = T_ERR; out.flags = 0; out.serial = bus_next_serial(b);
     bld_field_s(&out, 4, name);
     bld_field_u(&out, 5, call->serial);
     bld_field_s(&out, 6, c->uniq);
@@ -1014,7 +1044,7 @@ static void drv_signal(Bus *b, const char *member, const char *sig, Buf *body, C
     Build out;
     out.fields = b->drv_fields;
     out.body = (Buf){0};
-    out.type = T_SIG; out.flags = 0; out.serial = b->next_serial++;
+    out.type = T_SIG; out.flags = 0; out.serial = bus_next_serial(b);
     bld_field_s(&out, 1, DPATH);
     bld_field_s(&out, 2, DRIVER);
     bld_field_s(&out, 3, member);

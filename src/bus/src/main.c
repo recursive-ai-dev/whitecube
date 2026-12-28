@@ -33,28 +33,48 @@ static const char *DEFAULT_ALLOW[] = {
     "org.mpris.MediaPlayer2.*",
 };
 
-static void notify_systemd_ready(void)
-{
-    const char *ns = getenv("NOTIFY_SOCKET");
-    if (!ns || !*ns || strlen(ns) >= sizeof(((struct sockaddr_un *)0)->sun_path)) return;
-    int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
-    if (fd < 0) return;
+struct notify_ctx {
+    int fd;
     struct sockaddr_un sa;
-    memset(&sa, 0, sizeof sa);
-    sa.sun_family = AF_UNIX;
+    socklen_t slen;
+};
+
+static struct notify_ctx prepare_systemd_ready(void)
+{
+    struct notify_ctx ctx;
+    memset(&ctx, 0, sizeof ctx);
+    ctx.fd = -1;
+    const char *ns = getenv("NOTIFY_SOCKET");
+    if (!ns || !*ns || strlen(ns) >= sizeof(ctx.sa.sun_path)) return ctx;
+    int fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return ctx;
+    ctx.sa.sun_family = AF_UNIX;
     if (ns[0] == '@') {
         size_t n = strlen(ns);
-        memcpy(sa.sun_path, ns, n);
-        sa.sun_path[0] = 0;
-        (void)sendto(fd, "READY=1\n", 8, MSG_NOSIGNAL, (struct sockaddr *)&sa,
-                     (socklen_t)(offsetof(struct sockaddr_un, sun_path) + n));
+        memcpy(ctx.sa.sun_path, ns, n);
+        ctx.sa.sun_path[0] = 0;
+        ctx.slen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + n);
+        ctx.fd = fd;
     } else if (ns[0] == '/') {
         size_t n = strlen(ns);
-        memcpy(sa.sun_path, ns, n);
-        (void)sendto(fd, "READY=1\n", 8, MSG_NOSIGNAL, (struct sockaddr *)&sa,
-                     (socklen_t)(offsetof(struct sockaddr_un, sun_path) + n + 1));
+        memcpy(ctx.sa.sun_path, ns, n);
+        ctx.slen = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + n + 1);
+        ctx.fd = fd;
+    } else {
+        close(fd);
     }
-    close(fd);
+    return ctx;
+}
+
+static void finish_systemd_ready(struct notify_ctx *ctx, bool send)
+{
+    if (ctx->fd < 0) return;
+    if (send) {
+        (void)sendto(ctx->fd, "READY=1\n", 8, MSG_NOSIGNAL,
+                     (struct sockaddr *)&ctx->sa, ctx->slen);
+    }
+    close(ctx->fd);
+    ctx->fd = -1;
 }
 
 static void usage(FILE *out)
@@ -257,15 +277,17 @@ int main(int argc, char **argv)
     fprintf(stderr, "whitecube-bus " WC_VERSION " listening on %s (uid=%lu pid=%ld)\n",
             sock, (unsigned long)getuid(), (long)getpid());
     fflush(stderr);
+    struct notify_ctx nctx = prepare_systemd_ready();
     if (o.seccomp && wc_seccomp_apply(o.seccomp) != 0) {
         fprintf(stderr, "seccomp filter could not be installed\n");
+        finish_systemd_ready(&nctx, false);
         bus_destroy(b);
         free_allow(&o);
         close(lfd);
         unlink(sock);
         return 1;
     }
-    notify_systemd_ready();
+    finish_systemd_ready(&nctx, true);
 
     int rc = bus_loop(b, &g_stop);
     bus_destroy(b);

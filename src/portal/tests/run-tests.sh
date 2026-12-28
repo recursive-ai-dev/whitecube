@@ -128,6 +128,10 @@ has "ReadAll contains accent-color" "'accent-color'" "$RA"
 has "ReadAll contains contrast" "'contrast': <uint32 0>" "$RA"
 has "ReadAll([]) returns every namespace" "org.freedesktop.appearance" \
     "$(gcall org.freedesktop.portal.Settings.ReadAll "[]")"
+has "ReadAll(['']) returns every namespace" "org.freedesktop.appearance" \
+    "$(gcall org.freedesktop.portal.Settings.ReadAll "['']")"
+has "ReadAll(['org.freedesktop.*']) matches appearance" "org.freedesktop.appearance" \
+    "$(gcall org.freedesktop.portal.Settings.ReadAll "['org.freedesktop.*']")"
 has "ReadAll unknown ns -> empty dict" "'org.example.nope': @a{sv} {}" \
     "$(gcall org.freedesktop.portal.Settings.ReadAll "['org.example.nope']")"
 has "Settings.Read with wrong arity -> InvalidArgs" "InvalidArgs" \
@@ -338,6 +342,8 @@ N=$(grep -c '^ARG ' "$WC_MOCK_BROWSER_LOG")
 is  "browser argv has exactly 1 positional arg (no shell)" "1" "$N"
 OUT=$("$PROBE" --method OpenURI --uri "http://example.org/" --wait-ms 8000 2>&1)
 has "http OpenURI -> Response 0" "RESPONSE 0" "$OUT"
+H=$(gcall org.freedesktop.portal.OpenURI.OpenURI "" "https://example.org/" "{'handle_token': <'uri_tok_1'>}")
+has "OpenURI honours handle_token" "/uri_tok_1'" "$H"
 for u in "file:///etc/passwd" "javascript:alert(1)" "data:text/html,x" \
          "ftp://example.org/" "https://" "https://user:pw@example.org/" \
          "HTTPS://example.org/" "https://example.org/ a" ; do

@@ -80,6 +80,7 @@ bool wc_runtime_dir(char *out, size_t cap);
 int  wc_mkstemp_runtime(const char *runtimedir, char *path_out, size_t cap);
 void wc_close_inherited_fds(void);
 /* fork + execve, no shell, no fd leaks, detached session. */
+pid_t wc_spawn_opts(char *const argv[], bool kill_on_exit);
 pid_t wc_spawn(char *const argv[]);
 bool wc_find_exec(const char *name, char *out, size_t cap);
 bool wc_is_absolute_path(const char *s);

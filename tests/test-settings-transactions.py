@@ -233,6 +233,33 @@ class HelperPowerAndSystem(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 helper.brightness('50')
 
+    def test_backlight_prefers_raw_over_firmware_and_detects_usbc_charger(self):
+        fw = helper.BACKLIGHT / 'acpi_video0'
+        fw.mkdir()
+        (fw / 'type').write_text('firmware\n')
+        (fw / 'max_brightness').write_text('100\n')
+        (fw / 'brightness').write_text('10\n')
+        raw = helper.BACKLIGHT / 'intel_backlight'
+        raw.mkdir()
+        (raw / 'type').write_text('raw\n')
+        (raw / 'max_brightness').write_text('1000\n')
+        (raw / 'brightness').write_text('500\n')
+        usbc = helper.POWER / 'ucsi-source-psy-USBC000:001'
+        usbc.mkdir()
+        (usbc / 'type').write_text('USB_PD\n')
+        (usbc / 'online').write_text('1\n')
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            helper.power()
+        lines = buf.getvalue().splitlines()
+        self.assertIn('ac\tucsi-source-psy-USBC000:001\tonline', lines)
+        bl_lines = [l for l in lines if l.startswith('backlight\t')]
+        self.assertEqual(bl_lines[0], 'backlight\tintel_backlight\t50')
+        with mock.patch.object(helper, 'require_root'), mock.patch.object(helper, 'emit'):
+            helper.brightness('75')
+        self.assertEqual((raw / 'brightness').read_text(), '750')
+        self.assertEqual((fw / 'brightness').read_text(), '10\n')
+
     def test_system_reads_configured_paths_and_cli_flags(self):
         helper.HOSTNAME.write_text('cube-box\n')
         helper.TIMEZONE.write_text('America/Toronto\n')

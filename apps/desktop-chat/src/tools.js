@@ -257,40 +257,99 @@ function truncateForPreview(s) {
   return s.length > PREVIEW_MAX_CHARS ? `${s.slice(0, PREVIEW_MAX_CHARS)}\n… (truncated)` : s;
 }
 
-// Naive LCS-based line diff. Guarded by a cell-count cap so a huge file can't blow up
-// compute/memory in the confirm dialog; falls back to a plain before/after preview instead.
+// Unified-hunk line diff with prefix/suffix trimming so actual edits are never
+// hidden behind truncated leading unchanged lines in the approval dialog.
 function diffLines(oldStr, newStr) {
   const a = oldStr.split('\n');
   const b = newStr.split('\n');
-  if (a.length * b.length > 4_000_000) {
-    return `(diff omitted — file too large to compute)\n\n--- before (truncated) ---\n${truncateForPreview(oldStr)}\n\n--- after (truncated) ---\n${truncateForPreview(newStr)}`;
+  let pre = 0;
+  const minLen = Math.min(a.length, b.length);
+  while (pre < minLen && a[pre] === b[pre]) pre++;
+  let aEnd = a.length;
+  let bEnd = b.length;
+  while (aEnd > pre && bEnd > pre && a[aEnd - 1] === b[bEnd - 1]) {
+    aEnd--;
+    bEnd--;
   }
-  const m = a.length;
-  const n = b.length;
-  const dp = Array.from({ length: m + 1 }, () => new Array(n + 1).fill(0));
+  const m = aEnd - pre;
+  const n = bEnd - pre;
+  if (m === 0 && n === 0) return '(no changes)';
+  if (m * n > 4_000_000) {
+    const beforeSlice = a.slice(Math.max(0, pre - 3), Math.min(a.length, aEnd + 3)).join('\n');
+    const afterSlice = b.slice(Math.max(0, pre - 3), Math.min(b.length, bEnd + 3)).join('\n');
+    return `(diff omitted — changed region too large at line ${pre + 1})\n\n--- before (around line ${pre + 1}) ---\n${truncateForPreview(beforeSlice)}\n\n--- after (around line ${pre + 1}) ---\n${truncateForPreview(afterSlice)}`;
+  }
+  const dp = Array.from({ length: m + 1 }, () => new Int32Array(n + 1));
   for (let i = m - 1; i >= 0; i--) {
+    const ai = a[pre + i];
+    const row = dp[i];
+    const next = dp[i + 1];
     for (let j = n - 1; j >= 0; j--) {
-      dp[i][j] = a[i] === b[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+      row[j] = ai === b[pre + j] ? next[j + 1] + 1 : (next[j] >= row[j + 1] ? next[j] : row[j + 1]);
     }
   }
-  const out = [];
+  const ops = [];
+  for (let k = 0; k < pre; k++) ops.push({ kind: ' ', text: a[k], oa: k + 1, ob: k + 1 });
   let i = 0;
   let j = 0;
   while (i < m && j < n) {
-    if (a[i] === b[j]) {
-      out.push('  ' + a[i]);
+    if (a[pre + i] === b[pre + j]) {
+      ops.push({ kind: ' ', text: a[pre + i], oa: pre + i + 1, ob: pre + j + 1 });
       i++;
       j++;
     } else if (dp[i + 1][j] >= dp[i][j + 1]) {
-      out.push('- ' + a[i]);
+      ops.push({ kind: '-', text: a[pre + i], oa: pre + i + 1, ob: pre + j + 1 });
       i++;
     } else {
-      out.push('+ ' + b[j]);
+      ops.push({ kind: '+', text: b[pre + j], oa: pre + i + 1, ob: pre + j + 1 });
       j++;
     }
   }
-  while (i < m) out.push('- ' + a[i++]);
-  while (j < n) out.push('+ ' + b[j++]);
+  while (i < m) { ops.push({ kind: '-', text: a[pre + i], oa: pre + i + 1, ob: pre + j + 1 }); i++; }
+  while (j < n) { ops.push({ kind: '+', text: b[pre + j], oa: pre + i + 1, ob: pre + j + 1 }); j++; }
+  for (let k = 0; aEnd + k < a.length; k++) {
+    ops.push({ kind: ' ', text: a[aEnd + k], oa: aEnd + k + 1, ob: bEnd + k + 1 });
+  }
+
+  const CONTEXT = 3;
+  const hunks = [];
+  let idx = 0;
+  while (idx < ops.length) {
+    if (ops[idx].kind === ' ') { idx++; continue; }
+    let start = Math.max(0, idx - CONTEXT);
+    let end = idx;
+    while (end < ops.length) {
+      if (ops[end].kind !== ' ') { end++; continue; }
+      let run = end;
+      while (run < ops.length && ops[run].kind === ' ') run++;
+      if (run < ops.length && run - end <= CONTEXT * 2) {
+        end = run;
+      } else {
+        end = Math.min(ops.length, end + CONTEXT);
+        break;
+      }
+    }
+    hunks.push([start, end]);
+    idx = end;
+  }
+
+  const showHeaders = hunks.length > 1 || (hunks.length === 1 && (hunks[0][0] > 0 || hunks[0][1] < ops.length));
+  const out = [];
+  for (const [start, end] of hunks) {
+    if (showHeaders) {
+      let oldCount = 0;
+      let newCount = 0;
+      for (let k = start; k < end; k++) {
+        if (ops[k].kind !== '+') oldCount++;
+        if (ops[k].kind !== '-') newCount++;
+      }
+      out.push(`@@ -${ops[start].oa},${oldCount} +${ops[start].ob},${newCount} @@`);
+    }
+    for (let k = start; k < end; k++) {
+      const prefix = ops[k].kind === ' ' ? '  ' : `${ops[k].kind} `;
+      out.push(prefix + ops[k].text);
+    }
+  }
   return truncateForPreview(out.join('\n'));
 }
 

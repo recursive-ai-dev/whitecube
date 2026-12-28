@@ -27,20 +27,23 @@ struct cb_http_job *cb_broker_new(const char *url,const char *site,const char *i
     if(!cb_http_request_valid(&j->request)){free(j);return NULL;}return j;
 }
 static void compute_referer(const char *policy,const char *source,const char *dest,char out[4096]){
+    char src[4096];
+    if(source)snprintf(src,sizeof src,"%s",source);
+    else src[0]=0;
     out[0]=0;
-    if(!policy||!*policy||!strcmp(policy,"no-referrer")||!source||!*source)return;
+    if(!policy||!*policy||!strcmp(policy,"no-referrer")||!src[0])return;
     struct cb_http_url s,d;
-    if(cb_http_parse(source,&s)||cb_http_parse(dest,&d))return;
+    if(cb_http_parse(src,&s)||cb_http_parse(dest,&d))return;
     if(s.tls&&!d.tls)return; /* Never leak HTTPS referer to HTTP. */
     char origin[320];
-    if(cb_origin_header(source,origin))return;
+    if(cb_origin_header(src,origin))return;
     if(!strcmp(policy,"origin")){snprintf(out,4096,"%s/",origin);return;}
     if(!strcmp(policy,"same-origin")){
-        if(!cb_same_origin(source,dest))return;
+        if(!cb_same_origin(src,dest))return;
         s.has_fragment=false;s.fragment[0]=0;cb_http_format(&s,out);return;
     }
     if(!strcmp(policy,"strict-origin-when-cross-origin")){
-        if(cb_same_origin(source,dest)){s.has_fragment=false;s.fragment[0]=0;cb_http_format(&s,out);}
+        if(cb_same_origin(src,dest)){s.has_fragment=false;s.fragment[0]=0;cb_http_format(&s,out);}
         else snprintf(out,4096,"%s/",origin);
     }
 }

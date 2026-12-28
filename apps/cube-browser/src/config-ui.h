@@ -20,6 +20,7 @@ struct cb_config_ui {
     size_t count;
     size_t selected;
     size_t scroll;
+    bool follow_selection;
 
     bool editing;
     char edit_key[CB_PREF_KEY_MAX];

@@ -574,8 +574,18 @@ static void wc_save_layout(struct wc_server *s) {
 		const char *app = t->xdg_toplevel->app_id, *title = t->xdg_toplevel->title;
 		if (!app || !*app) continue;
 		if (t->saved_index < 0) {
-			if (s->layout.count >= WC_SAVED_WINDOWS) continue;
-			t->saved_index = (int)s->layout.count++;
+			if (s->layout.count < WC_SAVED_WINDOWS) {
+				t->saved_index = (int)s->layout.count++;
+			} else {
+				/* Recycle the oldest unclaimed slot so long sessions don't exhaust layout slots. */
+				for (unsigned i = 0; i < s->layout.count; i++) {
+					if (!s->layout.windows[i].claimed) {
+						t->saved_index = (int)i;
+						break;
+					}
+				}
+				if (t->saved_index < 0) continue;
+			}
 		}
 		struct wc_saved_window *saved = &s->layout.windows[t->saved_index];
 		snprintf(saved->app, sizeof(saved->app), "%s", app);
@@ -1443,7 +1453,11 @@ static void wc_reload_config(struct wc_server *s) {
 		struct wc_toplevel *t;
 		wl_list_for_each(t, &s->toplevels, link) t->saved_index = -1;
 	}
-	if (!g_clipboard) wlr_seat_set_selection(s->seat, NULL, wl_display_next_serial(s->wl_display));
+	if (!g_clipboard) {
+		uint32_t serial = wl_display_next_serial(s->wl_display);
+		wlr_seat_set_selection(s->seat, NULL, serial);
+		wlr_seat_set_primary_selection(s->seat, NULL, serial);
+	}
 	apply_derived_settings();
 	struct wc_output *o;
 	wl_list_for_each(o, &s->outputs, link) wc_output_refresh(o);
@@ -2437,10 +2451,17 @@ static void t_map(struct wl_listener *l, void *data) {
 	if (!t->server->locked && t->workspace == t->server->workspace) wc_focus(t);
 	else wc_retile(t->server);
 }
+static void wc_release_saved_slot(struct wc_toplevel *t) {
+	struct wc_server *s = t->server;
+	if (t->saved_index >= 0 && (unsigned)t->saved_index < s->layout.count)
+		s->layout.windows[t->saved_index].claimed = false;
+	t->saved_index = -1;
+}
 static void t_unmap(struct wl_listener *l, void *data) {
 	struct wc_toplevel *t = wl_container_of(l, t, unmap);
 	t->mapped = false;
 	wlr_scene_node_set_enabled(&t->scene_tree->node, false);
+	wc_release_saved_slot(t);
 	forget_toplevel(t);
 	if (t->server->grab_surface == t->xdg_toplevel->base->surface) t->server->grab_surface = NULL;
 	struct wc_toplevel *parent = wc_toplevel_of(t->xdg_toplevel->parent);
@@ -2476,6 +2497,7 @@ static void t_commit(struct wl_listener *l, void *data) {
 static void t_destroy(struct wl_listener *l, void *data) {
 	struct wc_toplevel *t = wl_container_of(l, t, destroy);
 	wc_toplevel_drop_tab(t);
+	wc_release_saved_slot(t);
 	forget_toplevel(t);
 	bool was_focused = t->server->focused == t;
 	if (was_focused) t->server->focused = NULL;
@@ -2760,8 +2782,11 @@ static void server_new_lock(struct wl_listener *l, void *data) {
 	wc_cancel_data_drag(s);
 	wlr_seat_keyboard_end_grab(s->seat); wlr_seat_pointer_end_grab(s->seat);
 	wlr_seat_keyboard_clear_focus(s->seat); wlr_seat_pointer_clear_focus(s->seat);
-	if (g_clear_clipboard_on_lock || !g_clipboard)
-		wlr_seat_set_selection(s->seat, NULL, wl_display_next_serial(s->wl_display));
+	if (g_clear_clipboard_on_lock || !g_clipboard) {
+		uint32_t serial = wl_display_next_serial(s->wl_display);
+		wlr_seat_set_selection(s->seat, NULL, serial);
+		wlr_seat_set_primary_selection(s->seat, NULL, serial);
+	}
 	struct wc_keyboard *kb;
 	wl_list_for_each(kb, &s->keyboards, link) kb->super_alone = false;
 	wc_set_xcursor(s, "default");

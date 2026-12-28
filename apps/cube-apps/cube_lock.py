@@ -215,13 +215,20 @@ class PdfLockWindow(Adw.ApplicationWindow):
         self.files.clear()
         self.refresh_files()
 
-    def on_add(self, _b):
+    def open_picker(self):
+        if self.busy:
+            return
         ct.pick_files(self, "Choose PDFs", self.add_files, "application/pdf")
 
+    def on_add(self, _b):
+        self.open_picker()
+
     def on_pick_folder(self, _b):
+        if self.busy:
+            return
         def chosen(path):
             self.out_folder = Path(path)
-            self.out_row.set_subtitle(str(self.out_folder))
+            self.out_row.set_subtitle(GLib.markup_escape_text(str(self.out_folder)))
         ct.pick_folder(self, "Save locked copies in", chosen)
 
     # --- validation / action ---

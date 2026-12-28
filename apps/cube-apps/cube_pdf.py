@@ -145,6 +145,7 @@ class Tab(Adw.PreferencesPage):
     def __init__(self, win, single=False, reorder=False):
         super().__init__()
         self.win = win
+        self.single = single
         self.busy = False
         group = Adw.PreferencesGroup(title="PDFs")
         add = Gtk.Button(label="Add PDFs…", valign=Gtk.Align.CENTER)
@@ -390,6 +391,12 @@ class PdfToolsWindow(Adw.ApplicationWindow):
         tab = self.stack.get_visible_child()
         if not tab.busy:
             tab.files.add_paths(paths)
+
+    def open_picker(self):
+        tab = self.stack.get_visible_child()
+        if tab.busy:
+            return
+        ct.pick_files(self, "Choose PDFs", tab.add_files, "application/pdf", multiple=not tab.single)
 
     def toast(self, text):
         self.toasts.add_toast(Adw.Toast(title=text))

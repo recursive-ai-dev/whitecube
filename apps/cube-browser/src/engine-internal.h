@@ -128,7 +128,7 @@ struct item {
     PangoRectangle caret;
     int text_height, placeholder;
 };
-struct hit { double x, y, w, h; const char *url; const struct node *node; };
+struct hit { double x, y, w, h; const char *url; const struct node *node; int fixed; };
 struct page_script {struct node *node;size_t resource;char *source;const char *error;int defer,done;};
 struct cb_page {
     GPtrArray *nodes;
@@ -149,7 +149,7 @@ struct cb_page {
     size_t item_count;
     struct hit *hits;
     size_t hit_count;
-    double height, zoom;
+    double height, zoom, scroll;
     int width, has_body, viewport_height, reduced_motion, strong_contrast;
     PangoContext *context;
     struct control controls[CONTROL_LIMIT];

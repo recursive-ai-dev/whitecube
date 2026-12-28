@@ -169,7 +169,7 @@ function cmdDoctor(args) {
   let runtimeStatus;
   try {
     const rt = localRuntime();
-    runtimeStatus = { ready: true, python: rt.python, moduleDir: rt.moduleDir };
+    runtimeStatus = { ready: true, python: rt.interpreter, moduleDir: rt.moduleDir };
   } catch (err) {
     runtimeStatus = { ready: false, error: err.message };
   }

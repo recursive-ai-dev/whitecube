@@ -272,18 +272,26 @@ int cb_page_interact(struct cb_page *p,unsigned action,double x,double y,const c
     } else if(action==CB_INTERACT_CLICK) {
         if(!isfinite(x) || !isfinite(y))return -1;
         p->focus=NULL;out->kind=CB_INTERACTION_UPDATE;
-        for(size_t i=p->hit_count;i>0;i--) {
-            const struct hit *hit=&p->hits[i-1];
-            if(x<hit->x || x>=hit->x+hit->w || y<hit->y || y>=hit->y+hit->h || !hit->node)continue;
-            if(cb_engine_node_disabled(hit->node))break;
-            p->focus=(struct node *)hit->node;
+        const struct hit *matched=NULL;
+        for(int pass=0;pass<2 && !matched;pass++) {
+            int want_fixed=pass==0;
+            for(size_t i=p->hit_count;i>0;i--) {
+                const struct hit *hit=&p->hits[i-1];
+                if((hit->fixed!=0)!=want_fixed)continue;
+                double hy=hit->fixed?hit->y+p->scroll:hit->y;
+                if(x<hit->x || x>=hit->x+hit->w || y<hy || y>=hy+hit->h || !hit->node)continue;
+                matched=hit;
+                break;
+            }
+        }
+        if(matched && !cb_engine_node_disabled(matched->node)) {
+            p->focus=(struct node *)matched->node;
             if(p->focus->control) {
                 struct control *c=p->focus->control;c->select_all=0;c->cursor=strlen(c->value);
                 cb_engine_activate_control(p,c,out);
             }else if(cb_engine_tag_is(p->focus,"summary")&&p->focus->parent&&cb_engine_tag_is(p->focus->parent,"details")){
                 p->focus->parent->open=!p->focus->parent->open;out->kind=CB_INTERACTION_UPDATE;
             }else if(p->focus->href)cb_engine_navigate_link(p->focus,out);
-            break;
         }
     } else if(p->focus) {
         struct node *n=p->focus;struct control *c=n->control;
