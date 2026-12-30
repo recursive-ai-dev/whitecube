@@ -857,7 +857,7 @@ def main():
         print("usage: cube-settings-helper " + "|".join(sorted(COMMANDS)))
         return
     if len(sys.argv) == 2 and sys.argv[1] in ("-v", "--version"):
-        print("cube-settings-helper 0.17.1")
+        print("cube-settings-helper 0.18.0")
         return
     if len(sys.argv) < 2 or sys.argv[1] not in COMMANDS:
         fail("usage: cube-settings-helper " + "|".join(sorted(COMMANDS)))

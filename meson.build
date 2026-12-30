@@ -21,13 +21,14 @@ cairo = dependency('cairo')
 pangocairo = dependency('pangocairo')
 gio = dependency('gio-2.0')
 libinput = dependency('libinput')
+pixman = dependency('pixman-1')
 m = cc.find_library('m')
 python = find_program('python3')
 subdir('data/schemas')
 schema_env = environment()
 schema_env.set('GSETTINGS_SCHEMA_DIR', meson.current_build_dir() / 'data/schemas')
 native_rpath = ':'.join([wlroots.get_variable(pkgconfig: 'libdir'), cairo.get_variable(pkgconfig: 'libdir'), '/usr/lib/whitecube'])
-compositor_deps = [wlroots, wayland_server, xkbcommon, cairo, pangocairo, gio, libinput, m]
+compositor_deps = [wlroots, wayland_server, xkbcommon, cairo, pangocairo, gio, libinput, pixman, m]
 client_deps = [wayland_client, wayland_cursor, xkbcommon, cairo, pangocairo, gio, m]
 xdg = 'src/protocols/xdg-shell-protocol.c'
 layer = 'src/protocols/wlr-layer-shell-protocol.c'
@@ -92,6 +93,12 @@ dnd_client = executable('dnd-client', ['tests/dnd-client.c', xdg], include_direc
 dnd_test = executable('dnd-test', 'tests/dnd-test.c', c_args: ['-DWLR_USE_UNSTABLE'],
   dependencies: compositor_deps, build_rpath: native_rpath)
 test('drag-and-drop', dnd_test, args: [dnd_client], env: ['WLR_RENDERER=pixman'], suite: 'core')
+pointer_client = executable('pointer-capture-client', ['tests/pointer-capture-client.c', xdg,
+    'src/protocols/pointer-constraints-protocol.c', 'src/protocols/relative-pointer-protocol.c'],
+  include_directories: include_directories('src/protocols'), dependencies: wayland_client)
+pointer_test = executable('pointer-capture-test', 'tests/pointer-capture-test.c', c_args: ['-DWLR_USE_UNSTABLE'],
+  dependencies: compositor_deps, build_rpath: native_rpath)
+test('pointer-capture', pointer_test, args: [pointer_client], env: ['WLR_RENDERER=pixman'], suite: 'core')
 status_theme_test = executable('status-theme-test', 'tests/status-theme-test.c', dependencies: [m])
 test('status-theme-palette', status_theme_test, suite: 'core')
 settings_test = executable('settings-test', ['tests/settings-test.c'] + settings_sources,
@@ -116,6 +123,8 @@ test('workspace-state', workspace_test, suite: 'core')
 test('wallpaper-state', ca, args: ['--self-test'], suite: 'core')
 test('wallpaper-preview', ca, args: ['--preview', meson.current_build_dir() / 'cube-space.ppm'], suite: 'core')
 test('status-preview', status, args: ['--render', meson.current_build_dir()], env: schema_env, suite: 'core')
+test('compositor-shutdown', python, args: ['-I', meson.current_source_dir() / 'tests/test-shutdown.py', '--compositor', compositor],
+  depends: compiled_schema, env: schema_env, timeout: 60, suite: 'core')
 test('compositor-cli-help', compositor, args: ['--help'], suite: 'core')
 test('compositor-cli-version', compositor, args: ['--version'], suite: 'core')
 test('compositor-check-config', compositor, args: ['--check-config'], env: schema_env, suite: 'core')

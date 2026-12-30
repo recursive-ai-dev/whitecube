@@ -60,7 +60,7 @@ if [[ -z $sysroot ]]; then
 fi
 unset LD_LIBRARY_PATH
 # pkg-config output consists of compiler options, expanded as individual words.
-read -r -a compositor_flags <<< "$(pkg --cflags --libs wlroots-0.18 wayland-server xkbcommon pangocairo cairo gio-2.0 libinput)"
+read -r -a compositor_flags <<< "$(pkg --cflags --libs wlroots-0.18 wayland-server xkbcommon pangocairo cairo gio-2.0 libinput pixman-1)"
 read -r -a client_flags <<< "$(pkg --cflags --libs wayland-client)"
 read -r -a settings_flags <<< "$(pkg --cflags --libs wayland-client wayland-cursor xkbcommon pangocairo cairo gio-2.0)"
 mkdir -p "$out/schemas"

@@ -14,7 +14,7 @@ import struct
 import sys
 from pathlib import Path
 
-VERSION = "0.17.1"
+VERSION = "0.18.0"
 BG = (0, 0, 0)
 INK = (255, 255, 255)
 TOP, SIDE, FRONT = (230, 236, 248), (150, 160, 182), (190, 198, 216)  # cube_top / cube_side / front

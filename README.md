@@ -79,7 +79,7 @@ Optional pipeline checks use `TRAINING_PYTHON=/absolute/path/to/python ./BUILD.s
 ## Package
 
     bash packaging/build-deb.sh            # -> packaging/out/whitecube-desktop_<version>_amd64.deb
-    sudo apt install ./packaging/out/whitecube-desktop_0.17.1_amd64.deb
+    sudo apt install ./packaging/out/whitecube-desktop_0.18.0_amd64.deb
 
 Files land in `/usr/bin` (the compositor is `whitecube-compositor`, because the separate `whitecube` image
 tool owns `/usr/bin/whitecube`), `/usr/libexec/whitecube`, `/usr/share/whitecube`, `/usr/lib/whitecube`
@@ -97,6 +97,13 @@ Since version 0.8.1, Whitecube coexists with the standalone `chrootables` and `c
 packages. The bundled browser uses `whitecube-browser`; the bundled workspace
 desktop is `cube-chrootables` and its CLI is `whitecube-chrootable-manager`. Their existing standalone commands and
 launchers remain owned by their original packages. See [the packaging fix](docs/RELEASE-0.8.1.md).
+
+## Improvements in 0.18.0
+
+Games and 3D applications can now capture the mouse: `whitecube-compositor` implements relative pointer motion and
+pointer lock/confinement, released whenever the window loses focus. It also shuts down cleanly on `SIGTERM`, `SIGINT`
+and `SIGHUP`, where it previously could be killed outright or abort during teardown, leaving startup programs running.
+See [the release notes](docs/RELEASE-0.18.0.md).
 
 ## Improvements in 0.17.1
 
@@ -306,8 +313,8 @@ Download the Debian amd64 binary package and its checksum from
 Verify the downloaded artifact before installing:
 
 ```sh
-sha256sum --check whitecube-desktop_0.17.1_amd64.deb.sha256
-sudo apt install ./whitecube-desktop_0.17.1_amd64.deb
+sha256sum --check whitecube-desktop_0.18.0_amd64.deb.sha256
+sudo apt install ./whitecube-desktop_0.18.0_amd64.deb
 ```
 
 Log out and back in after upgrading to load the new native desktop programs.

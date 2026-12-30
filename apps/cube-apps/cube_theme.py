@@ -18,7 +18,7 @@ import tempfile
 import time
 from pathlib import Path
 
-APP_VERSION = "0.17.1"
+APP_VERSION = "0.18.0"
 
 import gi
 

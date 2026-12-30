@@ -36,6 +36,8 @@
 #include <wlr/types/wlr_output_layout.h>
 #include <wlr/types/wlr_output_management_v1.h>
 #include <wlr/types/wlr_pointer.h>
+#include <wlr/types/wlr_pointer_constraints_v1.h>
+#include <wlr/types/wlr_relative_pointer_v1.h>
 #include <wlr/types/wlr_scene.h>
 #include <wlr/types/wlr_seat.h>
 #include <wlr/types/wlr_session_lock_v1.h>
@@ -45,6 +47,7 @@
 #include <wlr/util/box.h>
 #include <wlr/util/edges.h>
 #include <wlr/util/log.h>
+#include <wlr/util/region.h>
 #include <xkbcommon/xkbcommon.h>
 #include <linux/input-event-codes.h>
 #include <cairo.h>
@@ -332,6 +335,11 @@ struct wc_server {
 	struct wl_listener request_start_drag, start_drag, data_drag_destroy;
 	struct wlr_drag *data_drag;
 	struct wlr_scene_tree *drag_icons;
+	/* Pointer capture for games and 3D views: relative motion plus lock/confine. */
+	struct wlr_relative_pointer_manager_v1 *relative_pointer;
+	struct wlr_pointer_constraints_v1 *pointer_constraints;
+	struct wlr_pointer_constraint_v1 *constraint; // the active one, if any
+	struct wl_listener new_constraint, pointer_focus, keyboard_focus;
 	struct wl_list keyboards;
 	struct wl_list outputs;
 	struct wlr_output_layout *output_layout;
@@ -430,6 +438,7 @@ static bool wc_lock_surface_allowed(struct wc_server *s, struct wlr_surface *sur
 static void wc_lock_focus(struct wc_server *s);
 static void runtime_hint(const char *name, bool active);
 static void wc_schedule_timer(struct wc_server *s);
+static void wc_constraint_sync(struct wc_server *s);
 static void wc_set_xcursor(struct wc_server *s, const char *name) {
 	if (!s->cursor || !s->cursor_mgr || s->cursor_name == name) return;
 	s->cursor_name = name;
@@ -1160,6 +1169,7 @@ static void wc_panel_close(struct wc_server *s) {
 		o->panel_open = false; o->panel_scroll = 0; o->panel_key[0] = 0;
 		if (o->panel_buf) wlr_scene_node_set_enabled(&o->panel_buf->node, false);
 	}
+	wc_constraint_sync(s);
 }
 static void wc_panel_refresh(struct wc_server *s) {
 	struct wc_output *o = server_first_output(s);
@@ -1275,6 +1285,7 @@ static void wc_panel_toggle(struct wc_server *s) {
 		o->panel_scroll = wc_panel_reveal(&g, n, 0, o->panel_selected);
 	}
 	wc_panel_refresh(s);
+	wc_constraint_sync(s);
 }
 static bool wc_panel_key(struct wc_server *s, xkb_keysym_t sym) {
 	struct wc_output *o = server_first_output(s);
@@ -1993,6 +2004,70 @@ static void wc_seat_listen_drag(struct wc_server *s) {
 	s->start_drag.notify = seat_start_drag;
 	wl_signal_add(&s->seat->events.start_drag, &s->start_drag);
 }
+/* A lock or confinement is honoured only while its surface holds both pointer and
+ * keyboard focus and no compositor UI is in charge, so Alt shortcuts, the tab
+ * panel, launchers and the screen lock always get the mouse back. */
+static void wc_constraint_sync(struct wc_server *s) {
+	if (!s->pointer_constraints) return;
+	struct wlr_surface *pointer = s->seat->pointer_state.focused_surface;
+	struct wlr_surface *keyboard = s->seat->keyboard_state.focused_surface;
+	struct wc_output *out = server_first_output(s);
+	struct wlr_pointer_constraint_v1 *next = NULL, *old = s->constraint;
+	if (!s->locked && !s->drag.toplevel && !s->data_drag && !(out && out->panel_open) && pointer && keyboard &&
+	    wlr_surface_get_root_surface(pointer) == wlr_surface_get_root_surface(keyboard))
+		next = wlr_pointer_constraints_v1_constraint_for_surface(s->pointer_constraints, pointer, s->seat);
+	/* It starts only once the pointer is inside the region the app asked for. */
+	if (next && next != old && !pixman_region32_contains_point(&next->region,
+			(int)floor(s->seat->pointer_state.sx), (int)floor(s->seat->pointer_state.sy), NULL)) next = NULL;
+	if (next == old) return;
+	s->constraint = NULL;
+	if (old) wlr_pointer_constraint_v1_send_deactivated(old); // destroys a one-shot constraint
+	s->constraint = next;
+	if (next) wlr_pointer_constraint_v1_send_activated(next);
+}
+struct wc_constraint {
+	struct wc_server *server;
+	struct wlr_pointer_constraint_v1 *constraint;
+	struct wl_listener destroy;
+};
+static void constraint_destroy(struct wl_listener *l, void *data) {
+	struct wc_constraint *c = wl_container_of(l, c, destroy);
+	if (c->server->constraint == c->constraint) c->server->constraint = NULL;
+	wl_list_remove(&c->destroy.link); free(c);
+}
+static void server_new_constraint(struct wl_listener *l, void *data) {
+	struct wc_server *s = wl_container_of(l, s, new_constraint);
+	struct wlr_pointer_constraint_v1 *constraint = data;
+	struct wc_constraint *c = calloc(1, sizeof(*c));
+	if (!c) { wl_resource_post_no_memory(constraint->resource); return; }
+	c->server = s; c->constraint = constraint;
+	c->destroy.notify = constraint_destroy;
+	wl_signal_add(&constraint->events.destroy, &c->destroy);
+	wc_constraint_sync(s);
+}
+static void seat_pointer_focus(struct wl_listener *l, void *data) {
+	struct wc_server *s = wl_container_of(l, s, pointer_focus);
+	wc_constraint_sync(s);
+}
+static void seat_keyboard_focus(struct wl_listener *l, void *data) {
+	struct wc_server *s = wl_container_of(l, s, keyboard_focus);
+	wc_constraint_sync(s);
+}
+static void wc_pointer_capture_init(struct wc_server *s) {
+	s->relative_pointer = wlr_relative_pointer_manager_v1_create(s->wl_display);
+	s->pointer_constraints = wlr_pointer_constraints_v1_create(s->wl_display);
+	if (!s->relative_pointer || !s->pointer_constraints) {
+		wlr_log(WLR_ERROR, "pointer capture unavailable");
+		s->pointer_constraints = NULL;
+		return;
+	}
+	s->new_constraint.notify = server_new_constraint;
+	wl_signal_add(&s->pointer_constraints->events.new_constraint, &s->new_constraint);
+	s->pointer_focus.notify = seat_pointer_focus;
+	wl_signal_add(&s->seat->pointer_state.events.focus_change, &s->pointer_focus);
+	s->keyboard_focus.notify = seat_keyboard_focus;
+	wl_signal_add(&s->seat->keyboard_state.events.focus_change, &s->keyboard_focus);
+}
 static struct wc_toplevel *tab_at(struct wc_server *s, double lx, double ly, int *tab_x) {
 	if (ly < 0 || ly >= g_tab_h) return NULL;
 	struct wc_toplevel *t; int idx = 0;
@@ -2038,19 +2113,43 @@ static void cursor_process(struct wc_server *s, uint32_t time) {
 		wc_set_xcursor(s, "default");
 	}
 }
+/* Relative motion always reaches the focused app. A locked pointer then stays
+ * put; a confined one is clipped to its region and stays on its surface. */
+static void wc_pointer_move(struct wc_server *s, struct wlr_input_device *dev, uint32_t time,
+		double dx, double dy, double unaccel_dx, double unaccel_dy) {
+	if (s->relative_pointer && (!s->locked || wc_lock_surface_allowed(s, s->seat->pointer_state.focused_surface)))
+		wlr_relative_pointer_manager_v1_send_relative_motion(s->relative_pointer, s->seat,
+			(uint64_t)time * 1000, dx, dy, unaccel_dx, unaccel_dy);
+	wc_constraint_sync(s);
+	struct wlr_pointer_constraint_v1 *constraint = s->constraint;
+	if (constraint && constraint->type == WLR_POINTER_CONSTRAINT_V1_LOCKED) return;
+	if (constraint) {
+		double sx = s->seat->pointer_state.sx, sy = s->seat->pointer_state.sy, to_x, to_y;
+		if (wlr_region_confine(&constraint->region, sx, sy, sx + dx, sy + dy, &to_x, &to_y)) {
+			double x = s->cursor->x, y = s->cursor->y;
+			wlr_cursor_move(s->cursor, dev, to_x - sx, to_y - sy);
+			wlr_seat_pointer_notify_motion(s->seat, time, sx + s->cursor->x - x, sy + s->cursor->y - y);
+			return;
+		}
+	}
+	wlr_cursor_move(s->cursor, dev, dx, dy);
+	cursor_process(s, time);
+	wc_constraint_sync(s); // the pointer may just have entered a constraint's region
+}
 static void cursor_motion(struct wl_listener *l, void *data) {
 	struct wc_server *s = wl_container_of(l, s, cursor_motion);
 	wc_activity(s);
 	struct wlr_pointer_motion_event *ev = data;
-	wlr_cursor_move(s->cursor, &ev->pointer->base, ev->delta_x, ev->delta_y);
-	cursor_process(s, ev->time_msec);
+	wc_pointer_move(s, &ev->pointer->base, ev->time_msec, ev->delta_x, ev->delta_y, ev->unaccel_dx, ev->unaccel_dy);
 }
 static void cursor_motion_abs(struct wl_listener *l, void *data) {
 	struct wc_server *s = wl_container_of(l, s, cursor_motion_absolute);
 	wc_activity(s);
 	struct wlr_pointer_motion_absolute_event *ev = data;
-	wlr_cursor_warp_absolute(s->cursor, &ev->pointer->base, ev->x, ev->y);
-	cursor_process(s, ev->time_msec);
+	double x, y;
+	wlr_cursor_absolute_to_layout_coords(s->cursor, &ev->pointer->base, ev->x, ev->y, &x, &y);
+	double dx = x - s->cursor->x, dy = y - s->cursor->y;
+	wc_pointer_move(s, &ev->pointer->base, ev->time_msec, dx, dy, dx, dy);
 }
 static void cursor_button(struct wl_listener *l, void *data) {
 	struct wc_server *s = wl_container_of(l, s, cursor_button);
@@ -2904,6 +3003,13 @@ int main(int argc, char *argv[]) {
 	}
 	if (check_config) return run_check_config();
 	signal(SIGCHLD, SIG_IGN);
+	/* Block the shutdown signals before any library starts a thread (dconf, GLib and
+	 * pango do). Threads inherit the mask, so these reach the event loop's signalfd
+	 * instead of killing the process on whichever thread takes them. */
+	sigset_t shutdown_signals;
+	sigemptyset(&shutdown_signals);
+	sigaddset(&shutdown_signals, SIGTERM); sigaddset(&shutdown_signals, SIGINT); sigaddset(&shutdown_signals, SIGHUP);
+	sigprocmask(SIG_BLOCK, &shutdown_signals, NULL);
 	load_config();
 	struct wc_server server = { .fullscreen_hinted = -1, .inotify_fd = -1,
 		.wd_etc = -1, .wd_cfg = -1, .wd_cfg_parent = -1, .wd_dconf = -1, .wd_dconf_parent = -1,
@@ -3010,6 +3116,7 @@ int main(int argc, char *argv[]) {
 	server.request_set_selection.notify = seat_selection_req;
 	wl_signal_add(&server.seat->events.request_set_selection, &server.request_set_selection);
 	wc_seat_listen_drag(&server);
+	wc_pointer_capture_init(&server);
 	report_preferences();
 	const char *sock = wl_display_add_socket_auto(server.wl_display);
 	if (!sock) { wlr_log(WLR_ERROR, "socket failed"); return 1; }
@@ -3044,6 +3151,7 @@ int main(int argc, char *argv[]) {
 	if (sigint) wl_event_source_remove(sigint);
 	if (sighup) wl_event_source_remove(sighup);
 	wl_display_destroy_clients(server.wl_display);
+	wl_list_remove(&server.new_lock.link); // wlroots asserts its lock manager has no listeners left
 	wl_display_destroy(server.wl_display);
 	return 0;
 }
