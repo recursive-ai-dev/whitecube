@@ -552,6 +552,14 @@ class ArchiveVerification(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return self.checker.check(self.package)
 
+    def require_fakeroot(self):
+        # Without a working fakeroot these dpkg-unpack tests cannot run at all
+        # (e.g. SYSV IPC disabled in a container); skip with the reason rather
+        # than failing on an environment prerequisite.
+        problem = self.checker.fakeroot_problem()
+        if problem:
+            raise unittest.SkipTest(problem)
+
     def rewrite_archive(self, flag, mutate):
         """Alter a tar member to exercise checks dpkg-deb's builder precludes."""
         self.verify()
@@ -741,6 +749,7 @@ class ArchiveVerification(unittest.TestCase):
         self.assertIn('cyclic symlink: etc/whitecube/cycle-a', problems)
 
     def test_real_dpkg_unpack_preserves_standalone_packages_and_registers_own_payload(self):
+        self.require_fakeroot()
         problems, _ = self.verify()
         self.assertEqual(problems, [])
         result = self.checker.smoke_unpack(self.package)
@@ -758,6 +767,7 @@ class ArchiveVerification(unittest.TestCase):
         })
 
     def test_real_dpkg_rejects_each_legacy_shared_application_path(self):
+        self.require_fakeroot()
         for relative in ('usr/bin/chrootable-manager', 'usr/bin/cube-browser', 'usr/bin/whitecube-trainer',
                          'usr/share/applications/cube-browser.desktop',
                          'usr/share/applications/whitecube-trainer.desktop',
@@ -777,6 +787,7 @@ class ArchiveVerification(unittest.TestCase):
         self.write_checksums()
 
     def test_coexistence_check_rejects_takeover_even_if_replaces_permits_unpack(self):
+        self.require_fakeroot()
         target = self.stage / 'usr/bin/cube-browser'
         target.parent.mkdir(parents=True)
         target.write_bytes(b'#!/bin/sh\nexit 0\n')
@@ -789,6 +800,7 @@ class ArchiveVerification(unittest.TestCase):
             self.checker.smoke_unpack(self.package)
 
     def test_coexistence_check_verifies_dpkg_owner_even_when_original_bytes_are_identical(self):
+        self.require_fakeroot()
         target = self.stage / 'usr/bin/cube-browser'
         target.parent.mkdir(parents=True)
         target.write_bytes(self.checker.STANDALONE_FILES['cube-browser']['/usr/bin/cube-browser'])

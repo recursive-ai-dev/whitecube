@@ -37,6 +37,8 @@ Hold Alt with a key:
   q       close focused window
   n       next wallpaper      l     lock screen
   Shift+Esc quit desktop     F12   dump scene tree to session log
+  keypad digits  type a character by its decimal Unicode number, then release Alt
+                 (Alt+64 is @, Alt+233 is é); works with Num Lock on or off
 
 The four small cubes at the top right switch workspaces. The power button in the far
 right corner drops down Lock / Suspend / Restart / Power off (Restart and Power off ask

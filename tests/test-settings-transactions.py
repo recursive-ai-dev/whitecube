@@ -279,6 +279,40 @@ class HelperPowerAndSystem(unittest.TestCase):
                 helper.main()
             self.assertEqual(ctx.exception.code, 1)
 
+    def test_audit_log_records_and_never_raises(self):
+        with mock.patch.object(helper.syslog, 'syslog') as record:
+            helper.audit_log('bus-set-restart-failed', '3')
+        record.assert_called_once_with(helper.syslog.LOG_WARNING, "%s %s", 'bus-set-restart-failed', '3')
+        with mock.patch.object(helper.syslog, 'openlog', side_effect=OSError('no journal')):
+            helper.audit_log('bus-set-restart-failed', '3')  # logging must not raise
+
+    def test_failed_bus_restart_keeps_saved_settings(self):
+        # Regression: audit_log was called but never defined, so a failed
+        # systemctl restart raised NameError, which rolled back the saved
+        # bus.conf in replace_system_files and escaped as a traceback.
+        saved = {}
+        def apply_changes(changes, apply=None):
+            saved.update(changes)
+            if apply:
+                apply()
+        user = mock.Mock(pw_name='cube-user', pw_dir='/home/cube-user', pw_uid=1000)
+        with mock.patch.object(helper, 'require_root'), \
+             mock.patch.object(helper, 'caller', return_value=user), \
+             mock.patch.object(helper, 'replace_system_files', side_effect=apply_changes), \
+             mock.patch.object(helper, 'system_config_lock', return_value=contextlib.nullcontext()), \
+             mock.patch.object(helper.subprocess, 'run', return_value=mock.Mock(returncode=3)) as run, \
+             mock.patch.object(helper.syslog, 'syslog') as record, \
+             mock.patch.object(helper, 'emit') as emit:
+            helper.bus_set('', '1', 'kill', '0', '/etc/whitecube/bus-extra.conf', 'org.example.*', '')
+        run.assert_called_once()
+        self.assertEqual(run.call_args.args[0],
+                         ['/usr/bin/systemctl', '--user', 'restart', 'whitecube-bus.service'])
+        record.assert_called_once()
+        self.assertIn('bus-set-restart-failed', record.call_args.args)
+        self.assertEqual(record.call_args.args[-1], '3')
+        self.assertTrue(any('socket=' in text for text in saved.values()))
+        emit.assert_called_once_with('ok', 'bus', '', '1', 'kill', '0', '/etc/whitecube/bus-extra.conf')
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

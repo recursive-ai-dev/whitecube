@@ -48,7 +48,8 @@ bus_inc = include_directories('src/bus/include')
 bus = executable('whitecube-bus',
   ['src/bus/src/main.c', 'src/bus/src/wire.c', 'src/bus/src/bus.c', 'src/bus/src/seccomp.c'],
   include_directories: bus_inc,
-  c_args: ['-D_GNU_SOURCE', '-U_FORTIFY_SOURCE', '-D_FORTIFY_SOURCE=3'],
+  c_args: ['-D_GNU_SOURCE', '-U_FORTIFY_SOURCE', '-D_FORTIFY_SOURCE=3',
+           '-DWC_VERSION="' + meson.project_version() + '"'],
   link_args: ['-Wl,-z,relro,-z,now,-z,noexecstack'],
   install: true)
 portal_inc = include_directories('src/portal/include')
@@ -58,6 +59,7 @@ portal = executable('whitecube-portal',
    'src/portal/src/filechooser.c', 'src/portal/src/uri.c', 'src/portal/src/util.c'],
   include_directories: portal_inc,
   c_args: ['-D_GNU_SOURCE', '-U_FORTIFY_SOURCE', '-D_FORTIFY_SOURCE=3',
+           '-DWC_VERSION="' + meson.project_version() + '"',
            '-DWC_DEFAULT_PICKER="/usr/bin/wc-pick"'],
   link_args: ['-Wl,-z,relro,-z,now,-z,noexecstack'],
   install: true)
@@ -99,6 +101,11 @@ pointer_client = executable('pointer-capture-client', ['tests/pointer-capture-cl
 pointer_test = executable('pointer-capture-test', 'tests/pointer-capture-test.c', c_args: ['-DWLR_USE_UNSTABLE'],
   dependencies: compositor_deps, build_rpath: native_rpath)
 test('pointer-capture', pointer_test, args: [pointer_client], env: ['WLR_RENDERER=pixman'], suite: 'core')
+alt_code_client = executable('alt-code-client', ['tests/alt-code-client.c', xdg],
+  include_directories: include_directories('src/protocols'), dependencies: [wayland_client, xkbcommon])
+alt_code_test = executable('alt-code-test', 'tests/alt-code-test.c', c_args: ['-DWLR_USE_UNSTABLE'],
+  dependencies: compositor_deps, build_rpath: native_rpath)
+test('alt-codes', alt_code_test, args: [alt_code_client], env: ['WLR_RENDERER=pixman'], suite: 'core')
 status_theme_test = executable('status-theme-test', 'tests/status-theme-test.c', dependencies: [m])
 test('status-theme-palette', status_theme_test, suite: 'core')
 settings_test = executable('settings-test', ['tests/settings-test.c'] + settings_sources,

@@ -7,7 +7,9 @@
 #include <stdint.h>
 #include <sys/types.h>
 
-#define WC_VERSION        "0.2.0"
+#ifndef WC_VERSION
+#define WC_VERSION        "dev"
+#endif
 #define WC_MAX_CONNS      256
 #define WC_MAX_FDS_MSG    16
 #define WC_MAX_FDS_CONN   64

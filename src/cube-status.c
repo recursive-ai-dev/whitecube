@@ -2903,6 +2903,7 @@ int main(int argc, char **argv) {
 	setlocale(LC_CTYPE, "");
 	setlocale(LC_COLLATE, "");
 	setlocale(LC_MESSAGES, "");
+	setlocale(LC_TIME, "");
 	if (argc == 2 && (!strcmp(argv[1], "--help") || !strcmp(argv[1], "-h"))) { status_usage(stdout); return 0; }
 	if (argc == 2 && (!strcmp(argv[1], "--version") || !strcmp(argv[1], "-v"))) { printf("cube-status %s\n", WHITECUBE_VERSION); return 0; }
 	struct st s;

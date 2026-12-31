@@ -45,7 +45,7 @@
 #define SUDO "/usr/bin/sudo"
 #define SUSPEND_COMMAND "/usr/bin/whitecube-suspend"
 #ifndef WHITECUBE_VERSION
-#define WHITECUBE_VERSION "0.12.0"
+#define WHITECUBE_VERSION "dev"
 #endif
 #define MAXF 10
 #define MAXJOBS 24

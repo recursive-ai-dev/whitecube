@@ -12,8 +12,9 @@ is now wc-keys (also wc-help --keys). Application wrappers still pass their
 arguments through, including wc-settings --page privacy. Use -- before an
 application's --help or --version to request its help instead of suite help.
 
-Applications: browser, chat, settings, lab, term, binsys, launch, project,
-open, files, gparted. wc-term uses Whitecube's terminal preferences in every
+Applications: browser, chat, settings, lab (lab needs the separate
+command-center package), term, binsys, launch, project, open, files,
+gparted. wc-term uses Whitecube's terminal preferences in every
 directory. wc-project accepts a name or unique substring, --root, and --list.
 
 Desktop: config, wall, bright, display, shot. Brightness accepts 0-100 and

@@ -396,6 +396,38 @@ def verify_standalones(root):
                                    + (query.stdout + query.stderr).strip())
 
 
+_FAKEROOT_CHECKED = False
+_FAKEROOT_PROBLEM = None
+
+
+def fakeroot_problem():
+    """None when the rootless unpack can proceed, else why fakeroot cannot be used.
+
+    A fakeroot binary that exists but cannot function (e.g. SYSV IPC disabled
+    in a container: "Function not implemented") must say so up front instead
+    of surfacing as an opaque dpkg unpack failure."""
+    global _FAKEROOT_CHECKED, _FAKEROOT_PROBLEM
+    if os.geteuid() == 0 or os.environ.get('FAKEROOTKEY'):
+        return None
+    if not _FAKEROOT_CHECKED:
+        _FAKEROOT_CHECKED = True
+        fakeroot = shutil.which('fakeroot')
+        if fakeroot is None:
+            _FAKEROOT_PROBLEM = 'fakeroot is required for the rootless dpkg unpack smoke test'
+        else:
+            try:
+                result = subprocess.run([fakeroot, '/bin/true'], text=True, capture_output=True,
+                                         timeout=20, env=dict(os.environ, FAKEROOTDONTTRYCHOWN='1'))
+                if result.returncode:
+                    detail = (result.stderr.strip().splitlines() or [''])[0]
+                    _FAKEROOT_PROBLEM = ('fakeroot is required for the rootless dpkg unpack smoke test but is not '
+                                           f'functional here: {detail}')
+            except (OSError, subprocess.TimeoutExpired) as error:
+                _FAKEROOT_PROBLEM = (f'fakeroot is required for the rootless dpkg unpack smoke test '
+                                       f'but could not be run: {error}')
+    return _FAKEROOT_PROBLEM
+
+
 def smoke_unpack(package):
     """Use dpkg's real unpack/database path in a disposable root, with no scripts.
 
@@ -418,10 +450,10 @@ def smoke_unpack(package):
         # dpkg 1.22 still attempts chown(0) under --force-not-root. That uid is
         # deliberately unmapped in the builder's ordinary-user namespace.
         if os.geteuid() != 0 and not os.environ.get('FAKEROOTKEY'):
-            fakeroot = shutil.which('fakeroot')
-            if fakeroot is None:
-                raise RuntimeError('fakeroot is required for the rootless dpkg unpack smoke test')
-            command.insert(0, fakeroot)
+            problem = fakeroot_problem()
+            if problem:
+                raise RuntimeError(problem)
+            command.insert(0, shutil.which('fakeroot'))
         def unpack(archives):
             result = subprocess.run([*command, *map(str, archives)], text=True, capture_output=True,
                                     env=dict(os.environ, FAKEROOTDONTTRYCHOWN='1'))

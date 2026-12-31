@@ -79,7 +79,7 @@ Optional pipeline checks use `TRAINING_PYTHON=/absolute/path/to/python ./BUILD.s
 ## Package
 
     bash packaging/build-deb.sh            # -> packaging/out/whitecube-desktop_<version>_amd64.deb
-    sudo apt install ./packaging/out/whitecube-desktop_0.18.0_amd64.deb
+    sudo apt install ./packaging/out/whitecube-desktop_0.19.0_amd64.deb
 
 Files land in `/usr/bin` (the compositor is `whitecube-compositor`, because the separate `whitecube` image
 tool owns `/usr/bin/whitecube`), `/usr/libexec/whitecube`, `/usr/share/whitecube`, `/usr/lib/whitecube`
@@ -97,6 +97,13 @@ Since version 0.8.1, Whitecube coexists with the standalone `chrootables` and `c
 packages. The bundled browser uses `whitecube-browser`; the bundled workspace
 desktop is `cube-chrootables` and its CLI is `whitecube-chrootable-manager`. Their existing standalone commands and
 launchers remain owned by their original packages. See [the packaging fix](docs/RELEASE-0.8.1.md).
+
+## Improvements in 0.19.0
+
+Alt codes work in every window, as they do on the Linux console: hold Alt, type a character's decimal Unicode number on
+the keypad and release Alt (Alt+64 types `@`, Alt+233 types `é`). A failed `whitecube-bus` restart no longer discards the
+bus settings just saved, every native program reports the real package version, and the build now fails when a browser or
+player test fails. See [the release notes](docs/RELEASE-0.19.0.md).
 
 ## Improvements in 0.18.0
 
@@ -313,8 +320,8 @@ Download the Debian amd64 binary package and its checksum from
 Verify the downloaded artifact before installing:
 
 ```sh
-sha256sum --check whitecube-desktop_0.18.0_amd64.deb.sha256
-sudo apt install ./whitecube-desktop_0.18.0_amd64.deb
+sha256sum --check whitecube-desktop_0.19.0_amd64.deb.sha256
+sudo apt install ./whitecube-desktop_0.19.0_amd64.deb
 ```
 
 Log out and back in after upgrading to load the new native desktop programs.

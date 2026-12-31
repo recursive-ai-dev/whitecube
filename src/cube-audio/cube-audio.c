@@ -38,7 +38,7 @@
 
 #define PROG "cube-audio"
 #ifndef WHITECUBE_VERSION
-#define WHITECUBE_VERSION "0.12.0"
+#define WHITECUBE_VERSION "dev"
 #endif
 #define MAX_CARDS 32
 #define MAX_ELEMS 65536u

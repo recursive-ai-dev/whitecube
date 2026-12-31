@@ -23,6 +23,7 @@
 #include <wayland-server-core.h>
 #include <wlr/backend.h>
 #include <wlr/interfaces/wlr_buffer.h>
+#include <wlr/interfaces/wlr_keyboard.h>
 #include <wlr/render/allocator.h>
 #include <wlr/render/pixman.h>
 #include <wlr/render/wlr_renderer.h>
@@ -59,7 +60,7 @@
 #define DRM_FORMAT_XRGB8888 0x34325258 // 'XR24', cairo's RGB24 layout on little-endian
 #endif
 #ifndef WHITECUBE_VERSION
-#define WHITECUBE_VERSION "0.12.0"
+#define WHITECUBE_VERSION "dev"
 #endif
 #include "desktop-state.h"
 #include <wlr/types/wlr_fractional_scale_v1.h>
@@ -417,6 +418,9 @@ struct wc_keyboard {
 	struct wl_listener modifiers, key, destroy;
 	bool super_alone; // Super pressed with no other key since
 	uint32_t swallow_key; // keycode + 1 of a press the tab panel consumed (its release is dropped too)
+	uint32_t alt_code; // character code typed on the keypad while Alt is held
+	int alt_code_digits;
+	uint16_t alt_code_held; // keypad digits whose press was consumed (their releases are dropped too)
 };
 struct wc_layer_surface {
 	struct wc_server *server;
@@ -1818,13 +1822,73 @@ static void kb_modifiers(struct wl_listener *l, void *data) {
 	if (kb->server->locked) wlr_seat_keyboard_send_modifiers(kb->server->seat, &kb->wlr_keyboard->modifiers);
 	else wlr_seat_keyboard_notify_modifiers(kb->server->seat, &kb->wlr_keyboard->modifiers);
 }
+/* Alt codes, as on the Linux console: hold Alt, type a character's decimal Unicode
+ * number on the keypad, release Alt. */
+static int keypad_digit(uint32_t keycode) {
+	switch (keycode) {
+	case KEY_KP0: return 0; case KEY_KP1: return 1; case KEY_KP2: return 2; case KEY_KP3: return 3;
+	case KEY_KP4: return 4; case KEY_KP5: return 5; case KEY_KP6: return 6; case KEY_KP7: return 7;
+	case KEY_KP8: return 8; case KEY_KP9: return 9; default: return -1;
+	}
+}
+/* The layout may have no key for the character, so press a key on a throwaway
+ * keyboard whose only key produces it, then give clients the real one back. */
+static void wc_type_character(struct wc_keyboard *kb, uint32_t code, uint32_t time_msec) {
+	if (code < 0x20 || (code >= 0x7f && code < 0xa0)) return; // control characters
+	xkb_keysym_t sym = xkb_utf32_to_keysym(code);
+	char name[64], text[320];
+	if (sym == XKB_KEY_NoSymbol || xkb_keysym_get_name(sym, name, sizeof(name)) <= 0) return;
+	snprintf(text, sizeof(text), "xkb_keymap {\n"
+		"xkb_keycodes { minimum = 8; maximum = 255; <CHAR> = %d; };\n"
+		"xkb_types { include \"complete\" };\nxkb_compat { include \"complete\" };\n"
+		"xkb_symbols { key <CHAR> { [ %s ] }; };\n};\n", KEY_A + 8, name);
+	struct xkb_context *ctx = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
+	struct xkb_keymap *map = ctx ? xkb_keymap_new_from_string(ctx, text,
+		XKB_KEYMAP_FORMAT_TEXT_V1, XKB_KEYMAP_COMPILE_NO_FLAGS) : NULL;
+	if (map) {
+		static const struct wlr_keyboard_impl impl = {.name = "whitecube-alt-code"};
+		struct wlr_seat *seat = kb->server->seat;
+		struct wlr_keyboard typed;
+		wlr_keyboard_init(&typed, &impl, impl.name);
+		if (wlr_keyboard_set_keymap(&typed, map)) {
+			wlr_seat_set_keyboard(seat, &typed);
+			wlr_seat_keyboard_notify_key(seat, time_msec, KEY_A, WL_KEYBOARD_KEY_STATE_PRESSED);
+			wlr_seat_keyboard_notify_key(seat, time_msec, KEY_A, WL_KEYBOARD_KEY_STATE_RELEASED);
+			wlr_seat_set_keyboard(seat, kb->wlr_keyboard);
+		}
+		wlr_keyboard_finish(&typed);
+	}
+	xkb_keymap_unref(map); xkb_context_unref(ctx);
+}
+/* True when the key is part of a code, so the focused window must not see it. */
+static bool wc_alt_code_key(struct wc_keyboard *kb, const struct wlr_keyboard_key_event *ev,
+		const xkb_keysym_t *syms, int n) {
+	int digit = keypad_digit(ev->keycode);
+	if (ev->state == WL_KEYBOARD_KEY_STATE_RELEASED) {
+		if (digit >= 0 && (kb->alt_code_held & 1u << digit)) { kb->alt_code_held &= ~(1u << digit); return true; }
+		for (int i = 0; i < n && kb->alt_code_digits; i++) {
+			if (syms[i] != XKB_KEY_Alt_L && syms[i] != XKB_KEY_Alt_R && syms[i] != XKB_KEY_Meta_L && syms[i] != XKB_KEY_Meta_R) continue;
+			kb->alt_code_digits = 0;
+			// Typed before Alt's release is forwarded, so no window mistakes it for a lone tap of Alt.
+			wc_type_character(kb, kb->alt_code, ev->time_msec);
+		}
+		return false;
+	}
+	uint32_t mods = wlr_keyboard_get_modifiers(kb->wlr_keyboard) &
+		(WLR_MODIFIER_ALT | WLR_MODIFIER_CTRL | WLR_MODIFIER_SHIFT | WLR_MODIFIER_LOGO);
+	if (digit < 0 || mods != WLR_MODIFIER_ALT) { kb->alt_code_digits = 0; return false; }
+	if (!kb->alt_code_digits++) kb->alt_code = 0;
+	if (kb->alt_code <= 0x10ffff) kb->alt_code = kb->alt_code * 10 + digit; // past the last character it stays invalid
+	kb->alt_code_held |= 1u << digit;
+	return true;
+}
 static void kb_key(struct wl_listener *l, void *data) {
 	struct wc_keyboard *kb = wl_container_of(l, kb, key);
 	struct wc_server *s = kb->server;
 	struct wlr_keyboard_key_event *ev = data;
 	wc_activity(s);
 	if (s->locked) {
-		kb->super_alone = false;
+		kb->super_alone = false; kb->alt_code_digits = 0;
 		if (wc_lock_surface_allowed(s, s->seat->keyboard_state.focused_surface)) {
 			wlr_seat_set_keyboard(s->seat, kb->wlr_keyboard);
 			wlr_seat_keyboard_send_key(s->seat, ev->time_msec, ev->keycode, ev->state);
@@ -1848,6 +1912,7 @@ static void kb_key(struct wl_listener *l, void *data) {
 		if (ev->state == WL_KEYBOARD_KEY_STATE_PRESSED) kb->super_alone = super;
 		else if (super && kb->super_alone) { kb->super_alone = false; wc_toggle_menu(); }
 	}
+	if (wc_alt_code_key(kb, ev, syms, n)) return;
 	if ((wlr_keyboard_get_modifiers(kb->wlr_keyboard) & WLR_MODIFIER_ALT) &&
 	    ev->state == WL_KEYBOARD_KEY_STATE_PRESSED) {
 		for (int i = 0; i < n; i++) handled |= handle_keybinding(s, syms[i], wlr_keyboard_get_modifiers(kb->wlr_keyboard));

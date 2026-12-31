@@ -28,7 +28,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#define WC_VERSION "1.0.0"
+#ifndef WC_VERSION
+#define WC_VERSION "dev"
+#endif
 
 static wc_portal g_portal;
 

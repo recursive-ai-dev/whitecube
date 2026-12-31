@@ -74,9 +74,9 @@ if [[ -n $sysroot ]]; then
   "$cc" "${flags[@]}" -DWHITECUBE_VERSION="\"$wc_ver\"" src/cube-status.c src/protocols/wlr-layer-shell-protocol.c src/protocols/xdg-shell-protocol.c -o $out/cube-status "${settings_flags[@]}" -lm
   "$cc" "${flags[@]}" -DWHITECUBE_VERSION="\"$wc_ver\"" src/cube-audio/cube-audio.c -o $out/cube-audio -lm
   "$cc" "${flags[@]}" -Wno-unused-function src/cube-audio/test-cube-audio.c -o $out/test-cube-audio -lm
-  "$cc" "${flags[@]}" -D_GNU_SOURCE -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3 -Wl,-z,noexecstack -Isrc/bus/include \
+  "$cc" "${flags[@]}" -D_GNU_SOURCE -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3 -DWC_VERSION="\"$wc_ver\"" -Wl,-z,noexecstack -Isrc/bus/include \
     src/bus/src/main.c src/bus/src/wire.c src/bus/src/bus.c src/bus/src/seccomp.c -o $out/whitecube-bus
-  "$cc" "${flags[@]}" -D_GNU_SOURCE -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3 -DWC_DEFAULT_PICKER=\"/usr/bin/wc-pick\" -Wl,-z,noexecstack -Isrc/portal/include \
+  "$cc" "${flags[@]}" -D_GNU_SOURCE -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3 -DWC_VERSION="\"$wc_ver\"" -DWC_DEFAULT_PICKER=\"/usr/bin/wc-pick\" -Wl,-z,noexecstack -Isrc/portal/include \
     src/portal/src/main.c src/portal/src/dbus_wire.c src/portal/src/dbus_client.c src/portal/src/introspect.c \
     src/portal/src/request.c src/portal/src/settings.c src/portal/src/filechooser.c src/portal/src/uri.c src/portal/src/util.c -o $out/whitecube-portal
   "$cc" "${flags[@]}" -D_GNU_SOURCE -Isrc/portal/include \

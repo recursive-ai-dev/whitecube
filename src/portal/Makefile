@@ -10,11 +10,12 @@ CC       ?= cc
 PREFIX   ?= /usr/local
 BINDIR   ?= $(PREFIX)/bin
 DESTDIR  ?=
+WC_VERSION ?= $(shell cat ../../packaging/VERSION 2>/dev/null || echo dev)
 
 WARN      = -Wall -Wextra -Werror
 SEC       = -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3 -fstack-protector-strong -fPIE
 SEC_LD    = -pie -Wl,-z,relro,-z,now -Wl,-z,noexecstack
-CPPFLAGS += -Iinclude -D_GNU_SOURCE -DWC_DEFAULT_PICKER='"$(BINDIR)/wc-pick"'
+CPPFLAGS += -Iinclude -D_GNU_SOURCE -DWC_VERSION='"$(WC_VERSION)"' -DWC_DEFAULT_PICKER='"$(BINDIR)/wc-pick"'
 CFLAGS   ?= -O2
 CFLAGS   += -std=c11 $(WARN) $(SEC)
 LDFLAGS  += $(SEC_LD)

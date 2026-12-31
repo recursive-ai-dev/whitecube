@@ -341,6 +341,10 @@ APP_TOOLS = {"browser": "whitecube-browser", "chat": "desktop-chat", "settings":
 
 def app(args):
     tool = APP_TOOLS[args.name]
+    if args.name == 'lab' and not locate(tool):
+        raise Error("command-center is not installed: it is a separate optional "
+                    "product and is not included in whitecube-desktop. Install "
+                    "Whitecube Command Center to use wc-lab.", 127)
     local = BIN / tool
     if args.name == 'browser' and not (local.is_file() or shutil.which(tool)):
         tool = 'cube-browser'
@@ -349,7 +353,8 @@ def app(args):
 
 
 for _name, _desc in (("browser", "Open the Cube browser"), ("chat", "Open Desktop Chat"),
-                      ("settings", "Open desktop settings"), ("lab", "Open Ubuntu Lab Command Center")):
+                      ("settings", "Open desktop settings"),
+                      ("lab", "Open Ubuntu Lab Command Center (optional separate package)")):
     command(_name, "Applications", _desc, f"wc-{_name}\nwc-{_name} -- [application options]", APP_TOOLS[_name])(app)
 
 

@@ -2,7 +2,8 @@ CC       ?= cc
 PREFIX   ?= /usr/local
 BINDIR   ?= $(PREFIX)/bin
 DESTDIR  ?=
-CPPFLAGS += -Iinclude -D_GNU_SOURCE -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3
+WC_VERSION ?= $(shell cat ../../packaging/VERSION 2>/dev/null || echo dev)
+CPPFLAGS += -Iinclude -D_GNU_SOURCE -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3 -DWC_VERSION='"$(WC_VERSION)"'
 CFLAGS   ?= -std=c11 -O2 -Wall -Wextra -Werror -fstack-protector-strong -fPIE
 LDFLAGS  += -pie -Wl,-z,relro,-z,now -Wl,-z,noexecstack
 

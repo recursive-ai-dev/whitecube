@@ -10,6 +10,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#ifndef WHITECUBE_VERSION
+#define WHITECUBE_VERSION "dev"
+#endif
 #define WC_PREF_SCHEMA "org.whitecube.desktop"
 static GSettings *wc_prefs;
 static GSettingsSchema *wc_schema;
@@ -226,7 +229,7 @@ static inline void wc_pref_report(GKeyFile *report, const char *component) {
     const char *directory = g_getenv("WHITECUBE_SETTINGS_REPORT");
     if (directory && *directory) {
         g_key_file_set_integer(report, "runtime", "pid", getpid());
-        g_key_file_set_string(report, "runtime", "version", "0.2.0");
+        g_key_file_set_string(report, "runtime", "version", WHITECUBE_VERSION);
         char *path = g_build_filename(directory, component, NULL);
         gsize size; char *data = g_key_file_to_data(report, &size, NULL);
         g_file_set_contents_full(path, data, size, G_FILE_SET_CONTENTS_CONSISTENT, 0600, NULL);

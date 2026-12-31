@@ -8,6 +8,7 @@
 #   /usr/bin/cube-player                (libmpv comes from the libmpv2 package at run time)
 # Private build inputs live in apps/<app>/.deps (not in git); recreate them with the app's bootstrap scripts.
 # Tests that need a live Wayland session (meson suite "integration") are skipped; run them from the app.
+# Every other meson test is fatal: a failing browser/player suite must fail the build.
 set -euo pipefail
 root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 out=$(realpath -m -- "${1:?usage: build-native-apps.sh OUTDIR}")
@@ -41,7 +42,7 @@ build_app() {
   fi
   printf '%s\n' "$env_stamp" > "$dir/.whitecube-env"
   meson compile -C "$dir"
-  meson test -C "$dir" --no-suite integration --print-errorlogs || true
+  meson test -C "$dir" --no-suite integration --print-errorlogs
   meson install -C "$dir" --destdir "$dest" --no-rebuild > /dev/null
 }
 

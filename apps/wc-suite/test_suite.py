@@ -139,6 +139,20 @@ class SuiteTests(unittest.TestCase):
             self.assertEqual(wc.main(['browser']), 0)
             self.assertEqual(detached.call_args.args[0], ['cube-browser'])
 
+    def test_lab_explains_missing_optional_command_center(self):
+        # command-center is a separate optional product, not shipped in
+        # whitecube-desktop; wc-lab must say so instead of failing to spawn it.
+        with patch.object(wc, "locate", return_value=None), patch.object(wc, "detach") as detached, \
+             contextlib.redirect_stderr(io.StringIO()) as stderr:
+            self.assertEqual(wc.main(["lab"]), 127)
+        self.assertIn("command-center is not installed", stderr.getvalue())
+        self.assertIn("not included in whitecube-desktop", stderr.getvalue())
+        detached.assert_not_called()
+        with patch.object(wc, "locate", return_value="/usr/bin/command-center"), \
+             patch.object(wc, "detach") as detached:
+            self.assertEqual(wc.main(["lab"]), 0)
+            self.assertEqual(detached.call_args.args[0], ["command-center"])
+
     def test_editor_with_arguments_without_shell_evaluation(self):
         self.file(wc.CONFIG, "audio=alsa\n")
         with patch.dict(os.environ, {"VISUAL": "", "EDITOR": "editor --wait 'a b'"}), patch.object(wc, "exec_tool") as execute:

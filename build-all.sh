@@ -48,7 +48,7 @@ Stages
   --package/--no-package    run packaging/build-deb.sh + installed-conflicts check
   --quick            skip deps/Electron/package/training (BUILD.sh still runs its own tests)
   --strict-app-tests re-run cube-browser/cube-player meson suites and FAIL on errors
-                     (apps/build-native-apps.sh ignores them by design)
+                     (the BUILD.sh run already fails on errors; this re-checks them)
   --hooks            enable tools/hooks via install-hooks.sh
   --clean            remove stale meson trees (build/native-core, build-asan, app builds)
   --refresh          rebuild the builder rootfs and refresh Electron
