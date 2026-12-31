@@ -18,6 +18,11 @@ parser.add_argument('--require-headless', action='store_true', help='fail instea
 options = parser.parse_args()
 
 
+# The compositor syncs its layout file before it runs the startup command. On a
+# busy disk that can outlast the limits below, so keep the files in memory.
+memory = '/dev/shm' if os.access('/dev/shm', os.W_OK | os.X_OK) else None
+
+
 def wait_for(condition, what):
     deadline = time.monotonic() + 5
     while not condition():
@@ -34,7 +39,7 @@ def running(pid):
 
 def check(number, lock_screen=False):
     name = signal.Signals(number).name + (' with the screen locked' if lock_screen else '')
-    with tempfile.TemporaryDirectory(prefix='whitecube-shutdown-') as temp:
+    with tempfile.TemporaryDirectory(prefix='whitecube-shutdown-', dir=memory) as temp:
         root = Path(temp)
         runtime, home, started = root / 'runtime', root / 'home', root / 'startup.pid'
         runtime.mkdir(mode=0o700)
