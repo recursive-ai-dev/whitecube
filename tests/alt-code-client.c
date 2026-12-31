@@ -27,7 +27,10 @@ static void enter(void *d, struct wl_keyboard *k, uint32_t serial, struct wl_sur
 static void leave(void *d, struct wl_keyboard *k, uint32_t serial, struct wl_surface *s) { note("leave"); }
 static void key(void *d, struct wl_keyboard *k, uint32_t serial, uint32_t time, uint32_t code, uint32_t pressed) {
 	char name[64], text[16] = "", line[96];
-	xkb_keysym_get_name(xkb_state_key_get_one_sym(state, code + 8), name, sizeof(name));
+	xkb_keysym_t sym = xkb_state_key_get_one_sym(state, code + 8);
+	// libxkbcommon versions name characters above 0xFFFF differently: U1F600 or U0001F600.
+	if (sym > 0x0100ffff) snprintf(name, sizeof(name), "U%X", (unsigned)(sym - 0x01000000));
+	else xkb_keysym_get_name(sym, name, sizeof(name));
 	xkb_state_key_get_utf8(state, code + 8, text, sizeof(text));
 	if (pressed) snprintf(line, sizeof(line), "down %s %s", name, text);
 	else snprintf(line, sizeof(line), "up %s", name);
