@@ -12,7 +12,7 @@ import subprocess
 import sys
 import tempfile
 
-VERSION = "0.19.0"
+VERSION = "0.19.1"
 TABLE = "whitecube_net_lockdown"
 OWNER = "Whitecube net-switch v1"
 PRIORITY = -300

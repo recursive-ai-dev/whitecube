@@ -32,7 +32,7 @@ import uuid
 
 # Standalone launchers use isolated Python; allow only sibling application modules.
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-VERSION = '0.7.0'
+VERSION = '0.7.1'
 DEFAULT_PROJECTS = Path.home() / "cubic/work"
 DEFAULT_OUTPUT = Path.home() / "cubic/complete"
 DEFAULT_SOURCE = Path.home() / "cubic/iso/lubuntu-26.04.1-desktop-amd64.iso"
@@ -884,19 +884,28 @@ def inspect_iso(source_iso, selected=""):
     paths = sorted(set(paths), key=lambda p: (p.count("."), len(p), p))
     if selected and selected not in paths:
         raise CubeError("The selected squashfs is not present in this ISO")
-    chosen = selected or (paths[-1] if paths else "")
+    # Alternative layers are only worth telling apart when they do not all stack.
+    boots = paths[-1] if paths else ""
+    if any(not boots.startswith(p.removesuffix("squashfs")) for p in paths):
+        from layers import boot_layer
+        boots = boot_layer(source, paths)
+    chosen = selected or boots or (paths[-1] if paths else "")
     stem = chosen.removesuffix(".squashfs")
     chain = [p for p in paths if p == chosen or stem.startswith(p.removesuffix(".squashfs") + ".")]
     warnings = []
     if not paths:
         warnings.append("No Debian/Ubuntu live squashfs was found under /casper or /live.")
-    if len(paths) > len(chain):
+    if boots and chosen != boots:
+        warnings.append(f"This ISO’s live session starts from {Path(boots).name}, not {Path(chosen).name}. "
+                        "Changes to the selected layer may not appear in it.")
+    elif paths and not boots:
         warnings.append("This ISO contains alternative live roots. Select the intended squashfs before extraction.")
     volume = re.search(r"Volume Id\s*:\s*(.+)", text)
     boot_paths = re.findall(r"El Torito img path\s*:\s*\d+\s+(/[^\n]+)", text)
     catalog = re.search(r"El Torito cat path\s*:\s*(/[^\n]+)", text)
     return {"volume_id": volume.group(1).strip() if volume else source.stem[:32], "size_bytes": source.stat().st_size,
             "squashfs_paths": paths, "squashfs_path": chosen, "layer_chain": chain, "layers": len(chain) > 1,
+            "boot_layer": boots,
             "can_rebuild": bool(paths), "bootable": "El Torito boot img" in text,
             "bios": bool(re.search(r"El Torito boot img.*BIOS", text)),
             "uefi": bool(re.search(r"El Torito boot img.*UEFI", text)), "warnings": warnings, "kernel_paths": [],
@@ -1039,6 +1048,7 @@ class Engine:
         elif action == 'build':
             steps += ['Validate compression resources and check project/output storage.',
                       'Adapt recognized installer mappings, backing up original configurations.',
+                      'For Ubuntu’s installer, combine the original installable layers with only your changes.',
                       'Refresh package manifests and filesystem size metadata.',
                       'Compress a clean installer root when required.',
                       'Add temporary deletion markers for the boot layer, compress it, then remove the markers.',
@@ -1397,6 +1407,8 @@ def main(argv=None):
     for operation in ("plan", "run", "verify", "preflight", "recovery", "releases", "verify-source", "export-recipe", "import-recipe"):
         p = sub.add_parser(operation)
         p.add_argument("project")
+        if operation == 'run':
+            p.add_argument('--live-only', action='store_true', help='Build without updating the ISO’s installer; installed systems will not have your changes')
         if operation in ('plan', 'run', 'preflight'):
             p.add_argument("action", choices=("extract", "customize", "terminal", "build", 'snapshot', 'restore', 'recover', 'packages') if operation != 'plan' else ('extract', 'customize', 'terminal', 'build'))
         if operation == 'verify-source':
@@ -1462,6 +1474,10 @@ def main(argv=None):
                 engine.project.save(recipe=recipe)
                 value = {'imported': args.file, 'missing_files': missing}
             else:
+                if args.live_only and args.action != 'build':
+                    raise CubeError('--live-only applies to the build action')
+                if args.action == 'build':
+                    engine.project.save(live_only=args.live_only)
                 value = engine.run(engine.worker_command(args.action))
         print(json.dumps(value, indent=2))
         failed = ((args.command == 'verify' and not value['success']) or

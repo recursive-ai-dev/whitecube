@@ -8,11 +8,11 @@ its old Python runtime and GTK wizard are not runtime dependencies.
 
 ## Run and install
 
-Build and install the standalone **Cube Editor 0.7.0** package from this directory:
+Build and install the standalone **Cube Editor 0.7.1** package from this directory:
 
 ```sh
 bash packaging/build-deb.sh
-sudo apt install ./packaging/out/cube-editor_0.7.0_all.deb
+sudo apt install ./packaging/out/cube-editor_0.7.1_all.deb
 cube-editor-studio
 ```
 
@@ -51,7 +51,8 @@ install the package or restart the desktop. The packaged editor lives under
 ## Project workflow
 
 1. Create a project from a live ISO. Inspection identifies its live filesystem,
-   layered squashfs chain, volume label, and BIOS/UEFI boot records.
+   layered squashfs chain, volume label, and BIOS/UEFI boot records. On ISOs with
+   alternative layers it selects the one the live session starts from.
 2. Extract the ISO into the project. The original ISO remains the input; edits
    are made to the extracted filesystem and copied ISO tree.
 3. Configure a recipe: install or purge packages, run guest shell commands,
@@ -74,6 +75,23 @@ OverlayFS, including deletion markers, before editing. Export preserves the
 source’s lower layers and replaces the selected active layer with the complete
 customized root plus deletion markers. This favors complete, editable projects
 and can produce a larger ISO than the original.
+
+Ubuntu’s own installer copies lower layers that do not contain the live session’s
+packages, such as the installer itself. For those ISOs the build adds
+`/cube-editor/install.squashfs`: the original installable layers plus only your
+changes, including package, account and setting changes. Every entry in
+`casper/install-sources.yaml` then installs that image, so the minimal and full
+choices give the same system. The entries for hardware-backed disk encryption are
+removed, because they need Ubuntu’s original layers. Live-session packages stay out
+unless your changes depend on them. To install one that the live session already
+has, such as GParted, name it in the recipe’s packages. The project keeps the
+original as `install-sources-original.yaml`. On server ISOs with a second (HWE)
+kernel entry, the live session of that entry is not customized; what it installs is.
+
+A build stops when it does not recognize a layered ISO’s installer, because
+installed systems would silently lack your changes. To build such an image for live
+use only, run `cube-editor-cli run PROJECT build --live-only`, or `cube-editor --cli run
+PROJECT build --live-only` with the Whitecube package.
 
 Recognized layered Calamares installers receive a separate clean image at
 `/cube-editor/install.squashfs`, outside Casper’s boot-layer discovery. Their
@@ -111,6 +129,10 @@ need OVMF firmware. KVM acceleration is used when the current account can access
 is made that every third-party installer or distribution supports customization.
 
 ## Editing, recovery and release tools
+
+Version 0.7.1 selects the layer that layered Ubuntu ISOs really boot, and makes
+Ubuntu’s installer install your customized system. Projects extracted from the
+wrong layer by an earlier version stop with an explanation; create a new one.
 
 Version 0.7.0 polishes standalone desktop operation (neutral project/ISO defaults
 with no Whitecube dependency or auto-bundled desktop `.deb`), expands terminal

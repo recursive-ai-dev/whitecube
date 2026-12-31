@@ -98,7 +98,7 @@ Priority: optional
 Architecture: all
 Maintainer: Whitecube contributors <recursive-ai-dev@users.noreply.github.com>
 Installed-Size: $installed_size
-Depends: python3 (>= 3.10), python3-gi, python3-cairo, python3-gi-cairo, python3-yaml, gir1.2-gtk-4.0, gir1.2-adw-1 (>= 1.5), libadwaita-1-0 (>= 1.5), xorriso, squashfs-tools, sudo, util-linux, mount, coreutils, qterminal | gnome-terminal | ptyxis | konsole | xfce4-terminal | alacritty | kitty | xterm | foot
+Depends: python3 (>= 3.10), python3-gi, python3-cairo, python3-gi-cairo, python3-yaml, gir1.2-gtk-4.0, gir1.2-adw-1 (>= 1.5), libadwaita-1-0 (>= 1.5), xorriso, squashfs-tools, zstd, sudo, util-linux, mount, coreutils, qterminal | gnome-terminal | ptyxis | konsole | xfce4-terminal | alacritty | kitty | xterm | foot
 Recommends: qemu-system-x86, qemu-utils, ovmf
 Suggests: gir1.2-vte-3.91
 Homepage: https://github.com/recursive-ai-dev/whitecube

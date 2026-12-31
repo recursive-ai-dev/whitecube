@@ -474,7 +474,7 @@ class RunTests(Fixture):
         launcher = self.put('usr/bin/cube-editor', '#!/bin/sh\n')
         launcher.chmod(0o755)
         self.assertEqual(doctor.check_editor(self.env)[0]['level'], 'FAIL')
-        for mod in ('app.py', 'engine.py', 'worker.py', 'kernel.py', 'diagnostics.py'):
+        for mod in ('app.py', 'engine.py', 'worker.py', 'kernel.py', 'layers.py', 'diagnostics.py'):
             self.put(f'usr/share/whitecube/cube-editor/{mod}', '')
         self.assertEqual(doctor.check_editor(self.env)[0]['level'], 'ok')
 

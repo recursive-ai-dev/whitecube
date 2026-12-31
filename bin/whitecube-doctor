@@ -28,7 +28,7 @@ import time
 
 LEVELS = ('ok', 'info', 'WARN', 'FAIL')
 CHECK_GROUPS = ('package', 'network', 'drift', 'security', 'libraries', 'session', 'folders', 'audio', 'browser', 'editor', 'trainer', 'vm', 'chrootables', 'prompts', 'chat', 'suite')
-WHITECUBE_VERSION = '0.19.0'
+WHITECUBE_VERSION = '0.19.1'
 
 
 def sha(path):
@@ -522,7 +522,7 @@ def check_browser(env):
 def check_editor(env):
     """Report cube-editor launcher, runtime module, and ISO workflow readiness."""
     share_dir = env.at('/usr/share/whitecube/cube-editor')
-    runtime_files = ('app.py', 'engine.py', 'worker.py', 'kernel.py', 'diagnostics.py')
+    runtime_files = ('app.py', 'engine.py', 'worker.py', 'kernel.py', 'layers.py', 'diagnostics.py')
     if env.root != Path('/'):
         launcher = env.at('/usr/bin/cube-editor')
         if not (launcher.is_file() or launcher.is_symlink()) and not share_dir.exists():

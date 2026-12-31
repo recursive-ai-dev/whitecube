@@ -98,7 +98,7 @@ class StandalonePackageTests(unittest.TestCase):
             if line.startswith(('Pre-Depends:', 'Depends:', 'Recommends:', 'Suggests:')):
                 self.assertNotIn('whitecube', line.lower(), f'standalone package must not pull in whitecube: {line}')
         expected = ['usr/lib/cube-editor/app.py', 'usr/lib/cube-editor/engine.py',
-                    'usr/lib/cube-editor/worker.py', 'usr/lib/cube-editor/kernel.py',
+                    'usr/lib/cube-editor/worker.py', 'usr/lib/cube-editor/kernel.py', 'usr/lib/cube-editor/layers.py',
                     'usr/lib/cube-editor/diagnostics.py', 'usr/lib/cube-editor/cube_terminal.py',
                     'usr/lib/cube-editor/VERSION', 'usr/lib/cube-editor/style.css',
                     'usr/share/doc/cube-editor/COPYING', 'usr/share/doc/cube-editor/NOTICE',

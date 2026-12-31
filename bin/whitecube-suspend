@@ -9,7 +9,7 @@ import tempfile
 import threading
 import time
 
-WHITECUBE_VERSION = '0.19.0'
+WHITECUBE_VERSION = '0.19.1'
 
 
 class SuspendError(Exception):

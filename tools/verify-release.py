@@ -63,7 +63,7 @@ def tool_version(root=ROOT):
             return text
     except (OSError, ValueError):
         pass
-    return '0.19.0'
+    return '0.19.1'
 
 
 def validate_release_source(manifest, expected):

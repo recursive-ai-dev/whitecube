@@ -17,7 +17,8 @@ import hashlib
 import json
 import os
 import re
-from pathlib import Path
+import shlex
+from pathlib import Path, PurePosixPath
 import shutil
 import signal
 import stat
@@ -32,6 +33,7 @@ from engine import (Project, CubeError, Cancelled, atomic_json, atomic_text, gue
                     build_resources, storage_preflight, sha256_file, recovery_report,
                     read_bounded_json, MAX_JSON_BYTES)
 from kernel import kernel_inventory, refresh_kernel
+from layers import separate_install_root
 
 
 def copy_payload(source, destination, root, overwrite='replace'):
@@ -263,7 +265,7 @@ class Worker:
             raise CubeError("Project paths must not contain commas, colons, or newlines")
         if p.directory.stat().st_uid != self.uid:
             raise CubeError("Project directory must belong to the authenticated desktop user")
-        for name in ("cube-editor.json", "events.jsonl", ".operation.lock", "iso", "rootfs", "layers", "overlay", "baseline-paths.json", ".extracted", 'restore-point', '.restore-point.building', '.restore.building', 'recovery', '.guest-environment.json', '.whiteouts.json'):
+        for name in ("cube-editor.json", "events.jsonl", ".operation.lock", "iso", "rootfs", "layers", "overlay", "baseline-paths.json", ".extracted", 'restore-point', '.restore-point.building', '.restore.building', 'recovery', '.guest-environment.json', '.whiteouts.json', 'install-root', 'install-sources-original.yaml'):
             if (p.directory / name).is_symlink():
                 raise CubeError(f"Project control path cannot be a symlink: {name}")
         if self.action in ("extract", "build"):
@@ -966,12 +968,128 @@ class Worker:
         self.emit("log", "Calamares will install the complete customized root; original configurations are backed up in the project")
         return installer
 
-    def compress_tree(self, destination):
+    def installer_catalog(self):
+        """Read the layers Ubuntu's installer copies, or None if they need no change.
+
+        Refuse a layered ISO with an unknown installer: the build would finish,
+        but installed systems would silently lack every customization.
+        """
+        p = self.project
+        chain = p.data.get("inspection", {}).get("layer_chain", [])
+        selected = PurePosixPath(p.data["squashfs_path"])
+        path = guest_destination(p.iso_tree, str(selected.with_name("install-sources.yaml")))
+        if not path.is_file():
+            if len(chain) > 1:
+                standalone = Path(__file__).resolve().parent == Path("/usr/lib/cube-editor")
+                raise CubeError("Cube Editor does not recognize this layered ISO’s installer, so installed systems would not get your changes. "
+                                f"To build only the live session, run: {'cube-editor-cli' if standalone else 'cube-editor --cli'} run {shlex.quote(str(p.directory))} build --live-only")
+            return None
+        try:
+            import yaml
+        except ImportError as error:
+            raise CubeError("Install python3-yaml to update this image's installer") from error
+        # An earlier build already redirected the ISO tree's copy.
+        original = p.directory / "install-sources-original.yaml"
+        if not original.exists():
+            atomic_text(original, path.read_text())
+            self.user_ownership(original)
+        document = yaml.safe_load(original.read_text())
+        sources = document.get("sources") if isinstance(document, dict) else document
+        if not isinstance(sources, list) or any(not isinstance(entry, dict) for entry in sources):
+            raise CubeError("Unsupported install-sources.yaml; expected a list of sources")
+        entries = [entry for entry in sources if entry.get("type") in ("fsimage", "fsimage-layered")]
+        copied = {name for entry in entries for name in [entry.get("path")] + [
+            variation.get("path") for variation in (entry.get("variations") or {}).values()] if name}
+        if copied == {selected.name} and not any(entry.get("preinstalled_langs") for entry in entries):
+            return None
+        names = [PurePosixPath(item).name for item in chain]
+        positions = [names.index(name) for name in copied if name in names]
+        if not positions:
+            raise CubeError(f"This ISO’s installer does not use {selected.name}. Create a new project from the ISO to select its live layer.")
+        return path, document, entries, max(positions)
+
+    def build_ubuntu_installer(self, catalog):
+        """Install the original installable layers plus the user's changes."""
+        import yaml
+        p = self.project
+        path, document, entries, base = catalog
+        destination = guest_destination(p.iso_tree, "/cube-editor/install.squashfs")
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        self.user_ownership(destination.parent)
+        with self.install_root(base) as root:
+            size = sum(item.lstat().st_size for item in map(root.joinpath, tree_paths(root)) if item.is_file() and not item.is_symlink())
+            self.emit("progress", "Compressing the filesystem to install", progress=0.05)
+            self.compress_tree(destination, root)
+        for entry in entries:
+            # These name other original layers, which lack the customizations.
+            for key in ("variations", "preinstalled_langs", "snapd_system_label"):
+                entry.pop(key, None)
+            entry.update(path="../cube-editor/install.squashfs", type="fsimage", size=size)
+        atomic_text(path, yaml.safe_dump(document, sort_keys=False, allow_unicode=True))
+        self.user_ownership(path)
+        self.save(installer_image="/cube-editor/install.squashfs", installer_mode="original-layers-plus-changes")
+        self.emit("log", "Every choice in Ubuntu’s installer now installs your customized system")
+
+    @contextlib.contextmanager
+    def install_root(self, base):
+        """Yield the root to install; the editable root itself never changes."""
+        p = self.project
+        count = len(p.data["inspection"]["layer_chain"])
+        if base == count - 1:
+            yield p.rootfs
+            return
+        layers = [p.directory / "layers" / str(index) for index in range(count)]
+        if not all(layer.is_dir() for layer in layers):
+            raise CubeError("The project’s extracted source layers are missing. Create a new project from the ISO.")
+        scratch = p.directory / "install-root"
+        if scratch.exists():
+            # Derived files only. Mounts end with the worker's private namespace.
+            shutil.rmtree(scratch)
+        for name in ("source", "live", "upper", "work", "merged"):
+            (scratch / name).mkdir(parents=True)
+
+        def compose(name, lower):
+            if len(lower) == 1:
+                return lower[0]
+            target = scratch / name
+            self.mount(["mount", "-t", "overlay", "overlay", "-o", "ro,lowerdir=" + ":".join(map(str, reversed(lower))), str(target)], target)
+            return target
+
+        try:
+            source, live = compose("source", layers[:base + 1]), compose("live", layers)
+            merged = scratch / "merged"
+            shutil.copystat(p.rootfs, scratch / "upper")
+            self.mount(["mount", "-t", "overlay", "overlay", "-o",
+                        f"lowerdir={p.rootfs},upperdir={scratch / 'upper'},workdir={scratch / 'work'}", str(merged)], merged)
+            self.emit("progress", "Separating your changes from the live session", progress=0.02)
+            requested = {re.split("[:=/]", name)[0] for name in package_list(p.data.get("recipe", {}).get("install_packages", []))}
+            report = separate_install_root(merged, live, source, layers[base + 1:], requested, self.check_cancel)
+            self.emit("log", "Live-session packages left out of installed systems: " + (", ".join(report["left_out"]) or "none"))
+            if report["kept"]:
+                self.emit("log", "Live-session packages your changes need, so installed too: " + ", ".join(report["kept"]))
+            if report["changed"]:
+                self.emit("log", f"Live-session files you changed, installed with your version: {len(report['changed'])}")
+            yield merged
+        finally:
+            self.cleanup_mounts()
+            shutil.rmtree(scratch)
+
+    def check_live_layer(self):
+        """Stop projects extracted before 0.7.1 from a layer the ISO never boots."""
+        inspection = self.project.data.get("inspection", {})
+        if len(inspection.get("layer_chain", [])) <= 1 or "boot_layer" in inspection:
+            return
+        boots = inspect_iso(self.project.data["source_iso"], self.project.data["squashfs_path"])["boot_layer"]
+        if boots and boots != self.project.data["squashfs_path"]:
+            raise CubeError(f"This project edits {Path(self.project.data['squashfs_path']).name}, but the ISO’s live session starts from "
+                            f"{Path(boots).name}. Create a new project from the ISO so your changes appear.")
+
+    def compress_tree(self, destination, root=None):
         temporary = destination.with_name("." + destination.name + ".building")
         if temporary.exists() or temporary.is_symlink():
             raise CubeError(f"An unfinished filesystem compression exists: {temporary.name}")
         try:
-            self.run(["mksquashfs", str(self.project.rootfs), str(temporary), "-percentage", "-noappend", "-comp", self.project.data.get("compression", "xz"),
+            self.run(["mksquashfs", str(root or self.project.rootfs), str(temporary), "-percentage", "-noappend", "-comp", self.project.data.get("compression", "xz"),
                       *build_resources(self.project.data), "-wildcards", "-e", "proc/*", "sys/*", "dev/*", "run/*", "tmp/*"])
             os.replace(temporary, destination)
             self.user_ownership(destination)
@@ -1061,9 +1179,18 @@ class Worker:
             raise CubeError("That output ISO already exists. Choose a new output filename to keep the previous build.")
         squash = guest_destination(p.iso_tree, p.data["squashfs_path"])
         self.run(["mkdir", "-p", "--", str(p.output_path.parent)], user=True)
-        self.save(state="building", last_error="")
-        installer = self.prepare_installer()
+        live_only = bool(p.data.get("live_only"))
+        self.save(state="building", last_error="", live_only=False)
+        installer = catalog = None
+        if live_only:
+            self.emit("log", "Live-only build: installed systems will not have your changes")
+        else:
+            self.check_live_layer()
+            installer = self.prepare_installer()
+            catalog = None if installer else self.installer_catalog()
         self.refresh_metadata()
+        if catalog:
+            self.build_ubuntu_installer(catalog)
         if installer:
             self.emit("progress", "Compressing a clean installation root", progress=0.05)
             self.compress_tree(installer)
