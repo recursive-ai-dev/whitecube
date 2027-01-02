@@ -47,7 +47,7 @@ def tool_version(project):
             return text
     except (OSError, ValueError):
         pass
-    return '0.19.1'
+    return '0.20.0'
 
 
 def atomic(path, data, mode):

@@ -79,7 +79,7 @@ Optional pipeline checks use `TRAINING_PYTHON=/absolute/path/to/python ./BUILD.s
 ## Package
 
     bash packaging/build-deb.sh            # -> packaging/out/whitecube-desktop_<version>_amd64.deb
-    sudo apt install ./packaging/out/whitecube-desktop_0.19.1_amd64.deb
+    sudo apt install ./packaging/out/whitecube-desktop_0.20.0_amd64.deb
 
 Files land in `/usr/bin` (the compositor is `whitecube-compositor`, because the separate `whitecube` image
 tool owns `/usr/bin/whitecube`), `/usr/libexec/whitecube`, `/usr/share/whitecube`, `/usr/lib/whitecube`
@@ -97,6 +97,17 @@ Since version 0.8.1, Whitecube coexists with the standalone `chrootables` and `c
 packages. The bundled browser uses `whitecube-browser`; the bundled workspace
 desktop is `cube-chrootables` and its CLI is `whitecube-chrootable-manager`. Their existing standalone commands and
 launchers remain owned by their original packages. See [the packaging fix](docs/RELEASE-0.8.1.md).
+
+## Improvements in 0.20.0
+
+Whitecube Settings (`cube-settings` and `cube-settings-helper`) gets a major UX, low-level configuration, and root-access
+upgrade: a grouped 3-section sidebar with keyword global search (`Ctrl+K` / `/`), a pinned Root unlock/lock session pill
+backed by a persistent audited JSON-RPC root helper (`explicit_bzero` password wipe, 10-minute idle auto-lock, automatic
+fallback when `sudoers` is absent, and a `visudo`-validated hardened `sudoers` installer), new **Kernel & Hardware**
+(`sysctl`, CPU governor/EPP/turbo/SMT, kernel modules, swap/ZRAM, and validated GRUB editing with rollback) and **Limits &
+Config** (`logind`, `journald`, PAM limits, `/etc/hosts`, and `/etc/whitecube/config`) pages, plus expanded Firewall,
+Services (with `journalctl` logs), Session Bus, Advanced (JSON profile import/export), and Users & Access pages.
+See [the release notes](docs/RELEASE-0.20.0.md).
 
 ## Improvements in 0.19.1
 
@@ -326,8 +337,8 @@ Download the Debian amd64 binary package and its checksum from
 Verify the downloaded artifact before installing:
 
 ```sh
-sha256sum --check whitecube-desktop_0.19.1_amd64.deb.sha256
-sudo apt install ./whitecube-desktop_0.19.1_amd64.deb
+sha256sum --check whitecube-desktop_0.20.0_amd64.deb.sha256
+sudo apt install ./whitecube-desktop_0.20.0_amd64.deb
 ```
 
 Log out and back in after upgrading to load the new native desktop programs.

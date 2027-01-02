@@ -14,7 +14,7 @@ from desktop_state import DesktopStore
 from recovery import RecoveryConsole
 from workspace_data import atomic_json
 
-WHITECUBE_VERSION = '0.19.1'
+WHITECUBE_VERSION = '0.20.0'
 
 
 def state_dir():

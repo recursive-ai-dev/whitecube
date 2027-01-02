@@ -52,6 +52,7 @@
 #define MAXHITS 768
 #define MAXHEADS 8
 #define MAXMODES 96
+#define FIELD_CAP 1024
 
 static double S = 1.0; // UI scale from accessibility.json
 
@@ -72,10 +73,11 @@ static void spawn_detached(const char *cmd);
 struct row { char *f[MAXF]; int n; };
 struct table {
 	char *data; struct row *rows; int n;
-	bool loading, loaded; char err[256]; double stamp;
+	bool loading, loaded, needs_root; char err[256]; double stamp;
 };
 enum { T_NET, T_SCAN, T_POWER, T_SOUND, T_SYS, T_DISKS, T_USERS, T_UPDATES, T_ZONES,
-	T_LAYOUTS, T_VARIANTS, T_SERVICES, T_FW, T_PRIVACY, T_BUS, T_COUNT };
+	T_LAYOUTS, T_VARIANTS, T_SERVICES, T_FW, T_PRIVACY, T_BUS,
+	T_ROOT, T_KERNEL, T_LOWLEVEL, T_SVCLOG, T_COUNT };
 static struct table tables[T_COUNT];
 
 static void table_set(struct table *t, const char *out) {
@@ -102,7 +104,7 @@ static void table_set(struct table *t, const char *out) {
 		}
 		for (int i = r->n; i < MAXF; i++) r->f[i] = "";
 	}
-	t->loaded = true; t->err[0] = 0; t->stamp = now_s();
+	t->loaded = true; t->needs_root = false; t->err[0] = 0; t->stamp = now_s();
 }
 // Field 2 of the first row whose fields 0 and 1 match.
 static const char *tv(int t, const char *type, const char *key) {
@@ -120,6 +122,9 @@ enum priv { P_USER, P_FREE, P_PASS, P_PRIVACY, P_PREFS, P_SUSPEND, P_LAUNCH };
 static char preferences_helper[PATH_MAX];
 // User-only helper, separate from the privileged system helper and sudo policy.
 static char privacy_helper[PATH_MAX];
+// Unprivileged reads can use a repo-local helper when running from build/, while
+// sudo always targets the pinned system HELPER path required by sudoers.
+static char user_helper[PATH_MAX] = HELPER;
 static void find_privacy_helper(void) {
 	char executable[PATH_MAX - 32];
 	ssize_t n = readlink("/proc/self/exe", executable, sizeof(executable) - 1);
@@ -140,39 +145,257 @@ static void find_privacy_helper(void) {
 	}
 	snprintf(privacy_helper, sizeof(privacy_helper), "%s/.local/bin/cube-privacy", home_dir());
 }
+static void find_user_helper(void) {
+	copy(user_helper, sizeof(user_helper), HELPER);
+	char exe[PATH_MAX];
+	ssize_t n = readlink("/proc/self/exe", exe, sizeof(exe) - 1);
+	if (n <= 0) return;
+	exe[n] = 0;
+	char *dir = g_path_get_dirname(exe);
+	const char *rel[] = {"../libexec/cube-settings-helper", "../../libexec/cube-settings-helper"};
+	for (size_t i = 0; i < sizeof(rel) / sizeof(rel[0]); i++) {
+		char cand[PATH_MAX];
+		snprintf(cand, sizeof(cand), "%s/%s", dir, rel[i]);
+		if (access(cand, R_OK) == 0) { copy(user_helper, sizeof(user_helper), cand); break; }
+	}
+	g_free(dir);
+}
+
 enum chain { C_NONE, C_CONNECT_ADDED };
+struct pending {
+	bool used; char label[96]; enum priv priv; enum chain chain;
+	char args[8][FIELD_CAP]; int nargs; char input[12288];
+};
+
 #define MAX_JOB_OUT (4 * 1024 * 1024)
 struct job {
 	bool used, reaped, timed_out; pid_t pid; int status; int out, err; int table; enum priv priv; enum chain chain;
 	double deadline;
 	char *obuf; size_t olen, ocap; char ebuf[2048]; size_t elen; char label[96];
+	struct pending retry;
 };
 static struct job jobs[MAXJOBS];
 static char g_password[256];
 static bool g_have_password;
 
-struct pending {
-	bool used; char label[96]; enum priv priv; enum chain chain;
-	char args[8][256]; int nargs; char input[12288];
-};
-
+enum toast_kind { TOAST_INFO, TOAST_OK, TOAST_ERR };
 static void toast(const char *fmt, ...);
+static void toast_ok(const char *fmt, ...);
+static void toast_err(const char *fmt, ...);
 static void request_redraw(void);
 static void refresh_page(bool force);
 static void cfg_load(void);
 static void job_start_pending(struct pending *p);
 
+// ------------------------------------------------ smart root session manager
+
+enum root_state {
+	ROOT_UNKNOWN,
+	ROOT_DIRECT,      // running as euid == 0
+	ROOT_NOPASSWD,    // passwordless root available via sudo -n
+	ROOT_UNLOCKING,   // authenticating persistent root helper session
+	ROOT_UNLOCKED,    // persistent authenticated root helper session active
+	ROOT_LOCKED,      // password needed for root actions
+	ROOT_UNAVAILABLE, // sudo or root helper missing / unsafe
+};
+#define ROOT_IDLE_LIMIT 600.0
+#define ROOT_QSIZE 16
+struct root_qitem { int table; struct pending p; };
+static struct {
+	enum root_state state;
+	pid_t pid;
+	int in_fd, out_fd, err_fd;
+	char *obuf; size_t olen, ocap;
+	char ebuf[2048]; size_t elen;
+	double last_used, deadline;
+	bool legacy_fallback, stale_helper, nopasswd_free, has_active;
+	int next_req_id, active_req_id, active_table;
+	struct pending active_req, after_unlock;
+	struct root_qitem q[ROOT_QSIZE];
+	int q_head, q_tail, q_count;
+	char sudoers_state[32];
+} rs = { .in_fd = -1, .out_fd = -1, .err_fd = -1, .active_table = -1 };
+
+static bool root_has_full_access(void) {
+	return rs.state == ROOT_DIRECT || rs.state == ROOT_NOPASSWD || rs.state == ROOT_UNLOCKED;
+}
+static bool root_session_busy_table(int table) {
+	if (rs.has_active && rs.active_table == table) return true;
+	for (int i = 0; i < rs.q_count; i++) {
+		int idx = (rs.q_head + i) % ROOT_QSIZE;
+		if (rs.q[idx].table == table) return true;
+	}
+	return false;
+}
+static bool root_session_has_action(void) {
+	if (rs.state == ROOT_UNLOCKING) return true;
+	if (rs.has_active && rs.active_table < 0) return true;
+	for (int i = 0; i < rs.q_count; i++) {
+		int idx = (rs.q_head + i) % ROOT_QSIZE;
+		if (rs.q[idx].table < 0) return true;
+	}
+	return false;
+}
+
 static bool job_running(int table) {
+	if (root_session_busy_table(table)) return true;
 	for (int i = 0; i < MAXJOBS; i++) if (jobs[i].used && jobs[i].table == table) return true;
 	return false;
 }
 static bool any_action_running(void) {
+	if (root_session_has_action()) return true;
 	for (int i = 0; i < MAXJOBS; i++) if (jobs[i].used && jobs[i].table < 0) return true;
 	return false;
 }
+static const char *active_action_label(void) {
+	if (rs.state == ROOT_UNLOCKING) return "Unlocking root";
+	if (rs.has_active && rs.active_table < 0 && rs.active_req.label[0]) return rs.active_req.label;
+	for (int i = 0; i < MAXJOBS; i++)
+		if (jobs[i].used && jobs[i].table < 0 && jobs[i].label[0]) return jobs[i].label;
+	return NULL;
+}
+
+static bool json_append(char *dst, size_t cap, size_t *used, const char *s) {
+	size_t n = strlen(s);
+	if (*used + n >= cap) return false;
+	memcpy(dst + *used, s, n);
+	*used += n;
+	dst[*used] = 0;
+	return true;
+}
+static bool json_append_str(char *dst, size_t cap, size_t *used, const char *s) {
+	if (!json_append(dst, cap, used, "\"")) return false;
+	for (const unsigned char *p = (const unsigned char *)(s ? s : ""); *p; p++) {
+		char esc[8];
+		if (*p == '"') copy(esc, sizeof(esc), "\\\"");
+		else if (*p == '\\') copy(esc, sizeof(esc), "\\\\");
+		else if (*p == '\n') copy(esc, sizeof(esc), "\\n");
+		else if (*p == '\r') copy(esc, sizeof(esc), "\\r");
+		else if (*p == '\t') copy(esc, sizeof(esc), "\\t");
+		else if (*p < 0x20) snprintf(esc, sizeof(esc), "\\u%04x", *p);
+		else { esc[0] = (char)*p; esc[1] = 0; }
+		if (!json_append(dst, cap, used, esc)) return false;
+	}
+	return json_append(dst, cap, used, "\"");
+}
+static const char *json_find_key(const char *json, const char *key) {
+	char needle[64];
+	snprintf(needle, sizeof(needle), "\"%s\"", key);
+	size_t klen = strlen(needle);
+	for (const char *p = json; *p; p++) {
+		if (*p == '"') {
+			if (!strncmp(p, needle, klen)) {
+				const char *q = p + klen;
+				while (*q == ' ' || *q == '\t') q++;
+				if (*q == ':') {
+					q++;
+					while (*q == ' ' || *q == '\t') q++;
+					return q;
+				}
+			}
+			p++;
+			while (*p && *p != '"') { if (*p == '\\' && p[1]) p++; p++; }
+			if (!*p) break;
+		}
+	}
+	return NULL;
+}
+static bool json_get_bool(const char *json, const char *key, bool *out) {
+	const char *v = json_find_key(json, key);
+	if (!v) return false;
+	if (!strncmp(v, "true", 4)) { *out = true; return true; }
+	if (!strncmp(v, "false", 5)) { *out = false; return true; }
+	return false;
+}
+static bool json_get_int(const char *json, const char *key, int *out) {
+	const char *v = json_find_key(json, key);
+	if (!v || (*v != '-' && !isdigit((unsigned char)*v))) return false;
+	*out = atoi(v);
+	return true;
+}
+static char *json_get_string_alloc(const char *json, const char *key) {
+	const char *v = json_find_key(json, key);
+	if (!v || *v != '"') return strdup("");
+	v++;
+	size_t cap = 256, len = 0;
+	char *out = malloc(cap);
+	if (!out) return NULL;
+	while (*v && *v != '"') {
+		unsigned char ch = (unsigned char)*v++;
+		char tmp[8]; size_t tlen = 0;
+		if (ch == '\\' && *v) {
+			char e = *v++;
+			if (e == 'n') { tmp[0] = '\n'; tlen = 1; }
+			else if (e == 'r') { tmp[0] = '\r'; tlen = 1; }
+			else if (e == 't') { tmp[0] = '\t'; tlen = 1; }
+			else if (e == '"' || e == '\\' || e == '/') { tmp[0] = e; tlen = 1; }
+			else if (e == 'u' && isxdigit((unsigned char)v[0]) && isxdigit((unsigned char)v[1]) &&
+			         isxdigit((unsigned char)v[2]) && isxdigit((unsigned char)v[3])) {
+				char hx[5] = {v[0], v[1], v[2], v[3], 0};
+				unsigned cp = (unsigned)strtoul(hx, NULL, 16);
+				v += 4;
+				if (cp < 0x80) { tmp[0] = (char)cp; tlen = 1; }
+				else if (cp < 0x800) { tmp[0] = (char)(0xC0 | (cp >> 6)); tmp[1] = (char)(0x80 | (cp & 0x3F)); tlen = 2; }
+				else { tmp[0] = (char)(0xE0 | (cp >> 12)); tmp[1] = (char)(0x80 | ((cp >> 6) & 0x3F)); tmp[2] = (char)(0x80 | (cp & 0x3F)); tlen = 3; }
+			} else { tmp[0] = e; tlen = 1; }
+		} else { tmp[0] = (char)ch; tlen = 1; }
+		if (len + tlen + 1 > cap) {
+			if (cap > MAX_JOB_OUT) break;
+			size_t ncap = cap * 2;
+			char *nb = realloc(out, ncap);
+			if (!nb) break;
+			out = nb; cap = ncap;
+		}
+		memcpy(out + len, tmp, tlen);
+		len += tlen;
+	}
+	out[len] = 0;
+	return out;
+}
+
+static bool write_all_fd(int fd, const char *buf, size_t len) {
+	for (size_t off = 0; off < len; ) {
+		ssize_t w = write(fd, buf + off, len - off);
+		if (w > 0) off += (size_t)w;
+		else if (w < 0 && errno == EINTR) continue;
+		else return false;
+	}
+	return true;
+}
+
+static void root_session_enqueue(int table, const struct pending *p);
+static void open_password_modal(const struct pending *p, const char *err_msg);
+static void root_session_lock(const char *reason);
+
+static void root_sync_from_table(void) {
+	if (!tables[T_ROOT].loaded || tables[T_ROOT].err[0]) return;
+	rs.nopasswd_free = yes(tv(T_ROOT, "root", "nopasswd_free"));
+	rs.stale_helper = yes(tv(T_ROOT, "root", "helper_stale"));
+	const char *sv = tv(T_ROOT, "root", "sudoers_verified");
+	if (!*sv) sv = tv(T_ROOT, "root", "sudoers_state");
+	if (*sv) copy(rs.sudoers_state, sizeof(rs.sudoers_state), sv);
+	if (geteuid() == 0) { rs.state = ROOT_DIRECT; return; }
+	if (rs.state == ROOT_UNLOCKED || rs.state == ROOT_UNLOCKING) return;
+	if (!yes(tv(T_ROOT, "root", "sudo_ok")) || strcmp(tv(T_ROOT, "root", "helper_state"), "ok") != 0) {
+		rs.state = ROOT_UNAVAILABLE;
+	} else if (yes(tv(T_ROOT, "root", "nopasswd_root"))) {
+		rs.state = ROOT_NOPASSWD;
+	} else {
+		rs.state = ROOT_LOCKED;
+	}
+}
 
 static bool job_launch(int table, const char *label, enum priv priv, enum chain chain, const char *input,
-		       int nargs, char args[][256]) {
+		       int nargs, char args[][FIELD_CAP]) {
+	if ((priv == P_FREE || priv == P_PASS) && rs.state == ROOT_UNLOCKED) {
+		struct pending p = {0};
+		p.used = true; p.priv = priv; p.chain = chain; p.nargs = nargs;
+		copy(p.label, sizeof(p.label), label);
+		for (int i = 0; i < nargs && i < 8; i++) copy(p.args[i], FIELD_CAP, args[i]);
+		if (input) copy(p.input, sizeof(p.input), input);
+		root_session_enqueue(table, &p);
+		return true;
+	}
 	int slot = -1;
 	for (int i = 0; i < MAXJOBS; i++) if (!jobs[i].used) { slot = i; break; }
 	if (slot < 0) return false;
@@ -181,11 +404,30 @@ static bool job_launch(int table, const char *label, enum priv priv, enum chain 
 		for (int i = 0; i < 2; i++) { if (in[i] >= 0) close(in[i]); if (out[i] >= 0) close(out[i]); if (err[i] >= 0) close(err[i]); }
 		return false;
 	}
-	const char *argv[16]; int a = 0;
-	if (priv == P_FREE) { argv[a++] = SUDO; argv[a++] = "-n"; argv[a++] = "--"; }
-	if (priv == P_PASS) { argv[a++] = SUDO; argv[a++] = "-S"; argv[a++] = "-p"; argv[a++] = ""; argv[a++] = "--"; }
-	argv[a++] = priv == P_SUSPEND ? SUSPEND_COMMAND : priv == P_PREFS ? preferences_helper : priv == P_PRIVACY ? privacy_helper : HELPER;
-	for (int i = 0; i < nargs && a < 15; i++) argv[a++] = args[i];
+	const char *argv[18]; int a = 0;
+	bool feed_pass = false;
+	if (priv == P_FREE) {
+		if (rs.state != ROOT_DIRECT) { argv[a++] = SUDO; argv[a++] = "-n"; argv[a++] = "--"; }
+	} else if (priv == P_PASS) {
+		if (rs.state == ROOT_DIRECT) {
+			/* direct root */
+		} else if (rs.state == ROOT_NOPASSWD && !g_have_password) {
+			argv[a++] = SUDO; argv[a++] = "-n"; argv[a++] = "--";
+		} else {
+			/* -k forces sudo to always read the password line from stdin so it never leaks to helper stdin */
+			argv[a++] = SUDO; argv[a++] = "-k"; argv[a++] = "-S"; argv[a++] = "-p"; argv[a++] = ""; argv[a++] = "--";
+			feed_pass = true;
+		}
+	}
+	if (priv == P_USER && access(user_helper, X_OK) != 0 && access(user_helper, R_OK) == 0) {
+		argv[a++] = "/usr/bin/python3"; argv[a++] = "-I"; argv[a++] = user_helper;
+	} else {
+		argv[a++] = priv == P_SUSPEND ? SUSPEND_COMMAND
+			: priv == P_PREFS ? preferences_helper
+			: priv == P_PRIVACY ? privacy_helper
+			: priv == P_USER ? user_helper : HELPER;
+	}
+	for (int i = 0; i < nargs && a < 17; i++) argv[a++] = args[i];
 	argv[a] = NULL;
 	pid_t pid = fork();
 	if (pid < 0) {
@@ -204,7 +446,7 @@ static bool job_launch(int table, const char *label, enum priv priv, enum chain 
 	}
 	close(in[0]); close(out[1]); close(err[1]);
 	char feed[12800]; size_t len = 0;
-	if (priv == P_PASS) {
+	if (feed_pass) {
 		int k = snprintf(feed, sizeof(feed), "%s\n", g_password);
 		if (k > 0) len = (size_t)k < sizeof(feed) ? (size_t)k : sizeof(feed) - 1;
 	}
@@ -215,14 +457,9 @@ static bool job_launch(int table, const char *label, enum priv priv, enum chain 
 			len += add;
 		}
 	}
-	for (size_t off = 0; off < len; ) {
-		ssize_t w = write(in[1], feed + off, len - off);
-		if (w > 0) off += (size_t)w;
-		else if (w < 0 && errno == EINTR) continue;
-		else break;
-	}
+	if (len > 0) write_all_fd(in[1], feed, len);
 	explicit_bzero(feed, sizeof(feed));
-	if (priv == P_PASS) { explicit_bzero(g_password, sizeof(g_password)); g_have_password = false; }
+	if (feed_pass) { explicit_bzero(g_password, sizeof(g_password)); g_have_password = false; }
 	close(in[1]);
 	fcntl(out[0], F_SETFL, O_NONBLOCK); fcntl(err[0], F_SETFL, O_NONBLOCK);
 	struct job *j = &jobs[slot];
@@ -230,6 +467,12 @@ static bool job_launch(int table, const char *label, enum priv priv, enum chain 
 	j->used = true; j->pid = pid; j->out = out[0]; j->err = err[0]; j->table = table; j->priv = priv; j->chain = chain;
 	j->deadline = now_s() + (table >= 0 ? 35 : 65);
 	copy(j->label, sizeof(j->label), label);
+	if (table < 0 && priv == P_FREE) {
+		j->retry.used = true; j->retry.priv = P_PASS; j->retry.chain = chain; j->retry.nargs = nargs;
+		copy(j->retry.label, sizeof(j->retry.label), label);
+		for (int i = 0; i < nargs && i < 8; i++) copy(j->retry.args[i], FIELD_CAP, args[i]);
+		if (input) copy(j->retry.input, sizeof(j->retry.input), input);
+	}
 	if (table >= 0) tables[table].loading = true;
 	request_redraw();
 	return true;
@@ -238,48 +481,82 @@ static bool job_launch(int table, const char *label, enum priv priv, enum chain 
 // Load a helper read into a table (no-op while one is already running).
 static void load(int table, enum priv priv, int nargs, ...) {
 	if (job_running(table)) return;
-	char args[8][256] = {{0}};
+	char args[8][FIELD_CAP] = {{0}};
 	va_list ap; va_start(ap, nargs);
-	for (int i = 0; i < nargs && i < 8; i++) copy(args[i], 256, va_arg(ap, const char *));
+	for (int i = 0; i < nargs && i < 8; i++) copy(args[i], FIELD_CAP, va_arg(ap, const char *));
 	va_end(ap);
 	job_launch(table, "", priv, C_NONE, NULL, nargs, args);
 }
 
-// Modal dialogs: password prompt, confirmation, and two-field input.
-enum modal_kind { M_NONE, M_PASSWORD, M_CONFIRM, M_ADD_WIFI };
-struct field { char buf[256]; };
+// Modal dialogs: password prompt, confirmation, Wi-Fi, profile import/export.
+enum modal_kind { M_NONE, M_PASSWORD, M_CONFIRM, M_ADD_WIFI, M_PROFILE_EXPORT, M_PROFILE_IMPORT };
+struct field { char buf[FIELD_CAP]; int cursor; bool cursor_init; bool select_all; int scroll_px; uint32_t tracked_hash; };
 static struct {
-	enum modal_kind kind; char title[128], text[256], ok_label[32];
-	struct pending pending; struct field a, b; bool danger;
+	enum modal_kind kind; char title[128], text[256], ok_label[32], err[256];
+	struct pending pending; struct field a, b; bool danger, need_focus;
 } modal;
 
+static uint32_t field_hash(const char *s) {
+	uint32_t h = 2166136261u;
+	for (const unsigned char *p = (const unsigned char *)s; *p; p++) h = (h ^ *p) * 16777619u;
+	return h;
+}
+static void field_set(struct field *f, const char *s) {
+	copy(f->buf, sizeof(f->buf), s);
+	f->cursor = (int)strlen(f->buf);
+	f->cursor_init = true;
+	f->select_all = false;
+	f->scroll_px = 0;
+	f->tracked_hash = field_hash(f->buf);
+}
+
+static void open_password_modal(const struct pending *p, const char *err_msg) {
+	modal.kind = M_PASSWORD;
+	if (p) modal.pending = *p;
+	else memset(&modal.pending, 0, sizeof(modal.pending));
+	field_set(&modal.a, "");
+	copy(modal.err, sizeof(modal.err), err_msg ? err_msg : "");
+	copy(modal.title, sizeof(modal.title), "Administrator authentication");
+	if (p && p->used && p->label[0])
+		snprintf(modal.text, sizeof(modal.text), "%s requires root privileges. Enter your password to unlock administrator access.", p->label);
+	else
+		copy(modal.text, sizeof(modal.text), "Enter your sudo password to unlock administrator access for this settings session (auto-locks after 10 min idle).");
+	copy(modal.ok_label, sizeof(modal.ok_label), "Unlock");
+	modal.danger = false;
+	modal.need_focus = true;
+	request_redraw();
+}
+
 static void run_pending(struct pending *p) {
-	if (p->priv == P_PASS && !g_have_password) {
-		modal.kind = M_PASSWORD; modal.pending = *p; modal.a.buf[0] = 0;
-		copy(modal.title, sizeof(modal.title), "Password required");
-		snprintf(modal.text, sizeof(modal.text), "%s needs administrator rights. Enter your password.", p->label);
-		copy(modal.ok_label, sizeof(modal.ok_label), "Continue");
-		request_redraw();
-		return;
+	if (p->priv == P_PASS) {
+		if (rs.state == ROOT_DIRECT || rs.state == ROOT_NOPASSWD || rs.state == ROOT_UNLOCKED) {
+			job_start_pending(p);
+			return;
+		}
+		if (!g_have_password) {
+			open_password_modal(p, NULL);
+			return;
+		}
 	}
 	job_start_pending(p);
 }
 static void job_start_pending(struct pending *p) {
 	if (!job_launch(-1, p->label, p->priv, p->chain, p->input[0] ? p->input : NULL, p->nargs, p->args))
-		toast("Too many tasks running; try again");
+		toast_err("Too many tasks running; try again");
 	explicit_bzero(p->input, sizeof(p->input));
 }
 static void action(const char *label, enum priv priv, int nargs, ...) {
 	struct pending p = {0};
 	p.used = true; p.priv = priv; copy(p.label, sizeof(p.label), label);
 	va_list ap; va_start(ap, nargs);
-	for (int i = 0; i < nargs && i < 8; i++) copy(p.args[i], 256, va_arg(ap, const char *));
+	for (int i = 0; i < nargs && i < 8; i++) copy(p.args[i], FIELD_CAP, va_arg(ap, const char *));
 	va_end(ap);
 	p.nargs = nargs;
 	run_pending(&p);
 }
 static void confirm(const char *title, const char *text, const char *ok, bool danger, struct pending *p) {
 	modal.kind = M_CONFIRM; modal.pending = *p; modal.danger = danger;
+	modal.err[0] = 0; modal.need_focus = true;
 	copy(modal.title, sizeof(modal.title), title); copy(modal.text, sizeof(modal.text), text);
 	copy(modal.ok_label, sizeof(modal.ok_label), ok);
 	request_redraw();
@@ -288,7 +565,7 @@ static struct pending make_pending(const char *label, enum priv priv, int nargs,
 	struct pending p = {0};
 	p.used = true; p.priv = priv; copy(p.label, sizeof(p.label), label);
 	va_list ap; va_start(ap, nargs);
-	for (int i = 0; i < nargs && i < 8; i++) copy(p.args[i], 256, va_arg(ap, const char *));
+	for (int i = 0; i < nargs && i < 8; i++) copy(p.args[i], FIELD_CAP, va_arg(ap, const char *));
 	va_end(ap);
 	p.nargs = nargs;
 	return p;
@@ -305,7 +582,348 @@ static const char *last_line(const char *s, char *buf, size_t cap) {
 }
 static bool sudo_auth_failed(const char *err) {
 	return strstr(err, "incorrect password") || strstr(err, "Sorry, try again") ||
-	       strstr(err, "no password was provided") || strstr(err, "a password is required");
+	       strstr(err, "no password was provided") || strstr(err, "a password is required") ||
+	       strstr(err, "is not in the sudoers") || strstr(err, "may not run sudo");
+}
+static bool helper_is_stale_err(const char *err) {
+	return err && strstr(err, "usage: cube-settings-helper") != NULL;
+}
+
+static void complete_result(int table, enum priv priv, enum chain chain, const char *label,
+			    bool ok, const char *out_text, const char *err_text, const struct pending *retry) {
+	char line[256];
+	if (table >= 0) {
+		struct table *t = &tables[table];
+		t->loading = false;
+		if (ok) {
+			table_set(t, out_text ? out_text : "");
+			if (table == T_ROOT) root_sync_from_table();
+		} else {
+			t->loaded = true; t->stamp = now_s();
+			if ((priv == P_FREE || priv == P_PASS) && sudo_auth_failed(err_text)) {
+				t->needs_root = true;
+				copy(t->err, sizeof(t->err), "Administrator access is required to view this section.");
+			} else if (helper_is_stale_err(err_text)) {
+				rs.stale_helper = true;
+				copy(t->err, sizeof(t->err), "Installed /usr/libexec/whitecube/cube-settings-helper is older than this settings binary.");
+			} else {
+				t->needs_root = false;
+				copy(t->err, sizeof(t->err), last_line(err_text, line, sizeof(line)));
+			}
+		}
+	} else if (ok) {
+		if (chain == C_CONNECT_ADDED && out_text) {
+			char id[32] = "";
+			const char *p = strstr(out_text, "ok\tnet-add\t");
+			if (p && sscanf(p + 11, "%16[0-9a-f]", id) == 1) {
+				struct pending c = make_pending("Connect", P_FREE, 2, "net-connect", id);
+				job_start_pending(&c);
+			}
+		}
+		cfg_load();
+		toast_ok(priv == P_PREFS ? "%s: saved and verified" : "%s: done", label);
+		refresh_page(true);
+	} else {
+		if (priv == P_FREE && retry && retry->used && sudo_auth_failed(err_text)) {
+			open_password_modal(retry, "Password required to perform this action.");
+			return;
+		}
+		if (priv == P_PASS && sudo_auth_failed(err_text)) {
+			explicit_bzero(g_password, sizeof(g_password)); g_have_password = false;
+			toast_err("Wrong password; %s was not changed", label);
+		} else if (helper_is_stale_err(err_text)) {
+			rs.stale_helper = true;
+			toast_err("%s failed: installed root helper is outdated; install the updated cube-settings-helper", label);
+		} else {
+			toast_err("%s failed: %s", label, last_line(err_text, line, sizeof(line))[0] ? line : "unknown error");
+		}
+		refresh_page(true);
+	}
+	request_redraw();
+}
+
+static void root_session_send_next(void) {
+	if (rs.state != ROOT_UNLOCKED || rs.has_active || rs.q_count == 0 || rs.in_fd < 0) return;
+	struct root_qitem item = rs.q[rs.q_head];
+	rs.q_head = (rs.q_head + 1) % ROOT_QSIZE;
+	rs.q_count--;
+	rs.has_active = true;
+	rs.active_table = item.table;
+	rs.active_req = item.p;
+	rs.active_req_id = ++rs.next_req_id;
+	rs.deadline = now_s() + (item.table >= 0 ? 35 : 65);
+	rs.last_used = now_s();
+	char msg[16384]; size_t used = 0;
+	bool built = json_append(msg, sizeof(msg), &used, "{\"id\":");
+	char idbuf[32]; snprintf(idbuf, sizeof(idbuf), "%d", rs.active_req_id);
+	built &= json_append(msg, sizeof(msg), &used, idbuf);
+	built &= json_append(msg, sizeof(msg), &used, ",\"cmd\":");
+	built &= json_append_str(msg, sizeof(msg), &used, item.p.nargs > 0 ? item.p.args[0] : "");
+	built &= json_append(msg, sizeof(msg), &used, ",\"args\":[");
+	for (int i = 1; i < item.p.nargs; i++) {
+		if (i > 1) built &= json_append(msg, sizeof(msg), &used, ",");
+		built &= json_append_str(msg, sizeof(msg), &used, item.p.args[i]);
+	}
+	built &= json_append(msg, sizeof(msg), &used, "]");
+	if (item.p.input[0]) {
+		built &= json_append(msg, sizeof(msg), &used, ",\"stdin\":");
+		built &= json_append_str(msg, sizeof(msg), &used, item.p.input);
+	}
+	built &= json_append(msg, sizeof(msg), &used, "}\n");
+	explicit_bzero(item.p.input, sizeof(item.p.input));
+	explicit_bzero(rs.active_req.input, sizeof(rs.active_req.input));
+	if (!built || !write_all_fd(rs.in_fd, msg, used)) {
+		explicit_bzero(msg, sizeof(msg));
+		root_session_lock("Administrator session closed unexpectedly; unlock again");
+		return;
+	}
+	explicit_bzero(msg, sizeof(msg));
+	request_redraw();
+}
+
+static void root_session_enqueue(int table, const struct pending *p) {
+	if (rs.q_count >= ROOT_QSIZE) {
+		if (table >= 0) tables[table].loading = false;
+		else toast_err("Too many administrator tasks queued; try again");
+		return;
+	}
+	rs.q[rs.q_tail] = (struct root_qitem){ .table = table, .p = *p };
+	rs.q_tail = (rs.q_tail + 1) % ROOT_QSIZE;
+	rs.q_count++;
+	if (table >= 0) tables[table].loading = true;
+	root_session_send_next();
+}
+
+static void root_session_reset_fds(bool kill_child) {
+	if (rs.in_fd >= 0) {
+		if (rs.state == ROOT_UNLOCKED) {
+			const char *bye = "{\"id\":0,\"cmd\":\"quit\",\"args\":[]}\n";
+			(void)write_all_fd(rs.in_fd, bye, strlen(bye));
+		}
+		close(rs.in_fd); rs.in_fd = -1;
+	}
+	if (rs.out_fd >= 0) { close(rs.out_fd); rs.out_fd = -1; }
+	if (rs.err_fd >= 0) { close(rs.err_fd); rs.err_fd = -1; }
+	if (rs.pid > 0) {
+		if (kill_child) kill(rs.pid, SIGTERM);
+		waitpid(rs.pid, NULL, WNOHANG);
+		rs.pid = 0;
+	}
+	free(rs.obuf); rs.obuf = NULL; rs.olen = rs.ocap = 0;
+	rs.elen = 0; rs.ebuf[0] = 0;
+}
+
+static void root_session_lock(const char *reason) {
+	if (rs.has_active && rs.active_table >= 0) tables[rs.active_table].loading = false;
+	for (int i = 0; i < rs.q_count; i++) {
+		int idx = (rs.q_head + i) % ROOT_QSIZE;
+		if (rs.q[idx].table >= 0) tables[rs.q[idx].table].loading = false;
+	}
+	rs.has_active = false; rs.active_table = -1; rs.q_head = rs.q_tail = rs.q_count = 0;
+	explicit_bzero(&rs.active_req, sizeof(rs.active_req));
+	explicit_bzero(&rs.after_unlock, sizeof(rs.after_unlock));
+	root_session_reset_fds(true);
+	if (geteuid() == 0) rs.state = ROOT_DIRECT;
+	else rs.state = ROOT_LOCKED;
+	if (reason && *reason) toast("%s", reason);
+	request_redraw();
+}
+
+static void root_session_unlock(const char *password, const struct pending *after) {
+	if (rs.state == ROOT_UNLOCKING) return;
+	if (rs.legacy_fallback) {
+		if (after && after->used) {
+			copy(g_password, sizeof(g_password), password);
+			g_have_password = true;
+			struct pending p = *after;
+			modal.kind = M_NONE;
+			job_start_pending(&p);
+		} else {
+			modal.kind = M_NONE;
+			toast_err("Installed root helper predates session unlock; enter password per action");
+		}
+		return;
+	}
+	root_session_reset_fds(true);
+	int in[2] = {-1, -1}, out[2] = {-1, -1}, err[2] = {-1, -1};
+	if (pipe2(in, O_CLOEXEC) || pipe2(out, O_CLOEXEC) || pipe2(err, O_CLOEXEC)) {
+		for (int i = 0; i < 2; i++) { if (in[i] >= 0) close(in[i]); if (out[i] >= 0) close(out[i]); if (err[i] >= 0) close(err[i]); }
+		copy(modal.err, sizeof(modal.err), "Failed to create pipes for authentication.");
+		return;
+	}
+	const char *argv[] = { SUDO, "-k", "-S", "-p", "", "--", HELPER, "session", NULL };
+	pid_t pid = fork();
+	if (pid < 0) {
+		for (int i = 0; i < 2; i++) { close(in[i]); close(out[i]); close(err[i]); }
+		copy(modal.err, sizeof(modal.err), "Failed to start sudo.");
+		return;
+	}
+	if (pid == 0) {
+		setsid();
+		sigset_t empty; sigemptyset(&empty); sigprocmask(SIG_SETMASK, &empty, NULL);
+		dup2(in[0], 0); dup2(out[1], 1); dup2(err[1], 2);
+		signal(SIGCHLD, SIG_DFL); signal(SIGPIPE, SIG_DFL);
+		execv(argv[0], (char *const *)argv);
+		fprintf(stderr, "cannot run %s: %s\n", argv[0], strerror(errno));
+		_exit(127);
+	}
+	close(in[0]); close(out[1]); close(err[1]);
+	char pwline[264];
+	int k = snprintf(pwline, sizeof(pwline), "%s\n", password ? password : "");
+	if (k > 0) write_all_fd(in[1], pwline, (size_t)k < sizeof(pwline) ? (size_t)k : sizeof(pwline) - 1);
+	explicit_bzero(pwline, sizeof(pwline));
+	fcntl(out[0], F_SETFL, O_NONBLOCK);
+	fcntl(err[0], F_SETFL, O_NONBLOCK);
+	rs.pid = pid;
+	rs.in_fd = in[1];
+	rs.out_fd = out[0];
+	rs.err_fd = err[0];
+	rs.state = ROOT_UNLOCKING;
+	rs.deadline = now_s() + 20;
+	rs.last_used = now_s();
+	if (after && after->used) rs.after_unlock = *after;
+	else memset(&rs.after_unlock, 0, sizeof(rs.after_unlock));
+	modal.err[0] = 0;
+	request_redraw();
+}
+
+static void root_session_handle_line(const char *line) {
+	if (rs.state == ROOT_UNLOCKING) {
+		bool ready = false;
+		if (json_get_bool(line, "ready", &ready) && ready) {
+			char *sstate = json_get_string_alloc(line, "sudoers");
+			if (sstate && *sstate) copy(rs.sudoers_state, sizeof(rs.sudoers_state), sstate);
+			free(sstate);
+			rs.state = ROOT_UNLOCKED;
+			rs.last_used = now_s();
+			rs.deadline = 0;
+			modal.kind = M_NONE; modal.err[0] = 0;
+			explicit_bzero(modal.a.buf, sizeof(modal.a.buf));
+			explicit_bzero(&modal.pending, sizeof(modal.pending));
+			if (rs.after_unlock.used) {
+				struct pending next = rs.after_unlock;
+				explicit_bzero(&rs.after_unlock, sizeof(rs.after_unlock));
+				root_session_enqueue(-1, &next);
+			}
+			for (int i = 0; i < T_COUNT; i++) if (tables[i].needs_root) { tables[i].needs_root = false; tables[i].loaded = false; }
+			toast_ok("Administrator access unlocked (auto-locks after 10 min idle)");
+			load(T_ROOT, P_USER, 1, "root-status");
+			refresh_page(true);
+			request_redraw();
+		}
+		return;
+	}
+	if (rs.state == ROOT_UNLOCKED && rs.has_active) {
+		int id = 0; bool ok = false;
+		json_get_int(line, "id", &id);
+		json_get_bool(line, "ok", &ok);
+		if (id != rs.active_req_id) return;
+		char *sout = json_get_string_alloc(line, "stdout");
+		char *serr = json_get_string_alloc(line, "stderr");
+		int tbl = rs.active_table;
+		struct pending done_req = rs.active_req;
+		rs.has_active = false;
+		rs.active_table = -1;
+		rs.deadline = 0;
+		rs.last_used = now_s();
+		complete_result(tbl, done_req.priv, done_req.chain, done_req.label, ok, sout ? sout : "", serr ? serr : "", NULL);
+		free(sout); free(serr);
+		root_session_send_next();
+	}
+}
+
+static void root_session_read(void) {
+	if (rs.state != ROOT_UNLOCKING && rs.state != ROOT_UNLOCKED) return;
+	char buf[4096];
+	bool closed = false;
+	for (;;) {
+		bool progress = false;
+		if (rs.out_fd >= 0) {
+			ssize_t n = read(rs.out_fd, buf, sizeof(buf));
+			if (n > 0) {
+				size_t room = rs.olen < MAX_JOB_OUT ? MAX_JOB_OUT - rs.olen : 0;
+				size_t take = (size_t)n < room ? (size_t)n : room;
+				if (take > 0) {
+					if (rs.olen + take + 1 > rs.ocap) {
+						size_t ncap = (rs.olen + take + 1) * 2;
+						if (ncap > MAX_JOB_OUT + 1) ncap = MAX_JOB_OUT + 1;
+						char *nb = realloc(rs.obuf, ncap);
+						if (nb) { rs.obuf = nb; rs.ocap = ncap; } else take = 0;
+					}
+					if (take > 0 && rs.obuf) {
+						memcpy(rs.obuf + rs.olen, buf, take);
+						rs.olen += take;
+						rs.obuf[rs.olen] = 0;
+					}
+				}
+				progress = true;
+			} else if (n == 0 || (errno != EAGAIN && errno != EINTR)) {
+				close(rs.out_fd); rs.out_fd = -1; closed = true;
+			}
+		}
+		if (rs.err_fd >= 0) {
+			ssize_t n = read(rs.err_fd, buf, sizeof(buf));
+			if (n > 0) {
+				size_t room = sizeof(rs.ebuf) - 1 - rs.elen;
+				if ((size_t)n > room) {
+					size_t drop = (size_t)n - room;
+					if (drop > rs.elen) drop = rs.elen;
+					memmove(rs.ebuf, rs.ebuf + drop, rs.elen - drop); rs.elen -= drop;
+					room = sizeof(rs.ebuf) - 1 - rs.elen;
+				}
+				size_t take = (size_t)n < room ? (size_t)n : room;
+				memcpy(rs.ebuf + rs.elen, buf + n - take, take);
+				rs.elen += take; rs.ebuf[rs.elen] = 0;
+				progress = true;
+			} else if (n == 0 || (errno != EAGAIN && errno != EINTR)) {
+				close(rs.err_fd); rs.err_fd = -1;
+			}
+		}
+		if (!progress) break;
+	}
+	/* Process complete JSON lines */
+	while (rs.obuf && rs.olen > 0) {
+		char *nl = memchr(rs.obuf, '\n', rs.olen);
+		if (!nl) break;
+		*nl = 0;
+		size_t consumed = (size_t)(nl - rs.obuf) + 1;
+		char *line = strdup(rs.obuf);
+		memmove(rs.obuf, nl + 1, rs.olen - consumed);
+		rs.olen -= consumed;
+		rs.obuf[rs.olen] = 0;
+		if (line) { root_session_handle_line(line); free(line); }
+	}
+	bool timed_out = rs.deadline > 0 && now_s() >= rs.deadline;
+	int status = 0;
+	bool exited = rs.pid > 0 && waitpid(rs.pid, &status, WNOHANG) == rs.pid;
+	if (exited) rs.pid = 0;
+	if (closed || exited || timed_out) {
+		if (rs.state == ROOT_UNLOCKING) {
+			char errcopy[2048]; copy(errcopy, sizeof(errcopy), rs.ebuf);
+			struct pending pending_after = rs.after_unlock;
+			root_session_reset_fds(true);
+			rs.state = ROOT_LOCKED;
+			if (helper_is_stale_err(errcopy)) {
+				rs.legacy_fallback = true;
+				rs.stale_helper = true;
+				open_password_modal(&pending_after, "Installed helper predates persistent unlock; enter password again to run this action.");
+			} else if (sudo_auth_failed(errcopy)) {
+				open_password_modal(&pending_after, "Incorrect password — please try again.");
+			} else {
+				char line[256];
+				open_password_modal(&pending_after, timed_out ? "Authentication timed out." :
+					last_line(errcopy, line, sizeof(line))[0] ? line : "Administrator authentication failed.");
+			}
+		} else if (rs.state == ROOT_UNLOCKED) {
+			if (rs.has_active) {
+				int tbl = rs.active_table;
+				struct pending act = rs.active_req;
+				rs.has_active = false; rs.active_table = -1;
+				complete_result(tbl, act.priv, act.chain, act.label, false, "", timed_out ? "timed out" : "administrator session closed", NULL);
+			}
+			root_session_lock(timed_out ? "Administrator command timed out; session locked" : "Administrator session ended");
+		}
+	}
 }
 
 static void job_finish(struct job *j, int status) {
@@ -315,41 +933,20 @@ static void job_finish(struct job *j, int status) {
 	bool ok = !j->timed_out && WIFEXITED(status) && WEXITSTATUS(status) == 0;
 	char line[256];
 	if (j->priv == P_LAUNCH) {
-		if (!ok || j->elen) toast("Cannot launch %s: %s", j->label, last_line(j->ebuf, line, sizeof(line))[0] ? line : "process creation failed");
+		if (!ok || j->elen) toast_err("Cannot launch %s: %s", j->label, last_line(j->ebuf, line, sizeof(line))[0] ? line : "process creation failed");
 		free(j->obuf); memset(j, 0, sizeof(*j)); request_redraw(); return;
 	}
-	if (j->table >= 0) {
-		struct table *t = &tables[j->table];
-		t->loading = false;
-		if (ok) table_set(t, j->obuf ? j->obuf : "");
-		else {
-			copy(t->err, sizeof(t->err), last_line(j->ebuf, line, sizeof(line)));
-			/* Stamp the failure too: otherwise STALE() stays true forever and the
-			 * maintenance tick re-launches a failing helper every 2 s indefinitely. */
-			t->loaded = true; t->stamp = now_s();
-		}
-	} else if (ok) {
-		if (j->chain == C_CONNECT_ADDED && j->obuf) {
-			char id[32] = "";
-			const char *p = strstr(j->obuf, "ok\tnet-add\t");
-			if (p && sscanf(p + 11, "%16[0-9a-f]", id) == 1) {
-				struct pending c = make_pending("Connect", P_FREE, 2, "net-connect", id);
-				job_start_pending(&c);
-			}
-		}
-		cfg_load();
-		toast(j->priv == P_PREFS ? "%s: saved and verified" : "%s: done", j->label);
-		refresh_page(true);
-	} else {
-		if (j->priv == P_PASS && sudo_auth_failed(j->ebuf)) {
-			explicit_bzero(g_password, sizeof(g_password)); g_have_password = false;
-			toast("Wrong password; %s was not changed", j->label);
-		} else toast("%s failed: %s", j->label, last_line(j->ebuf, line, sizeof(line))[0] ? line : "unknown error");
-		refresh_page(true);
-	}
-	free(j->obuf);
+	int tbl = j->table;
+	enum priv pv = j->priv;
+	enum chain ch = j->chain;
+	char lbl[96]; copy(lbl, sizeof(lbl), j->label);
+	struct pending retry = j->retry;
+	char *out_buf = j->obuf;
+	char err_buf[2048]; copy(err_buf, sizeof(err_buf), j->ebuf);
 	memset(j, 0, sizeof(*j));
-	request_redraw();
+	complete_result(tbl, pv, ch, lbl, ok, out_buf ? out_buf : "", err_buf, retry.used ? &retry : NULL);
+	explicit_bzero(&retry, sizeof(retry));
+	free(out_buf);
 }
 
 static void job_reap(struct job *j) {
@@ -801,36 +1398,85 @@ static struct buffer *get_buffer(void) {
 
 // ------------------------------------------------------------------ UI core
 
-enum page { PG_NETWORK, PG_DISPLAY, PG_APPEARANCE, PG_KEYBOARD, PG_SOUND, PG_POWER,
-	PG_PRIVACY, PG_FIREWALL, PG_SERVICES, PG_USERS, PG_UPDATES, PG_SYSTEM, PG_POINTER, PG_BUS, PG_ADVANCED, PG_COUNT };
-static const char *page_names[PG_COUNT] = { "Network", "Display", "Appearance", "Keyboard", "Sound",
-	"Power", "Privacy", "Firewall", "Services", "Users", "Updates", "System", "Mouse & touchpad", "Bus", "Advanced" };
-static const char *page_keys[PG_COUNT] = { "network", "display", "appearance", "keyboard", "sound",
-	"power", "privacy", "firewall", "services", "users", "updates", "system", "pointer", "bus", "advanced" };
+enum page {
+	PG_APPEARANCE, PG_DISPLAY, PG_KEYBOARD, PG_POINTER, PG_SOUND, PG_POWER,
+	PG_NETWORK, PG_FIREWALL, PG_PRIVACY, PG_USERS,
+	PG_SYSTEM, PG_KERNEL, PG_LOWLEVEL, PG_SERVICES, PG_BUS, PG_UPDATES, PG_ADVANCED,
+	PG_COUNT
+};
+static const char *page_names[PG_COUNT] = {
+	"Appearance", "Display", "Keyboard", "Mouse & touchpad", "Sound", "Power",
+	"Network", "Firewall", "Privacy", "Users & Access",
+	"System", "Kernel & Hardware", "Limits & Config", "Services", "Bus", "Updates", "Advanced"
+};
+static const char *page_keys[PG_COUNT] = {
+	"appearance", "display", "keyboard", "pointer", "sound", "power",
+	"network", "firewall", "privacy", "users",
+	"system", "kernel", "lowlevel", "services", "bus", "updates", "advanced"
+};
+static const char *page_keywords[PG_COUNT] = {
+	"theme colors colours palette dark light font scale accessibility clock wallpaper cosmos terminal launcher browser",
+	"monitor screen resolution refresh rate scale rotation transform position multi-monitor",
+	"layout variant xkb caps lock escape ctrl compose repeat rate delay console",
+	"mouse touchpad pointer speed acceleration natural scroll left handed tap click disable while typing libinput",
+	"audio volume mute alsa pipewire sound card mixer speaker",
+	"battery charger brightness backlight gpu nvidia hybrid suspend lock reboot restart poweroff",
+	"wifi wi-fi wireless network ssid scan connect dns gateway ipv4 adapter dongle",
+	"ufw firewall rules ports allow deny limit lockdown net-off net-on nftables killswitch",
+	"privacy titles hide layout clipboard lock timeout recent files thumbnails microphone firefox telemetry",
+	"users accounts groups sudo wheel root access password sudoers admin administrator unlock",
+	"computer hostname os kernel cpu processor memory ram uptime date time timezone chrony disks lsblk",
+	"kernel sysctl vm swappiness dirty tcp bbr congestion qdisc ip_forward dmesg kptr bpf inotify cpu governor turbo epp smt modules modprobe blacklist swap zram grub boot cmdline",
+	"systemd logind lid switch power key idle journald logs vacuum retention limits nofile nproc memlock core hosts etc whitecube config defaults",
+	"services systemd units daemon start stop restart enable disable unmask logs journalctl chrony ssh cups tlp",
+	"dbus session bus socket seccomp audit allowlist patterns",
+	"updates apt upgrade packages software refresh",
+	"advanced dconf gsettings overrides schema reset export import profile json",
+};
+static const char *sidebar_group_header(int p) {
+	if (p == PG_APPEARANCE) return "DESKTOP";
+	if (p == PG_NETWORK) return "NETWORK & SECURITY";
+	if (p == PG_SYSTEM) return "SYSTEM & LOW-LEVEL";
+	return NULL;
+}
+static double sidebar_w(void) { return 232 * S; }
 
 enum hit_kind { H_BUTTON, H_FIELD, H_SLIDER, H_SIDEBAR };
-struct hit { double x, y, w, h; int id; enum hit_kind kind; const char *tip; };
+struct hit { double x, y, w, h; int id; enum hit_kind kind; const char *tip; bool in_sidebar; struct field *field_ref; };
 static struct {
-	enum page page; int focus, idc, clicked, submit, active, released, key_step, hover_id;
-	bool pointer_inside;
-	double drag_x; struct field *edit; bool edit_password;
+	enum page page; int focus, idc, clicked, submit, active, released, key_step, hover_id, hover_widget;
+	bool pointer_inside, scroll_drag, sb_hover;
+	double drag_x, scroll_drag_off; struct field *edit; bool edit_password;
 	struct hit hits[MAXHITS]; int nhits, modal_first;
 	double scroll[PG_COUNT], content_h, view_top, view_h, sidebar_scroll;
-	int privacy_section;
-	char toast[256]; double toast_until;
+	int privacy_section, kernel_section, lowlevel_section;
+	struct field global_search; int global_search_id, root_pill_id;
+	char toast[256]; double toast_until; enum toast_kind toast_kind;
+	double toast_x, toast_y, toast_w, toast_h;
+	bool page_dirty;
 	cairo_t *cr; PangoLayout *layout; double frame_h; bool focus_visible;
 	double cx, cy, cw; // flow cursor for the page content
 	double row_x, row_h; bool in_row;
-} ui = { .focus = -1, .clicked = -1, .submit = -1, .active = -1, .released = -1, .hover_id = -1 };
+} ui = { .focus = -1, .clicked = -1, .submit = -1, .active = -1, .released = -1, .hover_id = -1, .hover_widget = -1 };
 
 static struct hit *hit_at(double x, double y);
+static void page_kernel(void);
+static void page_lowlevel(void);
 
-static void toast(const char *fmt, ...) {
-	va_list ap; va_start(ap, fmt);
+static void toast_v(enum toast_kind kind, double dur, const char *fmt, va_list ap) {
 	vsnprintf(ui.toast, sizeof(ui.toast), fmt, ap);
-	va_end(ap);
-	ui.toast_until = now_s() + 5;
+	ui.toast_kind = kind;
+	ui.toast_until = now_s() + dur;
 	request_redraw();
+}
+static void toast(const char *fmt, ...) {
+	va_list ap; va_start(ap, fmt); toast_v(TOAST_INFO, 4.5, fmt, ap); va_end(ap);
+}
+static void toast_ok(const char *fmt, ...) {
+	va_list ap; va_start(ap, fmt); toast_v(TOAST_OK, 4.5, fmt, ap); va_end(ap);
+}
+static void toast_err(const char *fmt, ...) {
+	va_list ap; va_start(ap, fmt); toast_v(TOAST_ERR, 7.5, fmt, ap); va_end(ap);
 }
 
 static void spawn_detached(const char *cmd) {
@@ -866,7 +1512,8 @@ static void spawn_detached(const char *cmd) {
 // Palette: whitecube's light theme, or high contrast.
 static double C_BG[3] = {.984, .984, .984}, C_INK[3] = {.05, .05, .05}, C_MUTED[3] = {.42, .42, .42},
 	C_LINE[3] = {.82, .82, .82}, C_SIDE[3] = {.955, .955, .955}, C_GOOD[3] = {.10, .45, .22},
-	C_BAD[3] = {.70, .12, .10}, C_WARN[3] = {.62, .42, .02}, C_WHITE3[3] = {1, 1, 1}, C_SURFACE[3] = {1, 1, 1};
+	C_BAD[3] = {.70, .12, .10}, C_WARN[3] = {.62, .42, .02}, C_WHITE3[3] = {1, 1, 1},
+	C_SURFACE[3] = {1, 1, 1}, C_HOVER[3] = {.91, .91, .91};
 static void color_from_hex(double out[3], const char *hex) {
 	unsigned v = (unsigned)strtoul(hex, NULL, 16);
 	for (int i = 0; i < 3; i++) out[i] = ((v >> (16 - 8 * i)) & 255) / 255.0;
@@ -883,7 +1530,8 @@ static void settings_palette(void) {
 	status_theme_finish(&t, acc.strong);
 	color_from_hex(C_BG, t.background); color_from_hex(C_SIDE, t.panel);
 	color_from_hex(C_INK, t.ink); color_from_hex(C_MUTED, t.muted);
-	color_from_hex(C_SURFACE, t.surface); color_from_hex(C_LINE, acc.strong ? t.ink : t.muted);
+	color_from_hex(C_SURFACE, t.surface); color_from_hex(C_HOVER, t.hover);
+	color_from_hex(C_LINE, acc.strong ? t.ink : t.muted);
 	// Foreground for controls filled with the theme's ink.
 	color_from_hex(C_WHITE3, t.background);
 	bool dark = status_theme_luminance(t.background) < .18;
@@ -967,16 +1615,20 @@ static void frame_rect(double x, double y, double w, double h, const double c[3]
 	cairo_rectangle(ui.cr, x + lw / 2, y + lw / 2, w - lw, h - lw); cairo_stroke(ui.cr);
 }
 
-static int add_hit_tip(double x, double y, double w, double h, enum hit_kind kind, const char *tip) {
+static int add_hit_ex(double x, double y, double w, double h, enum hit_kind kind, const char *tip, bool in_sidebar, struct field *fref) {
 	int id = ++ui.idc;
 	if (ui.nhits < MAXHITS)
-		ui.hits[ui.nhits++] = (struct hit){x, y, w, h, id, kind, tip};
+		ui.hits[ui.nhits++] = (struct hit){x, y, w, h, id, kind, tip, in_sidebar, fref};
 	return id;
+}
+static int add_hit_tip(double x, double y, double w, double h, enum hit_kind kind, const char *tip) {
+	return add_hit_ex(x, y, w, h, kind, tip, false, NULL);
 }
 static int add_hit(double x, double y, double w, double h, enum hit_kind kind) {
 	return add_hit_tip(x, y, w, h, kind, NULL);
 }
 static bool is_focused(int id) { return ui.focus == id; }
+static bool is_hovered(int id) { return !g.render_only && ui.pointer_inside && ui.hover_widget == id; }
 static void focus_ring(double x, double y, double w, double h, int id) {
 	if (!is_focused(id) || !ui.focus_visible) return;
 	set_rgb(C_INK); cairo_set_line_width(ui.cr, 2);
@@ -1027,16 +1679,56 @@ static void cube(double x, double y, double s, bool filled) {
 	if (filled) rect(x + 3.5, y + 3.5, s - 7, s - 7, C_INK);
 }
 
+static void badge(double x, double y, const char *label, const double *color) {
+	double px = 11 * S;
+	double tw = text_w(label, px, true);
+	double bw = tw + 14 * S, bh = 20 * S;
+	rect(x, y, bw, bh, C_SURFACE);
+	frame_rect(x, y, bw, bh, color ? color : C_LINE, 1.2);
+	text(x + 7 * S, y + (bh - px * 1.25) / 2, label, px, true, color ? color : C_MUTED, 0);
+}
+static void kv_badge(const char *k, const char *v, const double *vcolor) {
+	flow_newline();
+	double lw = 190 * S;
+	text(ui.cx, ui.cy + 2 * S, k, F(), false, C_MUTED, lw - 8);
+	badge(ui.cx + lw, ui.cy, v && *v ? v : "—", vcolor ? vcolor : C_INK);
+	ui.cy += 26 * S;
+}
+static void subtabs(const char *const labels[], int count, int *active, enum page pg) {
+	flow_newline();
+	for (int i = 0; i < count; i++) {
+		double tw = text_w(labels[i], F(), *active == i);
+		double w = fmin(ui.cw, tw + 24 * S), h = 32 * S, x, y;
+		place(w, h, &x, &y);
+		int id = add_hit(x, y, w, h, H_BUTTON);
+		bool sel = *active == i;
+		if (ui.frame_h <= 0 || (y + h + 4 >= 0 && y - 4 <= ui.frame_h)) {
+			rect(x, y, w, h, sel ? C_INK : is_hovered(id) ? C_HOVER : C_SURFACE);
+			frame_rect(x, y, w, h, sel ? C_INK : C_LINE, 1.5);
+			text(x + 12 * S, y + (h - F() * 1.25) / 2, labels[i], F(), sel, sel ? C_WHITE3 : C_INK, w - 24 * S);
+			focus_ring(x, y, w, h, id);
+		}
+		if (ui.clicked == id) {
+			ui.clicked = -1;
+			if (*active != i) { *active = i; ui.scroll[pg] = 0; ui.focus = -1; request_redraw(); }
+		}
+	}
+	flow_newline();
+	rect(ui.cx, ui.cy - 4 * S, ui.cw, 1, C_LINE);
+	ui.cy += 4 * S;
+}
+
 static bool button_ex_tip(const char *label, bool primary, bool danger, bool enabled, const char *tip) {
 	double tw = text_w(label, F(), primary);
 	double w = fmin(ui.cw, tw + 28 * S), h = RH(), x, y;
 	place(w, h, &x, &y);
 	int id = add_hit_tip(x, y, w, h, H_BUTTON, tip);
 	if (ui.frame_h <= 0 || (y + h + 4 >= 0 && y - 4 <= ui.frame_h)) {
+		bool hov = enabled && is_hovered(id);
 		const double *fg = !enabled ? C_LINE : danger ? C_BAD : C_INK;
 		if (primary && enabled) rect(x, y, w, h, danger ? C_BAD : C_INK);
-		else rect(x, y, w, h, C_SURFACE);
-		frame_rect(x, y, w, h, fg, 1.5);
+		else rect(x, y, w, h, hov ? C_HOVER : C_SURFACE);
+		frame_rect(x, y, w, h, fg, hov ? 2.0 : 1.5);
 		text(x + 14 * S, y + (h - F() * 1.25) / 2, label, F(), primary, primary && enabled ? C_WHITE3 : fg, w - 28 * S);
 		focus_ring(x, y, w, h, id);
 	}
@@ -1051,10 +1743,11 @@ static bool button(const char *label) { return button_ex(label, false, false, tr
 
 static bool toggle_ex(const char *label, bool on, bool enabled, const char *tip) {
 	double s = 18 * S, tw = text_w(label, F(), false);
-	double w = fmin(ui.cw, s + 10 * S + tw + 6 * S), h = RH(), x, y;
+	double w = fmin(ui.cw, s + 10 * S + tw + 12 * S), h = RH(), x, y;
 	place(w, h, &x, &y);
 	int id = add_hit_tip(x, y, w, h, H_BUTTON, tip);
 	if (ui.frame_h <= 0 || (y + h + 4 >= 0 && y - 4 <= ui.frame_h)) {
+		if (enabled && is_hovered(id)) rect(x - 4 * S, y + 2 * S, w + 4 * S, h - 4 * S, C_HOVER);
 		cube(x, y + (h - s) / 2, s, on);
 		text(x + s + 10 * S, y + (h - F() * 1.25) / 2, label, F(), false, enabled ? C_INK : C_MUTED, w - s - 16 * S);
 		focus_ring(x, y, w, h, id);
@@ -1110,11 +1803,14 @@ static int stepper_ex(const char *label, const char *value, const char *tip) {
 	int idr = add_hit_tip(x + b + vw - 3, y, b, h, H_BUTTON, tip);
 	if (ui.frame_h <= 0 || (y + h + 4 >= 0 && y - 4 <= ui.frame_h)) {
 		text(ui.cx, y + (h - F() * 1.25) / 2, label, F(), false, C_MUTED, lw - 8);
+		rect(x, y, b, h, is_hovered(idl) ? C_HOVER : C_SURFACE);
 		frame_rect(x, y, b, h, C_INK, 1.5);
 		text(x + b / 2 - 5 * S, y + (h - F() * 1.25) / 2, "◀", F(), false, C_INK, 0);
 		focus_ring(x, y, b, h, idl);
+		rect(x + b - 1.5, y, vw, h, C_SURFACE);
 		frame_rect(x + b - 1.5, y, vw, h, C_INK, 1.5);
 		text(x + b + (vw - tw) / 2, y + (h - F() * 1.25) / 2, value, F(), true, C_INK, 0);
+		rect(x + b + vw - 3, y, b, h, is_hovered(idr) ? C_HOVER : C_SURFACE);
 		frame_rect(x + b + vw - 3, y, b, h, C_INK, 1.5);
 		text(x + b + vw - 3 + b / 2 - 5 * S, y + (h - F() * 1.25) / 2, "▶", F(), false, C_INK, 0);
 		focus_ring(x + b + vw - 3, y, b, h, idr);
@@ -1127,28 +1823,91 @@ static int stepper_ex(const char *label, const char *value, const char *tip) {
 static int stepper(const char *label, const char *value) {
 	return stepper_ex(label, value, NULL);
 }
-// Single-line text field; returns true on Enter.
-static bool textfield(struct field *f, const char *placeholder, double w, bool password) {
-	double h = RH(), x, y;
-	place(w, h, &x, &y);
-	int id = add_hit(x, y, w, h, H_FIELD);
+
+static void field_sync(struct field *f) {
+	int len = (int)strlen(f->buf);
+	uint32_t h = field_hash(f->buf);
+	if (!f->cursor_init || h != f->tracked_hash || f->cursor > len) {
+		f->cursor = len;
+		f->cursor_init = true;
+		f->select_all = false;
+		f->tracked_hash = h;
+	}
+	if (f->cursor < 0) f->cursor = 0;
+}
+static int utf8_prev(const char *s, int pos) {
+	if (pos <= 0) return 0;
+	pos--;
+	while (pos > 0 && ((unsigned char)s[pos] & 0xC0) == 0x80) pos--;
+	return pos;
+}
+static int utf8_next(const char *s, int pos) {
+	int len = (int)strlen(s);
+	if (pos >= len) return len;
+	pos++;
+	while (pos < len && ((unsigned char)s[pos] & 0xC0) == 0x80) pos++;
+	return pos;
+}
+// Draw a single-line editable text field with cursor, select-all, and horizontal scrolling.
+static bool textfield_at(struct field *f, const char *placeholder, double x, double y, double w, double h,
+			 bool password, bool in_sidebar, const char *tip) {
+	field_sync(f);
+	int id = add_hit_ex(x, y, w, h, H_FIELD, tip, in_sidebar, f);
+	bool foc = is_focused(id);
 	if (ui.frame_h <= 0 || (y + h + 4 >= 0 && y - 4 <= ui.frame_h)) {
 		rect(x, y, w, h, C_SURFACE);
-		frame_rect(x, y, w, h, is_focused(id) ? C_INK : C_MUTED, is_focused(id) ? 2 : 1.2);
-		char shown[256];
-		if (password) { size_t n = strlen(f->buf); n = n > 64 ? 64 : n; for (size_t i = 0; i < n; i++) shown[i] = '*'; shown[n] = 0; }
-		else copy(shown, sizeof(shown), f->buf);
-		double ty = y + (h - F() * 1.25) / 2;
-		if (!shown[0] && !is_focused(id)) text(x + 10 * S, ty, placeholder, F(), false, C_MUTED, w - 20 * S);
-		else {
-			double tw; text_ex(x + 10 * S, ty, shown, F(), false, false, C_INK, w - 20 * S, false, &tw);
-			if (is_focused(id)) rect(x + 10 * S + fmin(tw, w - 22 * S) + 1, ty, 1.5, F() * 1.25, C_INK);
+		frame_rect(x, y, w, h, foc ? C_INK : is_hovered(id) ? C_INK : C_MUTED, foc ? 2 : 1.2);
+		char shown[FIELD_CAP];
+		int cursor_shown = f->cursor;
+		if (password) {
+			size_t n = strlen(f->buf); n = n > 64 ? 64 : n;
+			for (size_t i = 0; i < n; i++) shown[i] = '*';
+			shown[n] = 0;
+			if (cursor_shown > (int)n) cursor_shown = (int)n;
+		} else {
+			copy(shown, sizeof(shown), f->buf);
+		}
+		double px = in_sidebar ? 12.5 * S : F();
+		double pad = 9 * S, inner = w - 2 * pad;
+		double ty = y + (h - px * 1.25) / 2;
+		if (!shown[0] && !foc) {
+			text(x + pad, ty, placeholder, px, false, C_MUTED, inner);
+		} else {
+			double caret_x = 0, full_w = 0;
+			int draw_scroll = 0;
+			if (foc) {
+				char prefix[FIELD_CAP];
+				int cp = cursor_shown < (int)sizeof(prefix) - 1 ? cursor_shown : (int)sizeof(prefix) - 1;
+				memcpy(prefix, shown, (size_t)cp); prefix[cp] = 0;
+				text_ex(0, 0, prefix, px, false, false, NULL, 0, false, &caret_x);
+				text_ex(0, 0, shown, px, false, false, NULL, 0, false, &full_w);
+				if (inner > 12) {
+					if (caret_x - f->scroll_px > inner - 4) f->scroll_px = (int)(caret_x - inner + 12);
+					if (caret_x - f->scroll_px < 0) f->scroll_px = (int)fmax(0, caret_x - 12);
+					if (full_w <= inner) f->scroll_px = 0;
+				}
+				draw_scroll = f->scroll_px;
+			}
+			cairo_save(ui.cr);
+			cairo_rectangle(ui.cr, x + pad - 1, y + 2, inner + 2, h - 4);
+			cairo_clip(ui.cr);
+			if (foc && f->select_all && shown[0]) {
+				rect(x + pad - draw_scroll, ty, fmin(full_w, inner + draw_scroll), px * 1.25, C_HOVER);
+			}
+			text_ex(x + pad - draw_scroll, ty, shown, px, false, false, C_INK, 0, false, NULL);
+			if (foc) rect(x + pad + caret_x - draw_scroll, ty, 1.8, px * 1.25, C_INK);
+			cairo_restore(ui.cr);
 		}
 	}
-	if (is_focused(id)) { ui.edit = f; ui.edit_password = password; }
+	if (foc) { ui.edit = f; ui.edit_password = password; }
 	bool submit = ui.submit == id;
 	if (submit) ui.submit = -1;
 	return submit;
+}
+static bool textfield(struct field *f, const char *placeholder, double w, bool password) {
+	double h = RH(), x, y;
+	place(w, h, &x, &y);
+	return textfield_at(f, placeholder, x, y, w, h, password, false, NULL);
 }
 // Selectable list row with optional right-hand detail; returns true when clicked.
 static bool list_row_ex(const char *title, const char *detail, bool selected, const double *detail_color, const char *tip) {
@@ -1157,7 +1916,10 @@ static bool list_row_ex(const char *title, const char *detail, bool selected, co
 	int id = add_hit_tip(x, y, w, h, H_BUTTON, tip);
 	if (ui.frame_h <= 0 || (y + h + 4 >= 0 && y - 4 <= ui.frame_h)) {
 		if (selected) rect(x, y, w, h, C_INK);
-		else rect(x, y + h - 1, w, 1, C_LINE);
+		else {
+			if (is_hovered(id)) rect(x, y, w, h - 1, C_HOVER);
+			rect(x, y + h - 1, w, 1, C_LINE);
+		}
 		cube(x + 6 * S, y + (h - 12 * S) / 2, 12 * S, selected);
 		if (selected) frame_rect(x + 6 * S, y + (h - 12 * S) / 2, 12 * S, 12 * S, C_WHITE3, 1.5);
 		double dw = detail && *detail ? fmin(text_w(detail, 13 * S, false), w * .45) : 0;
@@ -1175,8 +1937,29 @@ static bool list_row(const char *title, const char *detail, bool selected, const
 	return list_row_ex(title, detail, selected, detail_color, NULL);
 }
 static void row_end(void) { flow_newline(); }
+static void banner_root_needed(const char *detail) {
+	flow_newline();
+	double bx = ui.cx, by = ui.cy, bw = ui.cw;
+	double msg_h = text_ex(0, 0, detail, 13 * S, false, false, NULL, bw - 28 * S, true, NULL);
+	double bh = 14 * S + 20 * S + 6 * S + msg_h + 12 * S + RH() + 14 * S;
+	rect(bx, by, bw, bh, C_SURFACE);
+	frame_rect(bx, by, bw, bh, C_WARN, 1.5);
+	rect(bx, by, 4 * S, bh, C_WARN);
+	double save_cx = ui.cx, save_cw = ui.cw;
+	ui.cx = bx + 16 * S; ui.cw = bw - 28 * S; ui.cy = by + 14 * S; ui.in_row = false;
+	text(ui.cx, ui.cy, "Administrator access required", 15 * S, true, C_INK, ui.cw);
+	ui.cy += 22 * S;
+	ui.cy += text_ex(ui.cx, ui.cy, detail, 13 * S, false, false, C_MUTED, ui.cw, true, NULL) + 10 * S;
+	if (button_ex("Unlock root access…", true, false, rs.state != ROOT_UNAVAILABLE && rs.state != ROOT_UNLOCKING))
+		open_password_modal(NULL, NULL);
+	if (button("Check root status")) { ui.page = PG_USERS; ui.focus = -1; refresh_page(true); }
+	row_end();
+	ui.cx = save_cx; ui.cw = save_cw;
+	ui.cy = by + bh + 12 * S;
+}
 static void status_line(int t) {
 	if (tables[t].loading && !tables[t].loaded) para("Loading…", NULL);
+	else if (tables[t].needs_root) banner_root_needed(tables[t].err[0] ? tables[t].err : "Unlock administrator access to inspect and change these settings.");
 	else if (tables[t].err[0]) para(tables[t].err, C_BAD);
 }
 
@@ -1197,7 +1980,27 @@ static struct {
 	struct field host, tz_filter; bool host_init;
 	// users
 	char selected_user[64];
-} st = { .vol = -1, .bright = -1 };
+	// firewall & net-switch
+	int fw_action, fw_proto;
+	struct field fw_port, fw_source;
+	bool lockdown_persist, lockdown_loopback;
+	// services
+	struct field svc_filter;
+	char svc_log_unit[96];
+	// kernel & hardware
+	struct field sysctl_filter, sysctl_val, sysctl_custom_key, sysctl_custom_val;
+	char sysctl_selected[96], sysctl_loaded_val[128];
+	struct field mod_filter, mod_name;
+	struct field grub_timeout, grub_cmdline;
+	char *grub_raw;
+	// low-level: logind, journald, limits, hosts, sysconf
+	int logind_idx[6], journald_idx[5];
+	char *logind_raw, *journald_raw, *lim_raw;
+	struct field lim_nofile, lim_nproc, lim_memlock, lim_core;
+	struct field host_ip, host_names;
+	struct field sysconf_filter, sysconf_val;
+	char sysconf_selected[64], sysconf_loaded_val[256];
+} st = { .vol = -1, .bright = -1, .lockdown_loopback = true };
 
 static const char *COLOR_KEYS[5] = {"bg", "grid", "tabbar", "border", "unfocused"};
 static const char *COLOR_NAMES[5] = {"Desktop background", "Grid lines", "Tab bar", "Focused border", "Unfocused tabs"};
@@ -1211,17 +2014,26 @@ static const struct { const char *name; const char *c[5]; } THEMES[] = {
 static void refresh_page(bool force) {
 	double age_limit = force ? 0 : 3;
 	#define STALE(t) (force || !tables[t].loaded || now_s() - tables[t].stamp > age_limit)
+	enum priv read_priv = (root_has_full_access() && !rs.stale_helper) ? P_PASS : P_USER;
 	switch (ui.page) {
 	case PG_PRIVACY: if (STALE(T_PRIVACY)) load(T_PRIVACY, P_PRIVACY, 1, "status"); break;
 	case PG_NETWORK: if (STALE(T_NET)) load(T_NET, P_USER, 1, "net"); break;
 	case PG_SOUND: if (STALE(T_SOUND) && !st.vol_drag) load(T_SOUND, P_USER, 1, "sound"); break;
 	case PG_POWER: if (STALE(T_POWER) && !st.bright_drag) load(T_POWER, P_USER, 1, "power"); break;
 	case PG_FIREWALL: if (force || !tables[T_FW].loaded) load(T_FW, P_FREE, 1, "firewall"); break;
-	case PG_SERVICES: if (force || !tables[T_SERVICES].loaded) load(T_SERVICES, P_FREE, 1, "services"); break;
-	case PG_USERS: if (force || !tables[T_USERS].loaded) load(T_USERS, P_USER, 1, "users"); break;
+	case PG_SERVICES:
+		if (force || !tables[T_SERVICES].loaded) load(T_SERVICES, P_FREE, 1, "services");
+		if (force && st.svc_log_unit[0]) load(T_SVCLOG, P_PASS, 2, "service-log", st.svc_log_unit);
+		break;
+	case PG_USERS:
+		if (force || !tables[T_USERS].loaded) load(T_USERS, P_USER, 1, "users");
+		if (force || !tables[T_ROOT].loaded) load(T_ROOT, P_USER, 1, "root-status");
+		break;
 	case PG_UPDATES: if (force || !tables[T_UPDATES].loaded) load(T_UPDATES, P_USER, 1, "updates"); break;
 	case PG_KEYBOARD: if (!tables[T_LAYOUTS].loaded) load(T_LAYOUTS, P_USER, 1, "layouts"); break;
 	case PG_BUS: if (force || !tables[T_BUS].loaded) load(T_BUS, P_USER, 1, "bus"); break;
+	case PG_KERNEL: if (force || !tables[T_KERNEL].loaded) load(T_KERNEL, read_priv, 1, "kernel"); break;
+	case PG_LOWLEVEL: if (force || !tables[T_LOWLEVEL].loaded) load(T_LOWLEVEL, read_priv, 1, "lowlevel"); break;
 	case PG_SYSTEM:
 		if (STALE(T_SYS)) load(T_SYS, P_USER, 1, "system");
 		if (force || !tables[T_DISKS].loaded) load(T_DISKS, P_USER, 1, "disks");
@@ -1256,7 +2068,7 @@ static void page_network(void) {
 	if (*summary) para(summary, NULL);
 	if (button("Scan for networks")) { st.scanned = true; load(T_SCAN, P_FREE, 1, "net-scan"); }
 	if (button("Add network…")) {
-		modal.kind = M_ADD_WIFI; modal.a.buf[0] = modal.b.buf[0] = 0; ui.focus = -1;
+		modal.kind = M_ADD_WIFI; field_set(&modal.a, ""); field_set(&modal.b, ""); modal.err[0] = 0; modal.need_focus = true; ui.focus = -1;
 		copy(modal.title, sizeof(modal.title), "Add a Wi-Fi network");
 		copy(modal.text, sizeof(modal.text), "WPA2 personal. The passphrase is hashed and stored root-only in /etc/whitecube/network.");
 		copy(modal.ok_label, sizeof(modal.ok_label), "Save and connect");
@@ -1302,7 +2114,7 @@ static void page_network(void) {
 				if (id) action("Connect", P_FREE, 2, "net-connect", id);
 				else if (!strcmp(r->f[4], "open")) toast("Open networks are not supported by cube-net (WPA2 only)");
 				else {
-					modal.kind = M_ADD_WIFI; copy(modal.a.buf, sizeof(modal.a.buf), r->f[1]); modal.b.buf[0] = 0; ui.focus = -1;
+					modal.kind = M_ADD_WIFI; field_set(&modal.a, r->f[1]); field_set(&modal.b, ""); modal.err[0] = 0; modal.need_focus = true; ui.focus = -1;
 					copy(modal.title, sizeof(modal.title), "Connect to Wi-Fi");
 					copy(modal.text, sizeof(modal.text), "Enter the WPA2 passphrase. It is hashed and stored root-only.");
 					copy(modal.ok_label, sizeof(modal.ok_label), "Save and connect");
@@ -1360,6 +2172,7 @@ static void page_display(void) {
 	spacer(6);
 	bool edited = false;
 	for (int i = 0; i < om.n; i++) edited |= om.heads[i].edited;
+	if (edited) ui.page_dirty = true;
 	if (button_ex(om.pending_config ? "Applying…" : "Apply", true, false, edited && !om.pending_config)) outputs_apply();
 	if (button_ex("Revert", false, false, edited && !om.pending_config)) for (int i = 0; i < om.n; i++) head_reset_pending(&om.heads[i]);
 	row_end();
@@ -1579,6 +2392,7 @@ static void page_keyboard(void) {
 	spacer(4);
 	bool changed = strcmp(st.kb_layout, layout) || strcmp(st.kb_variant, variant) ||
 		st.rate != atoi(cfg_get("repeat_rate", "25")) || st.delay != atoi(cfg_get("repeat_delay", "600"));
+	if (changed) ui.page_dirty = true;
 	if (button_ex("Apply to desktop", true, false, changed)) {
 		char rate[16], delay[16];
 		snprintf(rate, sizeof(rate), "%d", st.rate); snprintf(delay, sizeof(delay), "%d", st.delay);
@@ -1646,6 +2460,8 @@ static void page_bus(void) {
 		char *raw;
 		struct field socket, allow_file, allows, file_patterns;
 		int audit, seccomp, insecure;
+		char orig_socket[FIELD_CAP], orig_allow_file[FIELD_CAP], orig_allows[FIELD_CAP], orig_patterns[FIELD_CAP];
+		int orig_audit, orig_seccomp, orig_insecure;
 	} bs;
 	struct table *t = &tables[T_BUS];
 	status_line(T_BUS);
@@ -1654,19 +2470,26 @@ static void page_bus(void) {
 			struct row *r = &t->rows[i];
 			if (r->n < 2 || strcmp(r->f[0], "bus")) continue;
 			if (!strcmp(r->f[1], "config") && r->n >= 7) {
-				copy(bs.socket.buf, sizeof(bs.socket.buf), r->f[2]);
+				field_set(&bs.socket, r->f[2]);
 				bs.audit = atoi(r->f[3]) ? 1 : 0;
 				bs.seccomp = !strcmp(r->f[4], "errno") ? 1 : !strcmp(r->f[4], "off") ? 2 : 0;
 				bs.insecure = atoi(r->f[5]) ? 1 : 0;
-				copy(bs.allow_file.buf, sizeof(bs.allow_file.buf), r->f[6]);
-				copy(bs.allows.buf, sizeof(bs.allows.buf), r->n > 7 ? r->f[7] : "");
+				field_set(&bs.allow_file, r->f[6]);
+				field_set(&bs.allows, r->n > 7 ? r->f[7] : "");
+				copy(bs.orig_socket, sizeof(bs.orig_socket), bs.socket.buf);
+				copy(bs.orig_allow_file, sizeof(bs.orig_allow_file), bs.allow_file.buf);
+				copy(bs.orig_allows, sizeof(bs.orig_allows), bs.allows.buf);
+				bs.orig_audit = bs.audit; bs.orig_seccomp = bs.seccomp; bs.orig_insecure = bs.insecure;
 			} else if (!strcmp(r->f[1], "allow-file-patterns") && r->n >= 2) {
-				copy(bs.file_patterns.buf, sizeof(bs.file_patterns.buf), r->n > 2 ? r->f[2] : "");
+				field_set(&bs.file_patterns, r->n > 2 ? r->f[2] : "");
+				copy(bs.orig_patterns, sizeof(bs.orig_patterns), bs.file_patterns.buf);
 			}
 		}
 		free(bs.raw); bs.raw = strdup(t->data);
 	}
 	heading("Session bus");
+	const char *bstate = tv(T_BUS, "bus", "service");
+	if (*bstate) kv_badge("Service status", bstate, !strcmp(bstate, "active") ? C_GOOD : C_WARN);
 	para("whitecube-bus is the active session bus, started by the whitecube-bus user service. Saving restarts it.", NULL);
 	heading("Connection");
 	bool submit = false;
@@ -1684,6 +2507,10 @@ static void page_bus(void) {
 	bus_field("Extra --allow patterns", &bs.allows, "org.example.*", &submit);
 	bus_field("Allow-file patterns", &bs.file_patterns, "org.chromium.Chromium.*", &submit);
 	row_end();
+	if (bs.raw && (strcmp(bs.socket.buf, bs.orig_socket) || strcmp(bs.allow_file.buf, bs.orig_allow_file) ||
+	    strcmp(bs.allows.buf, bs.orig_allows) || strcmp(bs.file_patterns.buf, bs.orig_patterns) ||
+	    bs.audit != bs.orig_audit || bs.seccomp != bs.orig_seccomp || bs.insecure != bs.orig_insecure))
+		ui.page_dirty = true;
 	if (button_ex("Save bus settings", true, false, true) || submit) {
 		char audit[2], insecure[2];
 		snprintf(audit, sizeof(audit), "%d", bs.audit);
@@ -1695,7 +2522,7 @@ static void page_bus(void) {
 
 struct pref_meta {
 	const char *key;
-	char *title, *desc, *fallback;
+	char *title, *desc, *fallback, *range_str;
 	char config[64];
 	bool is_bool;
 };
@@ -1708,6 +2535,7 @@ static void pref_metas_free(void) {
 		g_free(pref_metas[i].title);
 		g_free(pref_metas[i].desc);
 		g_free(pref_metas[i].fallback);
+		g_free(pref_metas[i].range_str);
 	}
 	free(pref_metas);
 	pref_metas = NULL;
@@ -1723,13 +2551,16 @@ static void pref_metas_ensure(void) {
 	for (gsize i = 0; i < count; i++) {
 		GSettingsSchemaKey *sk = g_settings_schema_get_key(wc_schema, wc_pref_keys[i]);
 		GVariant *def = g_settings_schema_key_get_default_value(sk);
+		GVariant *rng = g_settings_schema_key_get_range(sk);
 		pref_metas[i].key = wc_pref_keys[i];
 		pref_metas[i].title = g_strdup(g_settings_schema_key_get_summary(sk));
 		pref_metas[i].desc = g_strdup(g_settings_schema_key_get_description(sk));
 		pref_metas[i].fallback = wc_pref_text(def);
+		pref_metas[i].range_str = rng ? g_variant_print(rng, FALSE) : g_strdup("");
 		pref_metas[i].is_bool = g_variant_is_of_type(def, G_VARIANT_TYPE_BOOLEAN);
 		copy(pref_metas[i].config, sizeof(pref_metas[i].config), wc_pref_keys[i]);
 		for (char *p = pref_metas[i].config; *p; p++) if (*p == '-') *p = '_';
+		if (rng) g_variant_unref(rng);
 		g_variant_unref(def);
 		g_settings_schema_key_unref(sk);
 	}
@@ -1739,6 +2570,21 @@ static void pref_metas_ensure(void) {
 static void page_advanced(void) {
 	if (!wc_prefs_init()) { para("The Whitecube settings schema is missing. Reinstall the Whitecube bundle.", C_BAD); return; }
 	para("Whitecube preferences. Changes apply live in the updated desktop. Reset removes only the selected override and restores the inherited config or device default.", NULL);
+	if (button_ex_tip("Export profile…", false, false, !any_action_running(), "Save all explicit dconf overrides to a private JSON file (0600).")) {
+		modal.kind = M_PROFILE_EXPORT; field_set(&modal.a, "~/whitecube-settings.json"); modal.err[0] = 0; modal.need_focus = true;
+		copy(modal.title, sizeof(modal.title), "Export settings profile");
+		copy(modal.text, sizeof(modal.text), "Write your explicit desktop preference overrides to a private JSON file (mode 0600).");
+		copy(modal.ok_label, sizeof(modal.ok_label), "Export");
+		modal.danger = false;
+	}
+	if (button_ex_tip("Import profile…", false, false, !any_action_running(), "Validate and merge preferences from a Whitecube JSON profile.")) {
+		modal.kind = M_PROFILE_IMPORT; field_set(&modal.a, "~/whitecube-settings.json"); modal.err[0] = 0; modal.need_focus = true;
+		copy(modal.title, sizeof(modal.title), "Import settings profile");
+		copy(modal.text, sizeof(modal.text), "Validate and apply preference overrides from a JSON profile. Keys absent from the file keep their current values.");
+		copy(modal.ok_label, sizeof(modal.ok_label), "Import");
+		modal.danger = false;
+	}
+	row_end();
 	textfield(&advanced.search, "Search by name, key or description", ui.cw, false); row_end();
 	if (strcmp(advanced.search.buf, advanced.last_search)) {
 		advanced.offset = 0; copy(advanced.last_search, sizeof(advanced.last_search), advanced.search.buf);
@@ -1752,14 +2598,13 @@ static void page_advanced(void) {
 		const struct pref_meta *pm = &pref_metas[i];
 		bool text_ok = !advanced.search.buf[0] ||
 			strcasestr(pm->key, advanced.search.buf) || strcasestr(pm->title, advanced.search.buf) || strcasestr(pm->desc, advanced.search.buf);
-		bool match = text_ok;
-		if (match && advanced.modified_only) {
-			GVariant *ov = g_settings_get_user_value(wc_prefs, pm->key);
-			match = ov != NULL;
-			if (ov) g_variant_unref(ov);
-		}
+		GVariant *ov = g_settings_get_user_value(wc_prefs, pm->key);
+		bool is_over = ov != NULL;
+		if (ov) g_variant_unref(ov);
+		bool match = text_ok && (!advanced.modified_only || is_over);
 		if (match && matches++ >= advanced.offset && matches <= advanced.offset + 6) {
-			if (list_row_ex(pm->title, pm->key, !strcmp(pm->key, advanced.selected), NULL, pm->desc)) {
+			char det[96]; snprintf(det, sizeof(det), "%s%s", pm->key, is_over ? "  ·  overridden" : "");
+			if (list_row_ex(pm->title, det, !strcmp(pm->key, advanced.selected), is_over ? C_WARN : NULL, pm->desc)) {
 				copy(advanced.selected, sizeof(advanced.selected), pm->key);
 				advanced.value.buf[0] = advanced.last_value[0] = 0;
 			}
@@ -1781,6 +2626,7 @@ static void page_advanced(void) {
 	para(sel_meta->desc, NULL);
 	kv("Storage", "/org/whitecube/desktop/", NULL);
 	kv("Key", advanced.selected, NULL);
+	kv("Type / range", sel_meta->range_str && *sel_meta->range_str ? sel_meta->range_str : (sel_meta->is_bool ? "boolean" : "string"), NULL);
 	kv("Source", pref_origin(sel_meta->config), NULL);
 	kv("Current value", effective[0] ? effective : "(empty)", NULL);
 	bool writable = g_settings_is_writable(wc_prefs, advanced.selected) && !any_action_running();
@@ -1788,6 +2634,7 @@ static void page_advanced(void) {
 		if (toggle("Enabled", !strcmp(effective, "1"), writable)) cfg_set(sel_meta->config, !strcmp(effective, "1") ? "0" : "1");
 	} else {
 		bool submit = textfield(&advanced.value, "Value", ui.cw, false); row_end();
+		if (strcmp(advanced.value.buf, effective)) ui.page_dirty = true;
 		if ((button_ex("Save value", true, false, writable && strcmp(advanced.value.buf, effective)) || submit) && writable)
 			cfg_set(sel_meta->config, advanced.value.buf);
 	}
@@ -1951,12 +2798,7 @@ static void privacy_clear(const char *key, const char *label, const char *descri
 }
 static void page_privacy(void) {
 	para("Choose what your desktop shows, remembers and shares.", NULL);
-	for (int i = 0; i < 5; i++) {
-		if (button_ex(privacy_sections[i], ui.privacy_section == i, false, true)) {
-			ui.privacy_section = i; ui.scroll[PG_PRIVACY] = 0; ui.focus = -1; request_redraw();
-		}
-	}
-	row_end();
+	subtabs(privacy_sections, 5, &ui.privacy_section, PG_PRIVACY);
 	status_line(T_PRIVACY);
 	switch (ui.privacy_section) {
 	case 0:
@@ -2036,9 +2878,9 @@ static void page_firewall(void) {
 	status_line(T_FW);
 	const char *s = tv(T_FW, "fw", "status");
 	bool active = !strcmp(s, "active");
-	kv("Status", *s ? (active ? "on" : "off") : "", active ? C_GOOD : C_BAD);
+	kv_badge("Status", *s ? (active ? "ACTIVE" : "INACTIVE") : "CHECKING", active ? C_GOOD : C_BAD);
 	kv("Defaults", tv(T_FW, "fw", "default"), NULL);
-	if (tables[T_FW].loaded && !active && button_ex("Turn firewall on", true, false, true))
+	if (tables[T_FW].loaded && !tables[T_FW].needs_root && !active && button_ex("Turn firewall on", true, false, true))
 		action("Firewall on", P_PASS, 2, "firewall-set", "enable");
 	if (active && button_ex("Turn firewall off…", false, true, true)) {
 		struct pending p = make_pending("Firewall off", P_PASS, 2, "firewall-set", "disable");
@@ -2050,45 +2892,201 @@ static void page_firewall(void) {
 		confirm("Allow incoming", "Every listening service becomes reachable from the network.", "Allow", true, &p);
 	}
 	row_end();
+
+	heading("Add firewall rule");
+	const char *acts[3] = {"allow", "deny", "limit"};
+	const char *protos[3] = {"tcp", "udp", "any"};
+	for (int i = 0; i < 3; i++)
+		if (button_ex(acts[i], st.fw_action == i, i == 1, true)) st.fw_action = i;
+	if (ui.in_row) ui.row_x += 16 * S;
+	for (int i = 0; i < 3; i++)
+		if (button_ex(protos[i], st.fw_proto == i, false, true)) st.fw_proto = i;
+	row_end();
+	bool add_rule = textfield(&st.fw_port, "Port or range (e.g. 22 or 8000:8010)", 250 * S, false);
+	add_rule |= textfield(&st.fw_source, "Source IP/CIDR (optional)", 230 * S, false);
+	if (button_ex("Add rule", true, false, st.fw_port.buf[0] != 0) || (add_rule && st.fw_port.buf[0])) {
+		action("Add firewall rule", P_PASS, 5, "firewall-rule", acts[st.fw_action], st.fw_port.buf, protos[st.fw_proto], st.fw_source.buf);
+		field_set(&st.fw_port, ""); field_set(&st.fw_source, "");
+	}
+	row_end();
+
 	heading("Rules");
-	int n = 0;
-	for (int i = 0; i < tables[T_FW].n; i++) if (!strcmp(tables[T_FW].rows[i].f[0], "rule")) { para(tables[T_FW].rows[i].f[1], C_INK); n++; }
-	if (!n && tables[T_FW].loaded) para("No rules. With incoming denied, nothing can connect in.", NULL);
+	int num_count = 0;
+	for (int i = 0; i < tables[T_FW].n; i++) {
+		struct row *r = &tables[T_FW].rows[i];
+		if (strcmp(r->f[0], "ufw_num")) continue;
+		num_count++;
+		flow_newline();
+		rect(ui.cx, ui.cy - 2 * S, ui.cw, 0.5, C_LINE);
+		char line[256]; snprintf(line, sizeof(line), "[%s]  %s", r->f[1], r->f[2]);
+		text(ui.cx, ui.cy + (RH() - F() * 1.25) / 2, line, F(), false, C_INK, ui.cw - 110 * S);
+		ui.in_row = true; ui.row_x = ui.cx + ui.cw - 96 * S; ui.row_h = RH();
+		if (button_ex("Delete", false, true, true)) {
+			char msg[256]; snprintf(msg, sizeof(msg), "Delete UFW rule #%s (%s)?", r->f[1], r->f[2]);
+			struct pending p = make_pending("Delete firewall rule", P_PASS, 5, "firewall-rule", "delete", r->f[1], "any", "");
+			confirm("Delete firewall rule", msg, "Delete", true, &p);
+		}
+		row_end();
+	}
+	if (!num_count) {
+		int n = 0;
+		for (int i = 0; i < tables[T_FW].n; i++) if (!strcmp(tables[T_FW].rows[i].f[0], "rule")) { para(tables[T_FW].rows[i].f[1], C_INK); n++; }
+		if (!n && tables[T_FW].loaded && !tables[T_FW].needs_root) para("No rules. With incoming denied, nothing can connect in.", NULL);
+	}
+
+	heading("IP network lockdown (whitecube-net-switch)");
+	const char *ld_state = "unavailable", *ld_persist = "no", *ld_detail = "";
+	for (int i = 0; i < tables[T_FW].n; i++) {
+		struct row *r = &tables[T_FW].rows[i];
+		if (!strcmp(r->f[0], "lockdown")) { ld_state = r->f[1]; ld_persist = r->f[2]; ld_detail = r->f[4]; break; }
+	}
+	bool locked = !strcmp(ld_state, "locked");
+	bool ld_avail = !strcmp(ld_state, "locked") || !strcmp(ld_state, "open");
+	kv_badge("Lockdown state", locked ? "IP BLOCKED" : !strcmp(ld_state, "open") ? "OPEN (NORMAL)" : ld_state,
+		locked ? C_BAD : !strcmp(ld_state, "open") ? C_GOOD : C_MUTED);
+	kv("Boot persistence", yes(ld_persist) ? "Armed for next boot" : "Off", yes(ld_persist) ? C_WARN : NULL);
+	if (*ld_detail) para(ld_detail, NULL);
+	if (ld_avail) {
+		if (toggle_ex("Persist lockdown across reboots", st.lockdown_persist, !locked,
+			"Write /var/lib/whitecube/net-lockdown.json so whitecube-net-lockdown.service restores the IP block before networking starts at boot."))
+			st.lockdown_persist = !st.lockdown_persist;
+		if (toggle_ex("Allow loopback (localhost)", st.lockdown_loopback, !locked,
+			"Keep 127.0.0.1 and ::1 allowed so local IPC and desktop services continue working during lockdown."))
+			st.lockdown_loopback = !st.lockdown_loopback;
+		row_end();
+		if (!locked) {
+			if (button_ex("Block all IP traffic…", false, true, true)) {
+				struct pending p = make_pending("Enable IP lockdown", P_PASS, 4, "net-lockdown", "off",
+					st.lockdown_persist ? "1" : "0", st.lockdown_loopback ? "1" : "0");
+				confirm("Enable IP network lockdown",
+					"Drop all IPv4/IPv6 input, output, and forwarding immediately via nftables? UFW rules and Wi-Fi credentials remain untouched.",
+					"Block IP traffic", true, &p);
+			}
+		} else {
+			if (button_ex("Restore IP traffic (net-on)", true, false, true))
+				action("Disable IP lockdown", P_PASS, 4, "net-lockdown", "on", "0", "1");
+		}
+		row_end();
+	}
 }
 
 static void page_services(void) {
 	heading("System services");
-	para("Changes need your password. Services marked protected keep the desktop running and are shown for information only.", NULL);
+	para("Manage system units and inspect live journald logs. Protected services keep the desktop running and are read-only.", NULL);
 	status_line(T_SERVICES);
+	textfield(&st.svc_filter, "Filter services by name or description", fmin(ui.cw, 420 * S), false);
+	row_end();
 	for (int i = 0; i < tables[T_SERVICES].n; i++) {
 		struct row *r = &tables[T_SERVICES].rows[i];
 		if (strcmp(r->f[0], "service")) continue;
+		if (st.svc_filter.buf[0] && !strcasestr(r->f[1], st.svc_filter.buf) && !strcasestr(r->f[2], st.svc_filter.buf))
+			continue;
 		bool enabled = !strcmp(r->f[3], "enabled"), running = !strcmp(r->f[4], "active"), prot = !strcmp(r->f[5], "protected");
 		bool masked = !strncmp(r->f[3], "masked", 6);
+		bool failed = !strcmp(r->f[4], "failed");
 		flow_newline();
 		rect(ui.cx, ui.cy - 4 * S, ui.cw, 1, C_LINE);
 		ui.cy += 4 * S;
-		text(ui.cx, ui.cy, r->f[2], F(), true, C_INK, ui.cw * .45);
-		text(ui.cx, ui.cy + 20 * S, r->f[1], 12 * S, false, C_MUTED, ui.cw * .45);
-		char badge[64]; snprintf(badge, sizeof(badge), "%s · %s", r->f[3], *r->f[4] ? r->f[4] : "unknown");
-		text(ui.cx + ui.cw * .46, ui.cy + 8 * S, badge, 13 * S, false, running ? C_GOOD : C_MUTED, ui.cw * .2);
+		text(ui.cx, ui.cy, r->f[2], F(), true, C_INK, ui.cw * .38);
+		text(ui.cx, ui.cy + 20 * S, r->f[1], 12 * S, false, C_MUTED, ui.cw * .38);
+		char btxt[64]; snprintf(btxt, sizeof(btxt), "%s · %s", r->f[3], *r->f[4] ? r->f[4] : "unknown");
+		badge(ui.cx + ui.cw * .39, ui.cy + 7 * S, btxt, failed ? C_BAD : running ? C_GOOD : C_MUTED);
 		double save_cx = ui.cx, save_cw = ui.cw;
-		ui.cx = save_cx + ui.cw * .67; ui.cw = save_cw * .33;
+		ui.cx = save_cx + ui.cw * .60; ui.cw = save_cw * .40;
 		ui.in_row = true; ui.row_x = ui.cx; ui.row_h = 0;
-		if (prot) { text(ui.cx, ui.cy + 8 * S, "protected", 13 * S, false, C_MUTED, 0); ui.row_h = 40 * S; }
-		else if (masked) {
+		if (prot) {
+			badge(ui.cx, ui.cy + 7 * S, "PROTECTED", C_MUTED);
+			ui.row_x += 98 * S;
+		} else if (masked) {
 			if (button("Unmask")) action("Unmask service", P_PASS, 3, "service", "unmask", r->f[1]);
 		} else {
 			if (button(running ? "Stop" : "Start")) action(running ? "Stop service" : "Start service", P_PASS, 3, "service", running ? "stop" : "start", r->f[1]);
+			if (running && button("Restart")) action("Restart service", P_PASS, 3, "service", "restart", r->f[1]);
 			if (button(enabled ? "Disable" : "Enable")) action(enabled ? "Disable service" : "Enable service", P_PASS, 3, "service", enabled ? "disable" : "enable", r->f[1]);
+		}
+		bool sel_log = !strcmp(st.svc_log_unit, r->f[1]);
+		if (button_ex("Logs", sel_log, false, true)) {
+			if (sel_log) { st.svc_log_unit[0] = 0; }
+			else {
+				copy(st.svc_log_unit, sizeof(st.svc_log_unit), r->f[1]);
+				tables[T_SVCLOG].loaded = false;
+				load(T_SVCLOG, P_PASS, 2, "service-log", st.svc_log_unit);
+			}
 		}
 		ui.row_h = fmax(ui.row_h, 40 * S);
 		row_end();
 		ui.cx = save_cx; ui.cw = save_cw;
 	}
+	if (st.svc_log_unit[0]) {
+		char hdr[160]; snprintf(hdr, sizeof(hdr), "Service details & logs — %s", st.svc_log_unit);
+		heading(hdr);
+		status_line(T_SVCLOG);
+		for (int i = 0; i < tables[T_SVCLOG].n; i++) {
+			struct row *r = &tables[T_SVCLOG].rows[i];
+			if (!strcmp(r->f[0], "svcdetail")) kv(r->f[2], r->f[3], NULL);
+		}
+		int nlogs = 0;
+		for (int i = 0; i < tables[T_SVCLOG].n; i++) {
+			struct row *r = &tables[T_SVCLOG].rows[i];
+			if (strcmp(r->f[0], "svclog")) continue;
+			nlogs++;
+			flow_newline();
+			ui.cy += text_ex(ui.cx + 4 * S, ui.cy, r->f[2], 11.5 * S, false, true, C_INK, ui.cw - 8 * S, true, NULL) + 3 * S;
+		}
+		if (!nlogs && tables[T_SVCLOG].loaded && !tables[T_SVCLOG].err[0]) para("No recent journal entries for this unit.", NULL);
+		if (button("Close logs")) st.svc_log_unit[0] = 0;
+		row_end();
+	}
 }
 
 static void page_users(void) {
+	heading("Administrator & root access");
+	status_line(T_ROOT);
+	const char *rstate = "Checking…";
+	const double *rcol = C_MUTED;
+	switch (rs.state) {
+	case ROOT_DIRECT:      rstate = "ACTIVE (RUNNING AS ROOT)"; rcol = C_GOOD; break;
+	case ROOT_NOPASSWD:    rstate = "READY (PASSWORDLESS SUDO)"; rcol = C_GOOD; break;
+	case ROOT_UNLOCKED:    rstate = "UNLOCKED (SESSION ACTIVE)"; rcol = C_GOOD; break;
+	case ROOT_UNLOCKING:   rstate = "AUTHENTICATING…"; rcol = C_WARN; break;
+	case ROOT_LOCKED:      rstate = "LOCKED (PASSWORD REQUIRED)"; rcol = C_WARN; break;
+	case ROOT_UNAVAILABLE: rstate = "UNAVAILABLE"; rcol = C_BAD; break;
+	default: break;
+	}
+	kv_badge("Root session", rstate, rcol);
+	const char *hstate = tv(T_ROOT, "root", "helper_state");
+	kv("Root helper", !strcmp(hstate, "ok") ? "/usr/libexec/whitecube/cube-settings-helper (root-owned, verified)"
+		: !strcmp(hstate, "insecure") ? "INSECURE PERMISSIONS on helper" : *hstate ? hstate : "checking…",
+		!strcmp(hstate, "ok") ? C_GOOD : C_BAD);
+	if (rs.stale_helper)
+		para("The installed /usr/libexec/whitecube/cube-settings-helper is older than this build. Reinstall whitecube-desktop (or install the updated helper) to use all low-level root actions.", C_WARN);
+	const char *ag = tv(T_ROOT, "root", "admin_groups");
+	kv("Admin groups", *ag ? ag : yes(tv(T_ROOT, "root", "in_sudo_group")) ? "root" : "none (not in sudo/wheel)",
+		yes(tv(T_ROOT, "root", "in_sudo_group")) ? C_GOOD : C_BAD);
+	const char *sstate = rs.sudoers_state[0] ? rs.sudoers_state : tv(T_ROOT, "root", "sudoers_state");
+	const char *sdesc = !strcmp(sstate, "hardened") ? "Hardened rule installed (pinned CUBE_FREE)"
+		: !strcmp(sstate, "legacy") ? "Legacy rule installed (broad wildcards — upgrade recommended)"
+		: !strcmp(sstate, "absent") ? "Not installed (password prompt or global sudo used)"
+		: !strcmp(sstate, "restricted") ? "Restricted (unlock root to inspect)"
+		: *sstate ? sstate : "checking…";
+	kv("Sudoers policy", sdesc, !strcmp(sstate, "hardened") ? C_GOOD : !strcmp(sstate, "legacy") ? C_WARN : NULL);
+	if (rs.state == ROOT_LOCKED || rs.state == ROOT_UNKNOWN) {
+		if (button_ex("Unlock root access…", true, false, true)) open_password_modal(NULL, NULL);
+	} else if (rs.state == ROOT_UNLOCKED) {
+		if (button_ex("Lock root session now", false, false, true)) root_session_lock("Administrator access locked");
+	}
+	if (yes(tv(T_ROOT, "root", "visudo_ok")) && strcmp(sstate, "hardened") != 0 && rs.state != ROOT_UNAVAILABLE) {
+		if (button_ex_tip("Install hardened sudoers rule…", !strcmp(sstate, "legacy"), false, true,
+			"Validates with visudo -c, backs up any existing rule to /var/backups/whitecube, and atomically installs /etc/sudoers.d/whitecube-settings (0440).")) {
+			struct pending p = make_pending("Install hardened sudoers", P_PASS, 1, "sudoers-install");
+			confirm("Install hardened sudoers rule",
+				"Validate with visudo and install /etc/sudoers.d/whitecube-settings (mode 0440)? Existing rules are backed up to /var/backups/whitecube.",
+				"Install", false, &p);
+		}
+	}
+	if (button("Re-check root access")) load(T_ROOT, P_USER, 1, "root-status");
+	row_end();
+
 	heading("Accounts");
 	status_line(T_USERS);
 	const char *groups = "";
@@ -2109,7 +3107,19 @@ static void page_users(void) {
 			char mine[512]; snprintf(mine, sizeof(mine), " %s ", r->f[5]);
 			char needle[64]; snprintf(needle, sizeof(needle), " %s ", gname);
 			bool member = strstr(mine, needle) != NULL;
-			if (toggle(gname, member, true)) action(member ? "Leave group" : "Join group", P_PASS, 4, "group", member ? "remove" : "add", r->f[1], gname);
+			if (toggle(gname, member, true)) {
+				if (!strcmp(gname, "sudo")) {
+					char msg[256];
+					snprintf(msg, sizeof(msg), member
+						? "Remove administrator (sudo) privileges from %s?"
+						: "Grant full administrator (sudo) privileges to %s? They will be able to run commands as root.", r->f[1]);
+					struct pending p = make_pending(member ? "Remove sudo group" : "Grant sudo group",
+						P_PASS, 4, "group", member ? "remove" : "add", r->f[1], gname);
+					confirm(member ? "Remove sudo access" : "Grant sudo access", msg, member ? "Remove" : "Grant sudo", true, &p);
+				} else {
+					action(member ? "Leave group" : "Join group", P_PASS, 4, "group", member ? "remove" : "add", r->f[1], gname);
+				}
+			}
 		}
 		row_end();
 		spacer(6);
@@ -2117,6 +3127,451 @@ static void page_users(void) {
 	heading("Password");
 	if (button("Change my password…")) spawn_detached("/usr/bin/whitecube-terminal -T 'Change password' sh -c 'passwd; printf \"\\nPress Enter to close\"; read -r _'");
 	row_end();
+}
+
+// --------------------------------------------------- Kernel & Hardware page
+
+static void page_kernel(void) {
+	static const char *const tabs[] = {"Sysctl", "CPU & Hardware", "Modules", "Swap & Boot"};
+	subtabs(tabs, 4, &ui.kernel_section, PG_KERNEL);
+	status_line(T_KERNEL);
+	if (!root_has_full_access() && rs.state != ROOT_UNKNOWN)
+		para("Read-only view (unlock administrator access to apply live kernel changes and persist to /etc).", C_WARN);
+
+	switch (ui.kernel_section) {
+	case 0: { // Sysctl
+		heading("Quick tuning presets");
+		para("Applies validated kernel parameters live via sysctl -w and persists atomically to /etc/sysctl.d/99-whitecube.conf.", NULL);
+		if (button_ex_tip("Balanced", false, false, true, "Desktop defaults: swappiness=60, fq_codel, syncookies=1, inotify=524288."))
+			action("Apply Balanced sysctl", P_PASS, 2, "sysctl-preset", "balanced");
+		if (button_ex_tip("Low-latency", false, false, true, "Responsive desktop: swappiness=10, vfs_cache_pressure=50, dirty_ratio=10, fq."))
+			action("Apply Low-latency sysctl", P_PASS, 2, "sysctl-preset", "lowlatency");
+		if (button_ex_tip("Hardened", false, false, true, "Security posture: kptr_restrict=2, dmesg_restrict=1, unprivileged_bpf=1, sysrq=0, ip_forward=0."))
+			action("Apply Hardened sysctl", P_PASS, 2, "sysctl-preset", "hardened");
+		row_end();
+
+		heading("Kernel parameters");
+		textfield(&st.sysctl_filter, "Filter sysctl keys (e.g. vm, tcp, inotify, kptr)", fmin(ui.cw, 460 * S), false);
+		row_end();
+		const char *sel_live = "", *sel_pers = "", *sel_desc = "";
+		for (int i = 0; i < tables[T_KERNEL].n; i++) {
+			struct row *r = &tables[T_KERNEL].rows[i];
+			if (strcmp(r->f[0], "sysctl")) continue;
+			if (st.sysctl_filter.buf[0] && !strcasestr(r->f[1], st.sysctl_filter.buf) && !strcasestr(r->f[5], st.sysctl_filter.buf))
+				continue;
+			bool sel = !strcmp(st.sysctl_selected, r->f[1]);
+			bool unavail = !strcmp(r->f[2], "unavailable");
+			char det[128];
+			snprintf(det, sizeof(det), "%s%s", r->f[2], r->f[3][0] ? "  ·  persisted" : "");
+			if (list_row_ex(r->f[1], det, sel, unavail ? C_MUTED : r->f[3][0] ? C_WARN : C_GOOD, r->f[5])) {
+				copy(st.sysctl_selected, sizeof(st.sysctl_selected), r->f[1]);
+				field_set(&st.sysctl_val, unavail ? "" : r->f[2]);
+				copy(st.sysctl_loaded_val, sizeof(st.sysctl_loaded_val), r->f[2]);
+			}
+			if (sel) { sel_live = r->f[2]; sel_pers = r->f[3]; sel_desc = r->f[5]; }
+		}
+		if (st.sysctl_selected[0]) {
+			if (!strcmp(st.sysctl_val.buf, st.sysctl_loaded_val) && strcmp(sel_live, "unavailable")) {
+				field_set(&st.sysctl_val, sel_live);
+				copy(st.sysctl_loaded_val, sizeof(st.sysctl_loaded_val), sel_live);
+			}
+			heading(st.sysctl_selected);
+			if (*sel_desc) para(sel_desc, NULL);
+			kv("Live kernel value", sel_live, !strcmp(sel_live, "unavailable") ? C_MUTED : C_GOOD);
+			kv("Persisted (99-whitecube.conf)", *sel_pers ? sel_pers : "(none — kernel/system default)", NULL);
+			if (!strcmp(st.sysctl_selected, "net.ipv4.tcp_congestion_control")) {
+				for (int i = 0; i < tables[T_KERNEL].n; i++)
+					if (!strcmp(tables[T_KERNEL].rows[i].f[0], "cc_avail") && tables[T_KERNEL].rows[i].f[1][0]) {
+						kv("Available algorithms", tables[T_KERNEL].rows[i].f[1], NULL);
+						break;
+					}
+			}
+			bool can_edit = strcmp(sel_live, "unavailable") != 0;
+			bool sub = textfield(&st.sysctl_val, "Value", 240 * S, false);
+			if (can_edit && strcmp(st.sysctl_val.buf, sel_live)) ui.page_dirty = true;
+			if ((button_ex("Apply & persist", true, false, can_edit && st.sysctl_val.buf[0]) || (sub && can_edit && st.sysctl_val.buf[0])))
+				action("Set sysctl", P_PASS, 3, "sysctl-set", st.sysctl_selected, st.sysctl_val.buf);
+			if (button_ex("Remove Whitecube override", false, false, sel_pers[0] != 0))
+				action("Reset sysctl", P_PASS, 2, "sysctl-reset", st.sysctl_selected);
+			row_end();
+		}
+
+		heading("Custom sysctl key");
+		para("Apply and persist any supported vm.*, net.*, kernel.*, or fs.* sysctl exposed in /proc/sys.", NULL);
+		bool csub = textfield(&st.sysctl_custom_key, "Key (e.g. vm.min_free_kbytes)", 280 * S, false);
+		csub |= textfield(&st.sysctl_custom_val, "Value", 180 * S, false);
+		if (button_ex("Set custom", false, false, st.sysctl_custom_key.buf[0] && st.sysctl_custom_val.buf[0]) ||
+		    (csub && st.sysctl_custom_key.buf[0] && st.sysctl_custom_val.buf[0])) {
+			action("Set custom sysctl", P_PASS, 3, "sysctl-set", st.sysctl_custom_key.buf, st.sysctl_custom_val.buf);
+			field_set(&st.sysctl_custom_key, ""); field_set(&st.sysctl_custom_val, "");
+		}
+		row_end();
+		break;
+	}
+	case 1: { // CPU & Hardware
+		heading("CPU frequency & power");
+		const char *gov = tv(T_KERNEL, "cpu", "governor"), *govs = tv(T_KERNEL, "cpu", "governors");
+		const char *epp = tv(T_KERNEL, "cpu", "epp"), *epps = tv(T_KERNEL, "cpu", "epps");
+		const char *turbo = tv(T_KERNEL, "cpu", "turbo"), *smt = tv(T_KERNEL, "cpu", "smt");
+		const char *khz = tv(T_KERNEL, "cpu", "cur_khz");
+		kv("Scaling governor", gov, strcmp(gov, "unavailable") ? C_GOOD : C_MUTED);
+		if (*khz) { char fbuf[64]; snprintf(fbuf, sizeof(fbuf), "%.0f MHz", atof(khz) / 1000.0); kv("Current clock (cpu0)", fbuf, NULL); }
+		if (*govs) {
+			char gbuf[256]; copy(gbuf, sizeof(gbuf), govs);
+			for (char *sv = NULL, *tok = strtok_r(gbuf, " ", &sv); tok; tok = strtok_r(NULL, " ", &sv))
+				if (button_ex(tok, !strcmp(tok, gov), false, true)) action("Set CPU governor", P_PASS, 3, "cpu-set", "governor", tok);
+			row_end();
+		}
+		kv("Energy preference (EPP)", epp, strcmp(epp, "unavailable") ? NULL : C_MUTED);
+		if (*epps) {
+			char ebuf[256]; copy(ebuf, sizeof(ebuf), epps);
+			for (char *sv = NULL, *tok = strtok_r(ebuf, " ", &sv); tok; tok = strtok_r(NULL, " ", &sv))
+				if (button_ex(tok, !strcmp(tok, epp), false, true)) action("Set CPU EPP", P_PASS, 3, "cpu-set", "epp", tok);
+			row_end();
+		}
+		kv("Turbo boost", turbo, !strcmp(turbo, "on") ? C_GOOD : C_MUTED);
+		if (!strcmp(turbo, "on") || !strcmp(turbo, "off")) {
+			if (toggle("Enable CPU turbo boost", !strcmp(turbo, "on"), true))
+				action("Toggle turbo", P_PASS, 3, "cpu-set", "turbo", !strcmp(turbo, "on") ? "off" : "on");
+			row_end();
+		}
+		kv("SMT (Simultaneous Multithreading)", smt, !strcmp(smt, "on") ? C_GOOD : C_MUTED);
+		if (!strcmp(smt, "on") || !strcmp(smt, "off")) {
+			if (toggle("Enable SMT / Hyper-Threading", !strcmp(smt, "on"), true))
+				action("Toggle SMT", P_PASS, 3, "cpu-set", "smt", !strcmp(smt, "on") ? "off" : "on");
+			row_end();
+		}
+
+		heading("CPU security mitigations");
+		int nvuln = 0;
+		for (int i = 0; i < tables[T_KERNEL].n; i++) {
+			struct row *r = &tables[T_KERNEL].rows[i];
+			if (strcmp(r->f[0], "vuln")) continue;
+			nvuln++;
+			const double *vc = strstr(r->f[2], "Vulnerable") ? C_BAD : strstr(r->f[2], "Not affected") ? C_GOOD : NULL;
+			kv(r->f[1], r->f[2], vc);
+		}
+		if (!nvuln && tables[T_KERNEL].loaded) para("CPU vulnerability telemetry is not exposed by this kernel.", NULL);
+		break;
+	}
+	case 2: { // Kernel modules
+		heading("Load, autoload, or blacklist module");
+		bool msub = textfield(&st.mod_name, "Module name (e.g. wireguard, v4l2loopback)", 320 * S, false);
+		if ((button_ex("Load (modprobe)", true, false, st.mod_name.buf[0]) || (msub && st.mod_name.buf[0]))) {
+			action("Load kernel module", P_PASS, 3, "module-action", "load", st.mod_name.buf);
+			field_set(&st.mod_name, "");
+		}
+		if (button_ex("Autoload at boot", false, false, st.mod_name.buf[0])) {
+			action("Autoload module", P_PASS, 3, "module-action", "autoload-add", st.mod_name.buf);
+			field_set(&st.mod_name, "");
+		}
+		if (button_ex("Blacklist…", false, true, st.mod_name.buf[0])) {
+			char msg[192]; snprintf(msg, sizeof(msg), "Blacklist kernel module '%s' in /etc/modprobe.d/whitecube-blacklist.conf?", st.mod_name.buf);
+			struct pending p = make_pending("Blacklist module", P_PASS, 3, "module-action", "blacklist-add", st.mod_name.buf);
+			confirm("Blacklist kernel module", msg, "Blacklist", true, &p);
+		}
+		row_end();
+
+		heading("Autoloaded modules (/etc/modules-load.d/whitecube.conf)");
+		int nal = 0;
+		for (int i = 0; i < tables[T_KERNEL].n; i++) {
+			struct row *r = &tables[T_KERNEL].rows[i];
+			if (strcmp(r->f[0], "modload")) continue;
+			nal++;
+			flow_newline();
+			text(ui.cx, ui.cy + (RH() - F() * 1.25) / 2, r->f[1], F(), true, C_INK, ui.cw - 120 * S);
+			ui.in_row = true; ui.row_x = ui.cx + ui.cw - 110 * S; ui.row_h = RH();
+			if (button("Remove")) action("Remove autoload", P_PASS, 3, "module-action", "autoload-remove", r->f[1]);
+			row_end();
+		}
+		if (!nal) para("No Whitecube-managed autoload modules.", NULL);
+
+		heading("Blacklisted modules (/etc/modprobe.d/whitecube-blacklist.conf)");
+		int nbl = 0;
+		for (int i = 0; i < tables[T_KERNEL].n; i++) {
+			struct row *r = &tables[T_KERNEL].rows[i];
+			if (strcmp(r->f[0], "modblack")) continue;
+			nbl++;
+			flow_newline();
+			text(ui.cx, ui.cy + (RH() - F() * 1.25) / 2, r->f[1], F(), true, C_WARN, ui.cw - 130 * S);
+			ui.in_row = true; ui.row_x = ui.cx + ui.cw - 120 * S; ui.row_h = RH();
+			if (button("Unblacklist")) action("Unblacklist module", P_PASS, 3, "module-action", "blacklist-remove", r->f[1]);
+			row_end();
+		}
+		if (!nbl) para("No Whitecube-managed blacklisted modules.", NULL);
+
+		heading("Loaded kernel modules (/proc/modules)");
+		textfield(&st.mod_filter, "Filter loaded modules", fmin(ui.cw, 360 * S), false);
+		row_end();
+		int shown = 0;
+		for (int i = 0; i < tables[T_KERNEL].n && shown < 40; i++) {
+			struct row *r = &tables[T_KERNEL].rows[i];
+			if (strcmp(r->f[0], "mod")) continue;
+			if (st.mod_filter.buf[0] && !strcasestr(r->f[1], st.mod_filter.buf)) continue;
+			shown++;
+			flow_newline();
+			rect(ui.cx, ui.cy - 2 * S, ui.cw, 0.5, C_LINE);
+			char info[128]; snprintf(info, sizeof(info), "%s bytes · refs %s%s%s", r->f[2], r->f[3], r->f[4][0] ? " · " : "", r->f[4]);
+			text(ui.cx, ui.cy + 4 * S, r->f[1], F(), true, C_INK, ui.cw * .32);
+			text(ui.cx + ui.cw * .33, ui.cy + 6 * S, info, 12.5 * S, false, C_MUTED, ui.cw * .45);
+			ui.in_row = true; ui.row_x = ui.cx + ui.cw * .80; ui.row_h = RH();
+			bool in_use = atoi(r->f[3]) > 0;
+			if (button_ex("Unload", false, true, !in_use)) {
+				char msg[192]; snprintf(msg, sizeof(msg), "Unload module '%s' (modprobe -r)?", r->f[1]);
+				struct pending p = make_pending("Unload module", P_PASS, 3, "module-action", "unload", r->f[1]);
+				confirm("Unload kernel module", msg, "Unload", true, &p);
+			}
+			row_end();
+		}
+		if (!shown) para("No matching loaded modules.", NULL);
+		break;
+	}
+	case 3: { // Swap & Boot (GRUB)
+		heading("Swap & ZRAM");
+		int nswap = 0;
+		for (int i = 0; i < tables[T_KERNEL].n; i++) {
+			struct row *r = &tables[T_KERNEL].rows[i];
+			if (strcmp(r->f[0], "swap")) continue;
+			nswap++;
+			char val[160]; snprintf(val, sizeof(val), "%s · %s used of %s · priority %s", r->f[2], r->f[4], r->f[3], r->f[5]);
+			kv(r->f[1], val, NULL);
+		}
+		if (!nswap && tables[T_KERNEL].loaded) para("No active swap devices or ZRAM configured on this kernel.", NULL);
+
+		heading("Active kernel command line (/proc/cmdline)");
+		const char *live_cmd = tv(T_KERNEL, "boot", "cmdline");
+		flow_newline();
+		ui.cy += text_ex(ui.cx, ui.cy, *live_cmd ? live_cmd : "(unavailable)", 12 * S, false, true, C_INK, ui.cw, true, NULL) + 10 * S;
+
+		heading("GRUB boot configuration (/etc/default/grub)");
+		bool grub_ok = yes(tv(T_KERNEL, "boot", "grub_avail"));
+		const char *gt = tv(T_KERNEL, "boot", "grub_timeout");
+		const char *gc = tv(T_KERNEL, "boot", "grub_cmdline");
+		if (tables[T_KERNEL].loaded && tables[T_KERNEL].data && (!st.grub_raw || strcmp(st.grub_raw, tables[T_KERNEL].data))) {
+			field_set(&st.grub_timeout, *gt ? gt : "5");
+			field_set(&st.grub_cmdline, gc);
+			free(st.grub_raw); st.grub_raw = strdup(tables[T_KERNEL].data);
+		}
+		if (!grub_ok) {
+			para("GRUB or update-grub is not available on this system.", C_MUTED);
+		} else {
+			para("Edits GRUB_TIMEOUT and GRUB_CMDLINE_LINUX_DEFAULT atomically, runs update-grub, and rolls back automatically if update-grub fails.", NULL);
+			flow_newline();
+			text(ui.cx, ui.cy + (RH() - F() * 1.25) / 2, "GRUB timeout (0–60 s)", F(), false, C_MUTED, 200 * S);
+			ui.in_row = true; ui.row_x = ui.cx + 210 * S; ui.row_h = RH();
+			textfield(&st.grub_timeout, "5", 100 * S, false);
+			row_end();
+			text(ui.cx, ui.cy, "GRUB_CMDLINE_LINUX_DEFAULT", F(), false, C_MUTED, ui.cw);
+			ui.cy += 22 * S;
+			textfield(&st.grub_cmdline, "quiet splash", ui.cw, false);
+			row_end();
+			bool gdirty = strcmp(st.grub_timeout.buf, *gt ? gt : "5") || strcmp(st.grub_cmdline.buf, gc);
+			if (gdirty) ui.page_dirty = true;
+			if (button_ex("Save & run update-grub…", true, true, gdirty)) {
+				struct pending p = make_pending("Update GRUB", P_PASS, 3, "grub-set", st.grub_timeout.buf, st.grub_cmdline.buf);
+				confirm("Update GRUB boot parameters",
+					"Write /etc/default/grub and run update-grub? Invalid kernel parameters can affect the next boot (automatically rolled back if update-grub fails).",
+					"Save & update-grub", true, &p);
+			}
+			if (button_ex("Revert", false, false, gdirty)) {
+				field_set(&st.grub_timeout, *gt ? gt : "5");
+				field_set(&st.grub_cmdline, gc);
+			}
+			row_end();
+		}
+		break;
+	}
+	}
+}
+
+// -------------------------------------------- Limits & Config (low-level) page
+
+static int find_choice(const char *const arr[], int n, const char *val) {
+	for (int i = 0; i < n; i++) if (!strcmp(arr[i], val ? val : "")) return i;
+	return 0;
+}
+
+static void page_lowlevel(void) {
+	static const char *const tabs[] = {"Logind", "Journald", "Resource Limits", "Hosts & Config"};
+	subtabs(tabs, 4, &ui.lowlevel_section, PG_LOWLEVEL);
+	status_line(T_LOWLEVEL);
+	if (!root_has_full_access() && rs.state != ROOT_UNKNOWN)
+		para("Unlock administrator access to read protected drop-in files and save system configuration.", C_WARN);
+
+	switch (ui.lowlevel_section) {
+	case 0: { // systemd-logind
+		static const char *const acts[] = {"default", "ignore", "poweroff", "reboot", "halt", "suspend", "hibernate", "hybrid-sleep", "lock"};
+		static const char *const iacts[] = {"default", "ignore", "lock", "suspend", "hibernate", "poweroff"};
+		static const char *const isecs[] = {"default", "5min", "10min", "15min", "30min", "1h", "2h"};
+		static const char *const lkeys[6] = {"HandleLidSwitch", "HandleLidSwitchExternalPower", "HandlePowerKey",
+			"HandleSuspendKey", "IdleAction", "IdleActionSec"};
+		static const char *const llabels[6] = {"Lid switch (battery)", "Lid switch (AC power)", "Power button",
+			"Suspend key", "System idle action", "Idle delay"};
+		if (tables[T_LOWLEVEL].loaded && tables[T_LOWLEVEL].data && (!st.logind_raw || strcmp(st.logind_raw, tables[T_LOWLEVEL].data))) {
+			for (int i = 0; i < 4; i++) st.logind_idx[i] = find_choice(acts, 9, tv(T_LOWLEVEL, "logind", lkeys[i]));
+			st.logind_idx[4] = find_choice(iacts, 6, tv(T_LOWLEVEL, "logind", lkeys[4]));
+			st.logind_idx[5] = find_choice(isecs, 7, tv(T_LOWLEVEL, "logind", lkeys[5]));
+			free(st.logind_raw); st.logind_raw = strdup(tables[T_LOWLEVEL].data);
+		}
+		heading("systemd-logind power & lid policy");
+		para("Written atomically to /etc/systemd/logind.conf.d/99-whitecube.conf and reloaded with SIGHUP.", NULL);
+		for (int i = 0; i < 4; i++) {
+			int d = stepper(llabels[i], acts[st.logind_idx[i]]);
+			if (d) st.logind_idx[i] = (st.logind_idx[i] + d + 9) % 9;
+		}
+		int d4 = stepper(llabels[4], iacts[st.logind_idx[4]]);
+		if (d4) st.logind_idx[4] = (st.logind_idx[4] + d4 + 6) % 6;
+		int d5 = stepper(llabels[5], isecs[st.logind_idx[5]]);
+		if (d5) st.logind_idx[5] = (st.logind_idx[5] + d5 + 7) % 7;
+		spacer(4);
+		if (button_ex("Apply logind policy", true, false, true))
+			action("Save logind policy", P_PASS, 7, "logind-set",
+				acts[st.logind_idx[0]], acts[st.logind_idx[1]], acts[st.logind_idx[2]], acts[st.logind_idx[3]],
+				iacts[st.logind_idx[4]], isecs[st.logind_idx[5]]);
+		row_end();
+		break;
+	}
+	case 1: { // systemd-journald
+		static const char *const stor[] = {"auto", "persistent", "volatile", "none"};
+		static const char *const maxu[] = {"", "50M", "100M", "250M", "500M", "1G", "2G", "4G"};
+		static const char *const rmax[] = {"", "32M", "64M", "128M", "256M", "512M"};
+		static const char *const ret[]  = {"", "0", "3day", "7day", "14day", "30day", "90day"};
+		static const char *const comp[] = {"yes", "no"};
+		if (tables[T_LOWLEVEL].loaded && tables[T_LOWLEVEL].data && (!st.journald_raw || strcmp(st.journald_raw, tables[T_LOWLEVEL].data))) {
+			st.journald_idx[0] = find_choice(stor, 4, tv(T_LOWLEVEL, "journald", "Storage"));
+			st.journald_idx[1] = find_choice(maxu, 8, tv(T_LOWLEVEL, "journald", "SystemMaxUse"));
+			st.journald_idx[2] = find_choice(rmax, 6, tv(T_LOWLEVEL, "journald", "RuntimeMaxUse"));
+			st.journald_idx[3] = find_choice(ret,  7, tv(T_LOWLEVEL, "journald", "MaxRetentionSec"));
+			st.journald_idx[4] = find_choice(comp, 2, tv(T_LOWLEVEL, "journald", "Compress"));
+			free(st.journald_raw); st.journald_raw = strdup(tables[T_LOWLEVEL].data);
+		}
+		heading("systemd-journald storage & limits");
+		kv("Current disk usage", tv(T_LOWLEVEL, "journald", "disk_usage"), NULL);
+		para("Written atomically to /etc/systemd/journald.conf.d/99-whitecube.conf and restarts systemd-journald.", NULL);
+		int d;
+		d = stepper("Storage mode", stor[st.journald_idx[0]]);
+		if (d) st.journald_idx[0] = (st.journald_idx[0] + d + 4) % 4;
+		d = stepper("Disk cap (SystemMaxUse)", maxu[st.journald_idx[1]][0] ? maxu[st.journald_idx[1]] : "(default)");
+		if (d) st.journald_idx[1] = (st.journald_idx[1] + d + 8) % 8;
+		d = stepper("RAM cap (RuntimeMaxUse)", rmax[st.journald_idx[2]][0] ? rmax[st.journald_idx[2]] : "(default)");
+		if (d) st.journald_idx[2] = (st.journald_idx[2] + d + 6) % 6;
+		d = stepper("Retention (MaxRetentionSec)", ret[st.journald_idx[3]][0] ? ret[st.journald_idx[3]] : "(default)");
+		if (d) st.journald_idx[3] = (st.journald_idx[3] + d + 7) % 7;
+		if (toggle("Compress journal files", st.journald_idx[4] == 0, true))
+			st.journald_idx[4] = st.journald_idx[4] == 0 ? 1 : 0;
+		row_end();
+		if (button_ex("Apply journald config", true, false, true))
+			action("Save journald config", P_PASS, 6, "journald-set",
+				stor[st.journald_idx[0]], maxu[st.journald_idx[1]], rmax[st.journald_idx[2]],
+				ret[st.journald_idx[3]], comp[st.journald_idx[4]]);
+		if (button("Vacuum to 100M")) action("Vacuum journal (100M)", P_PASS, 2, "journal-vacuum", "100M");
+		if (button("Vacuum to 50M")) action("Vacuum journal (50M)", P_PASS, 2, "journal-vacuum", "50M");
+		row_end();
+		break;
+	}
+	case 2: { // PAM Resource Limits
+		if (tables[T_LOWLEVEL].loaded && tables[T_LOWLEVEL].data && (!st.lim_raw || strcmp(st.lim_raw, tables[T_LOWLEVEL].data))) {
+			field_set(&st.lim_nofile, tv(T_LOWLEVEL, "limit", "nofile"));
+			field_set(&st.lim_nproc, tv(T_LOWLEVEL, "limit", "nproc"));
+			field_set(&st.lim_memlock, tv(T_LOWLEVEL, "limit", "memlock"));
+			field_set(&st.lim_core, tv(T_LOWLEVEL, "limit", "core"));
+			free(st.lim_raw); st.lim_raw = strdup(tables[T_LOWLEVEL].data);
+		}
+		heading("Active session limits (rlimit)");
+		for (int i = 0; i < tables[T_LOWLEVEL].n; i++) {
+			struct row *r = &tables[T_LOWLEVEL].rows[i];
+			if (strcmp(r->f[0], "limit")) continue;
+			char cur[128]; snprintf(cur, sizeof(cur), "soft %s / hard %s", r->f[4], r->f[5]);
+			kv(r->f[1], cur, NULL);
+		}
+		heading("Configured overrides (/etc/security/limits.d/99-whitecube.conf)");
+		para("Leave blank to inherit system defaults. Changes take effect at the next login.", NULL);
+		struct { const char *lbl, *ph; struct field *f; } lrows[4] = {
+			{"Open files (nofile)", "e.g. 65536 (1024..1048576)", &st.lim_nofile},
+			{"Max processes (nproc)", "e.g. 32768 (256..262144)", &st.lim_nproc},
+			{"Locked memory (memlock)", "unlimited or KiB", &st.lim_memlock},
+			{"Core dumps (core)", "0 or unlimited", &st.lim_core},
+		};
+		bool lsub = false;
+		for (int i = 0; i < 4; i++) {
+			flow_newline();
+			text(ui.cx, ui.cy + (RH() - F() * 1.25) / 2, lrows[i].lbl, F(), false, C_MUTED, 210 * S);
+			ui.in_row = true; ui.row_x = ui.cx + 220 * S; ui.row_h = RH();
+			lsub |= textfield(lrows[i].f, lrows[i].ph, fmin(ui.cw - 220 * S, 280 * S), false);
+			row_end();
+		}
+		if (button_ex("Save resource limits", true, false, true) || lsub)
+			action("Save resource limits", P_PASS, 5, "limits-set",
+				st.lim_nofile.buf, st.lim_nproc.buf, st.lim_memlock.buf, st.lim_core.buf);
+		row_end();
+		break;
+	}
+	case 3: { // Hosts & /etc/whitecube/config
+		heading("Static hosts (/etc/hosts)");
+		para("Standard loopback entries are protected. Custom entries are saved atomically.", NULL);
+		bool hsub = textfield(&st.host_ip, "IP address (e.g. 192.168.1.50)", 220 * S, false);
+		hsub |= textfield(&st.host_names, "Hostnames (space-separated)", 260 * S, false);
+		if (button_ex("Add host", true, false, st.host_ip.buf[0] && st.host_names.buf[0]) ||
+		    (hsub && st.host_ip.buf[0] && st.host_names.buf[0])) {
+			action("Add hosts entry", P_PASS, 3, "hosts-add", st.host_ip.buf, st.host_names.buf);
+			field_set(&st.host_ip, ""); field_set(&st.host_names, "");
+		}
+		row_end();
+		for (int i = 0; i < tables[T_LOWLEVEL].n; i++) {
+			struct row *r = &tables[T_LOWLEVEL].rows[i];
+			if (strcmp(r->f[0], "host")) continue;
+			bool prot = yes(r->f[3]);
+			flow_newline();
+			rect(ui.cx, ui.cy - 2 * S, ui.cw, 0.5, C_LINE);
+			text(ui.cx, ui.cy + (RH() - F() * 1.25) / 2, r->f[1], F(), true, C_INK, 180 * S);
+			text(ui.cx + 190 * S, ui.cy + (RH() - F() * 1.25) / 2, r->f[2], F(), false, C_MUTED, ui.cw - 310 * S);
+			ui.in_row = true; ui.row_x = ui.cx + ui.cw - 104 * S; ui.row_h = RH();
+			if (prot) badge(ui.row_x, ui.cy + 7 * S, "PROTECTED", C_MUTED);
+			else if (button_ex("Remove", false, true, true)) {
+				char first[128] = "";
+				sscanf(r->f[2], "%127s", first);
+				action("Remove hosts entry", P_PASS, 3, "hosts-remove", r->f[1], first);
+			}
+			row_end();
+		}
+
+		heading("System Whitecube defaults (/etc/whitecube/config)");
+		para("Precedence: your dconf override > ~/.config/whitecube/config > /etc/whitecube/config. Editing here updates the system-wide default layer.", NULL);
+		textfield(&st.sysconf_filter, "Filter system config keys", fmin(ui.cw, 360 * S), false);
+		row_end();
+		const char *sc_cur = "";
+		for (int i = 0; i < tables[T_LOWLEVEL].n; i++) {
+			struct row *r = &tables[T_LOWLEVEL].rows[i];
+			if (strcmp(r->f[0], "sysconf")) continue;
+			if (st.sysconf_filter.buf[0] && !strcasestr(r->f[1], st.sysconf_filter.buf) && !strcasestr(r->f[2], st.sysconf_filter.buf))
+				continue;
+			bool sel = !strcmp(st.sysconf_selected, r->f[1]);
+			if (list_row(r->f[1], r->f[2], sel, NULL)) {
+				copy(st.sysconf_selected, sizeof(st.sysconf_selected), r->f[1]);
+				field_set(&st.sysconf_val, r->f[2]);
+				copy(st.sysconf_loaded_val, sizeof(st.sysconf_loaded_val), r->f[2]);
+			}
+			if (sel) sc_cur = r->f[2];
+		}
+		if (st.sysconf_selected[0]) {
+			if (!strcmp(st.sysconf_val.buf, st.sysconf_loaded_val)) {
+				field_set(&st.sysconf_val, sc_cur);
+				copy(st.sysconf_loaded_val, sizeof(st.sysconf_loaded_val), sc_cur);
+			}
+			spacer(6);
+			text(ui.cx, ui.cy, st.sysconf_selected, F(), true, C_INK, ui.cw);
+			ui.cy += 22 * S;
+			bool scsub = textfield(&st.sysconf_val, "System default value", fmin(ui.cw, 440 * S), false);
+			row_end();
+			if (button_ex("Save system default", true, false, strcmp(st.sysconf_val.buf, sc_cur) != 0) || scsub)
+				action("Save /etc/whitecube/config", P_PASS, 3, "sysconf-set", st.sysconf_selected, st.sysconf_val.buf);
+			if (button_ex("Remove from /etc/whitecube/config", false, true, true))
+				action("Remove system default", P_PASS, 2, "sysconf-reset", st.sysconf_selected);
+			row_end();
+		}
+		break;
+	}
+	}
 }
 
 static void page_updates(void) {
@@ -2191,14 +3646,23 @@ static void page_system(void) {
 
 // ---------------------------------------------------------------- frame
 
+static void expand_tilde_path(const char *in, char *out, size_t cap) {
+	if (in[0] == '~' && (in[1] == '/' || in[1] == 0))
+		snprintf(out, cap, "%s%s", home_dir(), in + 1);
+	else
+		copy(out, cap, in);
+}
+
 static void draw_modal(double W, double H) {
 	ui.modal_first = ui.idc + 1;
-	cairo_set_source_rgba(ui.cr, 0, 0, 0, .35); cairo_paint(ui.cr);
+	cairo_set_source_rgba(ui.cr, 0, 0, 0, .42); cairo_paint(ui.cr);
 	double w = fmin(W - 40, 560 * S), cw = w - 48 * S;
 	double title_h = text_ex(0, 0, modal.title, 18 * S, true, false, NULL, cw, false, NULL);
 	double desc_h = text_ex(0, 0, modal.text, 13 * S, false, false, NULL, cw, true, NULL);
-	int nfields = modal.kind == M_ADD_WIFI ? 2 : (modal.kind == M_PASSWORD ? 1 : 0);
-	double content_h = 20 * S + title_h + 8 * S + desc_h + 14 * S + nfields * (RH() + 10 * S) + 12 * S + RH() + 20 * S;
+	double err_h = modal.err[0] ? text_ex(0, 0, modal.err, 13 * S, true, false, NULL, cw, true, NULL) + 10 * S : 0;
+	int nfields = modal.kind == M_ADD_WIFI ? 2 :
+		(modal.kind == M_PASSWORD || modal.kind == M_PROFILE_EXPORT || modal.kind == M_PROFILE_IMPORT ? 1 : 0);
+	double content_h = 20 * S + title_h + 8 * S + desc_h + 14 * S + err_h + nfields * (RH() + 10 * S) + 12 * S + RH() + 20 * S;
 	double h = fmin(H - 40, fmax(220 * S, content_h));
 	double x = (W - w) / 2, y = (H - h) / 2;
 	rect(x, y, w, h, C_BG); frame_rect(x, y, w, h, C_INK, 2);
@@ -2206,47 +3670,93 @@ static void draw_modal(double W, double H) {
 	ui.cx = x + 24 * S; ui.cy = y + 20 * S; ui.cw = cw; ui.in_row = false; ui.view_top = 0; ui.view_h = H;
 	ui.cy += text(ui.cx, ui.cy, modal.title, 18 * S, true, C_INK, ui.cw) + 8 * S;
 	ui.cy += text_ex(ui.cx, ui.cy, modal.text, 13 * S, false, false, C_MUTED, ui.cw, true, NULL) + 14 * S;
+	if (modal.err[0]) {
+		ui.cy += text_ex(ui.cx, ui.cy, modal.err, 13 * S, true, false, C_BAD, ui.cw, true, NULL) + 10 * S;
+	}
 	bool submit = false;
-	if (modal.kind == M_PASSWORD) { submit |= textfield(&modal.a, "Password", ui.cw, true); row_end(); }
-	if (modal.kind == M_ADD_WIFI) {
+	int first_field_id = -1;
+	bool unlocking = modal.kind == M_PASSWORD && rs.state == ROOT_UNLOCKING;
+	if (modal.kind == M_PASSWORD) {
+		first_field_id = ui.idc + 1;
+		submit |= textfield(&modal.a, "Password", ui.cw, true); row_end();
+	} else if (modal.kind == M_ADD_WIFI) {
+		first_field_id = ui.idc + 1;
 		submit |= textfield(&modal.a, "Network name (SSID)", ui.cw, false); row_end();
 		submit |= textfield(&modal.b, "Passphrase (8-63 characters)", ui.cw, true); row_end();
+	} else if (modal.kind == M_PROFILE_EXPORT || modal.kind == M_PROFILE_IMPORT) {
+		first_field_id = ui.idc + 1;
+		submit |= textfield(&modal.a, "~/whitecube-settings.json", ui.cw, false); row_end();
 	}
 	ui.cy = fmax(ui.cy + 4 * S, y + h - RH() - 20 * S);
-	bool ok = button_ex(modal.ok_label, true, modal.danger, true) || submit;
+	int ok_id = ui.idc + 1;
+	bool ok = (button_ex(unlocking ? "Authenticating…" : modal.ok_label, true, modal.danger, !unlocking) || (submit && !unlocking));
 	bool cancel = button("Cancel");
 	row_end();
+	if (modal.need_focus) {
+		modal.need_focus = false;
+		ui.focus = first_field_id > 0 ? first_field_id : ok_id;
+		ui.focus_visible = (first_field_id < 0);
+		if (first_field_id > 0) request_redraw();
+	}
 	if (ok) {
 		if (modal.kind == M_PASSWORD) {
-			copy(g_password, sizeof(g_password), modal.a.buf); g_have_password = true;
-			explicit_bzero(modal.a.buf, sizeof(modal.a.buf));
-			modal.kind = M_NONE; job_start_pending(&modal.pending);
+			if (!modal.a.buf[0]) {
+				copy(modal.err, sizeof(modal.err), "Enter your password to continue.");
+				modal.need_focus = true;
+			} else {
+				char pw[256]; copy(pw, sizeof(pw), modal.a.buf);
+				explicit_bzero(modal.a.buf, sizeof(modal.a.buf));
+				field_set(&modal.a, "");
+				struct pending p = modal.pending;
+				root_session_unlock(pw, p.used ? &p : NULL);
+				explicit_bzero(pw, sizeof(pw));
+			}
 		} else if (modal.kind == M_CONFIRM) {
-			modal.kind = M_NONE; run_pending(&modal.pending);
+			struct pending p = modal.pending;
+			explicit_bzero(&modal.pending, sizeof(modal.pending));
+			modal.kind = M_NONE; ui.focus = -1;
+			run_pending(&p);
 		} else if (modal.kind == M_ADD_WIFI) {
 			size_t pl = strlen(modal.b.buf);
-			if (!modal.a.buf[0] || strlen(modal.a.buf) > 32) toast("The network name must be 1-32 characters");
-			else if (pl < 8 || pl > 63) toast("The passphrase must be 8-63 characters");
+			if (!modal.a.buf[0] || strlen(modal.a.buf) > 32) copy(modal.err, sizeof(modal.err), "The network name must be 1-32 characters.");
+			else if (pl < 8 || pl > 63) copy(modal.err, sizeof(modal.err), "The passphrase must be 8-63 characters.");
 			else {
 				struct pending p = make_pending("Save network", P_PASS, 1, "net-add");
 				p.chain = C_CONNECT_ADDED;
 				snprintf(p.input, sizeof(p.input), "%s\n%s\n", modal.a.buf, modal.b.buf);
 				explicit_bzero(modal.b.buf, sizeof(modal.b.buf));
-				modal.kind = M_NONE; run_pending(&p);
+				modal.kind = M_NONE; ui.focus = -1;
+				run_pending(&p);
+			}
+		} else if (modal.kind == M_PROFILE_EXPORT || modal.kind == M_PROFILE_IMPORT) {
+			if (!modal.a.buf[0]) {
+				copy(modal.err, sizeof(modal.err), "Enter a destination file path.");
+			} else {
+				char full[PATH_MAX]; expand_tilde_path(modal.a.buf, full, sizeof(full));
+				bool is_exp = modal.kind == M_PROFILE_EXPORT;
+				modal.kind = M_NONE; ui.focus = -1;
+				action(is_exp ? "Export profile" : "Import profile", P_PREFS, 2, is_exp ? "export" : "import", full);
 			}
 		}
-		ui.focus = -1;
+		request_redraw();
 	}
 	if (cancel) {
+		if (modal.kind == M_PASSWORD && rs.state == ROOT_UNLOCKING) root_session_lock(NULL);
 		explicit_bzero(modal.a.buf, sizeof(modal.a.buf)); explicit_bzero(modal.b.buf, sizeof(modal.b.buf));
 		explicit_bzero(&modal.pending, sizeof(modal.pending));
-		modal.kind = M_NONE; ui.focus = -1;
+		modal.err[0] = 0; modal.kind = M_NONE; ui.focus = -1;
+		request_redraw();
 	}
 	ui.cx = save_cx; ui.cy = save_cy; ui.cw = save_cw; ui.view_top = save_top; ui.view_h = save_vh;
 }
 
+static bool page_matches_query(int p, const char *q) {
+	if (!q || !*q) return true;
+	return strcasestr(page_names[p], q) || strcasestr(page_keys[p], q) || strcasestr(page_keywords[p], q);
+}
+
 static void draw_tooltip(double W, double H) {
-	if (g.render_only || ui.active >= 0 || modal.kind != M_NONE || !ui.pointer_inside) return;
+	if (g.render_only || ui.active >= 0 || ui.scroll_drag || modal.kind != M_NONE || !ui.pointer_inside) return;
 	// Hit IDs are layout-local and can change between frames. The pointer
 	// position and current hit determine the tooltip; hover_id is only a
 	// redraw hint, not the tooltip's identity.
@@ -2271,50 +3781,113 @@ static void draw_tooltip(double W, double H) {
 static void draw(cairo_t *cr, double W, double H) {
 	ui.cr = cr; ui.frame_h = H; ui.layout = pango_cairo_create_layout(cr);
 	ui.idc = 0; ui.nhits = 0; ui.edit = NULL; ui.modal_first = 1 << 30;
+	ui.page_dirty = false;
 	settings_palette();
 	rect(0, 0, W, H, C_BG);
 	// Sidebar
-	double sw = 210 * S;
+	double sw = sidebar_w();
 	rect(0, 0, sw, H, C_SIDE);
 	rect(sw - 1.5, 0, 1.5, H, C_INK);
-	double y = 18 * S;
-	text(18 * S, y, "SETTINGS", 13 * S, true, C_INK, 0);
-	y += 34 * S;
-	double side_top = y, side_bottom = H - 42 * S;
-	double side_max = fmax(0, PG_COUNT * 36 * S - (side_bottom - side_top));
-	if (ui.focus_visible && ui.focus >= 1 && ui.focus <= PG_COUNT) {
-		double focused = (ui.focus - 1) * 36 * S;
-		if (focused < ui.sidebar_scroll) ui.sidebar_scroll = focused;
-		if (focused + 34 * S > ui.sidebar_scroll + side_bottom - side_top)
-			ui.sidebar_scroll = focused + 34 * S - (side_bottom - side_top);
+	text(16 * S, 14 * S, "SETTINGS", 13 * S, true, C_INK, 0);
+	double vw = text_w(WHITECUBE_VERSION, 11 * S, false);
+	text(sw - vw - 14 * S, 15 * S, WHITECUBE_VERSION, 11 * S, false, C_MUTED, 0);
+
+	double side_top = 74 * S, side_bottom = H - 68 * S;
+	bool filtering = ui.global_search.buf[0] != 0;
+	double item_y[PG_COUNT] = {0};
+	double total_side_h = 0;
+	int first_match = -1;
+	for (int p = 0; p < PG_COUNT; p++) {
+		if (!page_matches_query(p, ui.global_search.buf)) { item_y[p] = -1; continue; }
+		if (first_match < 0) first_match = p;
+		if (!filtering && sidebar_group_header(p)) total_side_h += (p == 0 ? 16 : 20) * S;
+		item_y[p] = total_side_h;
+		total_side_h += 31.5 * S;
+	}
+	double side_max = fmax(0, total_side_h - (side_bottom - side_top));
+	int track_p = (ui.focus_visible && ui.focus >= 1 && ui.focus <= PG_COUNT && !filtering) ? (ui.focus - 1) : -1;
+	if (track_p >= 0 && item_y[track_p] >= 0) {
+		double fy = item_y[track_p];
+		if (fy < ui.sidebar_scroll) ui.sidebar_scroll = fy;
+		if (fy + 30 * S > ui.sidebar_scroll + side_bottom - side_top)
+			ui.sidebar_scroll = fy + 30 * S - (side_bottom - side_top);
 	}
 	ui.sidebar_scroll = fmax(0, fmin(ui.sidebar_scroll, side_max));
-	cairo_save(cr); cairo_rectangle(cr, 0, side_top, sw, side_bottom - side_top); cairo_clip(cr);
-	y -= ui.sidebar_scroll;
+	cairo_save(cr); cairo_rectangle(cr, 0, side_top, sw - 2, side_bottom - side_top); cairo_clip(cr);
+	double y = side_top - ui.sidebar_scroll;
+	int shown_pages = 0;
 	for (int p = 0; p < PG_COUNT; p++) {
-		double h = 34 * S;
-		int id = add_hit(0, y, sw - 2, h, H_SIDEBAR);
+		if (item_y[p] < 0) continue;
+		shown_pages++;
+		const char *grp = !filtering ? sidebar_group_header(p) : NULL;
+		if (grp) {
+			if (p > 0) y += 4 * S;
+			text(16 * S, y + 1 * S, grp, 10 * S, true, C_MUTED, sw - 24 * S);
+			y += 16 * S;
+		}
+		double h = 30 * S;
+		int id = add_hit_ex(0, y, sw - 2, h, H_SIDEBAR, NULL, true, NULL);
 		bool sel = (int)ui.page == p;
 		if (sel) rect(8 * S, y, sw - 16 * S, h, C_INK);
-		cube(20 * S, y + (h - 12 * S) / 2, 12 * S, sel);
-		if (sel) frame_rect(20 * S, y + (h - 12 * S) / 2, 12 * S, 12 * S, C_WHITE3, 1.5);
-		text(42 * S, y + (h - 14 * S * 1.25) / 2, page_names[p], 14 * S, sel, sel ? C_WHITE3 : C_INK, 0);
+		else if (is_hovered(id)) rect(8 * S, y, sw - 16 * S, h, C_HOVER);
+		cube(18 * S, y + (h - 11 * S) / 2, 11 * S, sel);
+		if (sel) frame_rect(18 * S, y + (h - 11 * S) / 2, 11 * S, 11 * S, C_WHITE3, 1.5);
+		text(38 * S, y + (h - 13.5 * S * 1.25) / 2, page_names[p], 13.5 * S, sel, sel ? C_WHITE3 : C_INK, sw - 48 * S);
 		focus_ring(8 * S, y, sw - 16 * S, h, id);
 		if (ui.clicked == id) {
 			ui.clicked = -1;
 			if ((int)ui.page != p) { ui.page = p; ui.focus = -1; refresh_page(false); }
 		}
-		y += h + 2 * S;
+		y += h + 1.5 * S;
 	}
+	if (!shown_pages) text(18 * S, side_top + 10 * S, "No matching pages", 12.5 * S, false, C_MUTED, sw - 28 * S);
 	cairo_restore(cr);
 	if (side_max > 0) {
-		double track = side_bottom - side_top, thumb = track * track / (PG_COUNT * 36 * S);
-		rect(sw - 5 * S, side_top + (track - thumb) * ui.sidebar_scroll / side_max, 2 * S, thumb, C_MUTED);
+		double track = side_bottom - side_top, thumb = fmax(24 * S, track * track / total_side_h);
+		rect(sw - 5 * S, side_top + (track - thumb) * ui.sidebar_scroll / side_max, 2.5 * S, thumb, C_MUTED);
 	}
-	text(18 * S, H - 25 * S, "Ctrl+PgUp / PgDn", 10 * S, false, C_MUTED, sw - 30 * S);
-	int busy = 0;
-	for (int i = 0; i < MAXJOBS; i++) busy += jobs[i].used && jobs[i].table < 0;
-	if (busy) text(18 * S, H - 42 * S, "Working…", 13 * S, false, C_MUTED, sw - 30 * S);
+
+	// Global search box in sidebar header (registered after page items so sidebar IDs remain 1..PG_COUNT)
+	ui.global_search_id = ui.idc + 1;
+	if (textfield_at(&ui.global_search, "Search… (Ctrl+K)", 10 * S, 38 * S, sw - 20 * S, 28 * S, false, true,
+			 "Filter settings pages by name or keyword (e.g. sysctl, ufw, grub, sudo, wifi). Press Enter to jump.") && first_match >= 0) {
+		ui.page = first_match; ui.focus = -1; refresh_page(false);
+	}
+
+	// Root status pill pinned in sidebar footer
+	rect(0, H - 64 * S, sw - 1.5, 1, C_LINE);
+	const char *rlabel = "Root: Checking…";
+	const char *rtip = "Administrator access status. Click to unlock or manage root access.";
+	const double *rcol = C_MUTED;
+	switch (rs.state) {
+	case ROOT_DIRECT:      rlabel = "Root: Active (uid 0)"; rcol = C_GOOD; rtip = "Running directly as root."; break;
+	case ROOT_NOPASSWD:    rlabel = "Root: Ready (sudo)";   rcol = C_GOOD; rtip = "Passwordless sudo is active. Click to inspect root & sudoers settings."; break;
+	case ROOT_UNLOCKED:    rlabel = "Root: Unlocked · Lock";rcol = C_GOOD; rtip = "Administrator session is unlocked (auto-locks after 10 min idle). Click to lock now."; break;
+	case ROOT_UNLOCKING:   rlabel = "Root: Unlocking…";     rcol = C_WARN; rtip = "Authenticating administrator session…"; break;
+	case ROOT_LOCKED:      rlabel = "Root: Locked · Unlock";rcol = C_WARN; rtip = "Click to unlock administrator access once for this session."; break;
+	case ROOT_UNAVAILABLE: rlabel = "Root: Unavailable";    rcol = C_BAD;  rtip = "sudo or root helper is unavailable. Click to view diagnostics."; break;
+	default: break;
+	}
+	double px = 10 * S, py = H - 56 * S, pw = sw - 20 * S, ph = 28 * S;
+	ui.root_pill_id = add_hit_ex(px, py, pw, ph, H_BUTTON, rtip, true, NULL);
+	rect(px, py, pw, ph, is_hovered(ui.root_pill_id) ? C_HOVER : C_SURFACE);
+	frame_rect(px, py, pw, ph, rcol, 1.3);
+	rect(px + 8 * S, py + (ph - 9 * S) / 2, 9 * S, 9 * S, rcol);
+	text(px + 23 * S, py + (ph - 12 * S * 1.25) / 2, rlabel, 12 * S, true, C_INK, pw - 28 * S);
+	focus_ring(px, py, pw, ph, ui.root_pill_id);
+	if (ui.clicked == ui.root_pill_id) {
+		ui.clicked = -1;
+		if (rs.state == ROOT_UNLOCKED) root_session_lock("Administrator access locked");
+		else if (rs.state == ROOT_LOCKED || rs.state == ROOT_UNKNOWN) open_password_modal(NULL, NULL);
+		else { ui.page = PG_USERS; ui.focus = -1; refresh_page(true); }
+	}
+	const char *busy_lbl = active_action_label();
+	if (busy_lbl) {
+		char working[128]; snprintf(working, sizeof(working), "Working: %s…", busy_lbl);
+		text(12 * S, H - 22 * S, working, 11 * S, true, C_WARN, sw - 22 * S);
+	} else {
+		text(12 * S, H - 22 * S, "Ctrl+K Search · F5 Refresh", 10 * S, false, C_MUTED, sw - 22 * S);
+	}
 
 	// Content (scrolled, clipped)
 	double top = 0, left = sw + 32 * S;
@@ -2322,8 +3895,20 @@ static void draw(cairo_t *cr, double W, double H) {
 	cairo_save(cr);
 	cairo_rectangle(cr, sw, 0, W - sw, H); cairo_clip(cr);
 	double scroll = ui.scroll[ui.page];
-	ui.cx = left; ui.cw = fmin(W - left - 32 * S, 900 * S); ui.cy = 24 * S - scroll; ui.in_row = false;
-	ui.cy += text(ui.cx, ui.cy, page_names[ui.page], 26 * S, true, C_INK, 0) + 6 * S;
+	ui.cx = left; ui.cw = fmin(W - left - 36 * S, 920 * S); ui.cy = 24 * S - scroll; ui.in_row = false;
+	double hdr_y = ui.cy;
+	double title_w = 0;
+	double title_h = text_ex(ui.cx, ui.cy, page_names[ui.page], 26 * S, true, false, C_INK, ui.cw - 140 * S, false, &title_w);
+	/* Right-aligned compact refresh button on header row */
+	double rbw = text_w("Refresh", 12.5 * S, false) + 22 * S, rbh = 28 * S;
+	double rbx = ui.cx + ui.cw - rbw, rby = hdr_y + 3 * S;
+	int ref_id = add_hit_tip(rbx, rby, rbw, rbh, H_BUTTON, "Reload current page data (F5 or Ctrl+R)");
+	rect(rbx, rby, rbw, rbh, is_hovered(ref_id) ? C_HOVER : C_SURFACE);
+	frame_rect(rbx, rby, rbw, rbh, C_LINE, 1.2);
+	text(rbx + 11 * S, rby + (rbh - 12.5 * S * 1.25) / 2, "Refresh", 12.5 * S, false, C_INK, 0);
+	focus_ring(rbx, rby, rbw, rbh, ref_id);
+	if (ui.clicked == ref_id) { ui.clicked = -1; load(T_ROOT, P_USER, 1, "root-status"); refresh_page(true); }
+	ui.cy = hdr_y + title_h + 8 * S;
 	switch (ui.page) {
 	case PG_NETWORK: page_network(); break;
 	case PG_DISPLAY: page_display(); break;
@@ -2337,26 +3922,37 @@ static void draw(cairo_t *cr, double W, double H) {
 	case PG_USERS: page_users(); break;
 	case PG_UPDATES: page_updates(); break;
 	case PG_SYSTEM: page_system(); break;
+	case PG_KERNEL: page_kernel(); break;
+	case PG_LOWLEVEL: page_lowlevel(); break;
 	case PG_POINTER: page_pointer(); break;
 	case PG_BUS: page_bus(); break;
 	case PG_ADVANCED: page_advanced(); break;
 	default: break;
 	}
+	if (ui.page_dirty) badge(ui.cx + title_w + 14 * S, hdr_y + 7 * S, "UNSAVED", C_WARN);
 	flow_newline();
-	ui.content_h = ui.cy + scroll + 40 * S;
+	ui.content_h = ui.cy + scroll + 48 * S;
 	cairo_restore(cr);
 	double max_scroll = fmax(0, ui.content_h - H);
 	if (ui.scroll[ui.page] > max_scroll) { ui.scroll[ui.page] = max_scroll; request_redraw(); }
-	if (max_scroll > 0) { // scroll indicator
-		double th = H * H / ui.content_h, ty = (H - th) * ui.scroll[ui.page] / max_scroll;
-		rect(W - 5 * S, ty, 3 * S, th, C_LINE);
+	if (max_scroll > 0) { // interactive content scrollbar
+		double th = fmax(32 * S, H * H / ui.content_h);
+		double ty = (H - th) * ui.scroll[ui.page] / max_scroll;
+		bool sb_hot = ui.scroll_drag || ui.sb_hover;
+		double barw = sb_hot ? 6 * S : 3.5 * S;
+		rect(W - barw - 3 * S, ty, barw, th, sb_hot ? C_MUTED : C_LINE);
 	}
-	// Toast
+	// Toast (color-coded by severity, click to dismiss)
+	ui.toast_w = 0;
 	if (ui.toast[0] && now_s() < ui.toast_until) {
-		double tw = fmin(text_w(ui.toast, 14 * S, false) + 32 * S, W - sw - 40 * S), th = 40 * S;
-		double tx = sw + (W - sw - tw) / 2, ty = H - th - 20 * S;
+		double tw = fmin(text_w(ui.toast, 14 * S, false) + 40 * S, W - sw - 40 * S), th = 42 * S;
+		double tx = sw + (W - sw - tw) / 2, ty = H - th - 18 * S;
+		ui.toast_x = tx; ui.toast_y = ty; ui.toast_w = tw; ui.toast_h = th;
+		const double *accent = ui.toast_kind == TOAST_OK ? C_GOOD : ui.toast_kind == TOAST_ERR ? C_BAD : C_LINE;
 		rect(tx, ty, tw, th, C_INK);
-		text(tx + 16 * S, ty + (th - 14 * S * 1.25) / 2, ui.toast, 14 * S, false, C_WHITE3, tw - 32 * S);
+		rect(tx, ty, 5 * S, th, accent);
+		frame_rect(tx, ty, tw, th, accent, 1);
+		text(tx + 18 * S, ty + (th - 14 * S * 1.25) / 2, ui.toast, 14 * S, false, C_WHITE3, tw - 30 * S);
 	}
 	if (modal.kind != M_NONE) draw_modal(W, H);
 	draw_tooltip(W, H);
@@ -2397,11 +3993,12 @@ static void redraw(void) {
 // ------------------------------------------------------------------ input
 
 static struct hit *hit_at(double x, double y) {
+	double sw = sidebar_w();
 	for (int i = ui.nhits - 1; i >= 0; i--) {
 		struct hit *h = &ui.hits[i];
 		if (modal.kind != M_NONE && h->id < ui.modal_first) continue;
-		if (modal.kind == M_NONE && h->kind == H_SIDEBAR && (y < 52 * S || y >= g.h - 42 * S)) continue;
-		if (modal.kind == M_NONE && h->kind != H_SIDEBAR && (x < 210 * S || y < 0 || y >= g.h)) continue;
+		if (modal.kind == M_NONE && h->kind == H_SIDEBAR && (y < 74 * S || y >= g.h - 68 * S)) continue;
+		if (modal.kind == M_NONE && h->kind != H_SIDEBAR && !h->in_sidebar && (x < sw || y < 0 || y >= g.h)) continue;
 		if (x >= h->x && x < h->x + h->w && y >= h->y && y < h->y + h->h) return h;
 	}
 	return NULL;
@@ -2409,14 +4006,22 @@ static struct hit *hit_at(double x, double y) {
 static void update_hover(void) {
 	ui.pointer_inside = true;
 	struct hit *hit = hit_at(g.px, g.py);
-	int id = hit && hit->tip && *hit->tip ? hit->id : -1;
-	if (id != ui.hover_id) { ui.hover_id = id; request_redraw(); }
+	int wid = hit ? hit->id : -1;
+	int tid = hit && hit->tip && *hit->tip ? hit->id : -1;
+	bool sbh = modal.kind == M_NONE && ui.content_h > g.h && g.px >= g.w - 14 * S && g.px <= g.w;
+	if (wid != ui.hover_widget || tid != ui.hover_id || sbh != ui.sb_hover) {
+		ui.hover_widget = wid;
+		ui.hover_id = tid;
+		ui.sb_hover = sbh;
+		request_redraw();
+	}
 }
 static void focus_move(int dir) {
 	int best = -1;
 	int lo = modal.kind != M_NONE ? ui.modal_first : 1;
 	int ids[MAXHITS], n = 0;
-	for (int i = 0; i < ui.nhits; i++) if (ui.hits[i].id >= lo) ids[n++] = ui.hits[i].id;
+	for (int i = 0; i < ui.nhits; i++)
+		if (ui.hits[i].id >= lo) ids[n++] = ui.hits[i].id;
 	if (!n) return;
 	// hits are recorded in id order
 	int cur = -1;
@@ -2424,7 +4029,7 @@ static void focus_move(int dir) {
 	best = cur < 0 ? (dir > 0 ? 0 : n - 1) : (cur + dir + n) % n;
 	ui.focus = ids[best]; ui.focus_visible = true;
 	// keep the focused widget in view
-	for (int i = 0; i < ui.nhits; i++) if (ui.hits[i].id == ui.focus && ui.hits[i].kind != H_SIDEBAR && modal.kind == M_NONE) {
+	for (int i = 0; i < ui.nhits; i++) if (ui.hits[i].id == ui.focus && ui.hits[i].kind != H_SIDEBAR && !ui.hits[i].in_sidebar && modal.kind == M_NONE) {
 		struct hit *h = &ui.hits[i];
 		if (h->y < 0) ui.scroll[ui.page] += h->y - 20 * S;
 		else if (h->y + h->h > g.h) ui.scroll[ui.page] += h->y + h->h - g.h + 20 * S;
@@ -2435,44 +4040,94 @@ static struct hit *focused_hit(void) {
 	for (int i = 0; i < ui.nhits; i++) if (ui.hits[i].id == ui.focus) return &ui.hits[i];
 	return NULL;
 }
-static void erase_last_word(char *buf) {
-	size_t len = strlen(buf);
-	while (len > 0 && buf[len - 1] == ' ') len--;
-	while (len > 0 && buf[len - 1] != ' ') {
-		while (len > 0 && ((unsigned char)buf[len - 1] & 0xC0) == 0x80) len--;
-		if (len > 0) len--;
-	}
-	buf[len] = 0;
+static void erase_word_at(struct field *f) {
+	field_sync(f);
+	int pos = f->cursor, end = pos;
+	while (pos > 0 && f->buf[pos - 1] == ' ') pos--;
+	while (pos > 0 && f->buf[pos - 1] != ' ') pos = utf8_prev(f->buf, pos);
+	memmove(f->buf + pos, f->buf + end, strlen(f->buf + end) + 1);
+	f->cursor = pos; f->select_all = false; f->tracked_hash = field_hash(f->buf);
+}
+static int word_left(const char *s, int pos) {
+	while (pos > 0 && s[pos - 1] == ' ') pos--;
+	while (pos > 0 && s[pos - 1] != ' ') pos = utf8_prev(s, pos);
+	return pos;
+}
+static int word_right(const char *s, int pos) {
+	int len = (int)strlen(s);
+	while (pos < len && s[pos] != ' ') pos = utf8_next(s, pos);
+	while (pos < len && s[pos] == ' ') pos++;
+	return pos;
 }
 static void key_press(xkb_keysym_t sym, const char *utf8, bool ctrl, bool shift) {
 	struct hit *fh = focused_hit();
 	bool in_field = fh && fh->kind == H_FIELD && ui.edit;
 	if (sym == XKB_KEY_Escape) {
 		if (modal.kind != M_NONE) {
+			if (modal.kind == M_PASSWORD && rs.state == ROOT_UNLOCKING) root_session_lock(NULL);
 			explicit_bzero(modal.a.buf, sizeof(modal.a.buf)); explicit_bzero(modal.b.buf, sizeof(modal.b.buf));
-		explicit_bzero(&modal.pending, sizeof(modal.pending));
-			modal.kind = M_NONE; ui.focus = -1;
+			explicit_bzero(&modal.pending, sizeof(modal.pending));
+			modal.err[0] = 0; modal.kind = M_NONE; ui.focus = -1;
+		} else if (ui.global_search.buf[0] && ui.focus == ui.global_search_id) {
+			field_set(&ui.global_search, "");
 		} else if (ui.focus >= 0) ui.focus = -1;
 		else g.closed = true;
 	} else if (sym == XKB_KEY_Tab || sym == XKB_KEY_ISO_Left_Tab) focus_move(shift || sym == XKB_KEY_ISO_Left_Tab ? -1 : 1);
-	else if (modal.kind == M_NONE && ctrl && (sym == XKB_KEY_Page_Down || sym == XKB_KEY_Page_Up)) {
+	else if (modal.kind == M_NONE && ((ctrl && (sym == XKB_KEY_k || sym == XKB_KEY_K)) || (!in_field && sym == XKB_KEY_slash))) {
+		if (ui.global_search_id > 0) { ui.focus = ui.global_search_id; ui.focus_visible = false; ui.global_search.select_all = true; }
+	} else if (modal.kind == M_NONE && (sym == XKB_KEY_F5 || (ctrl && (sym == XKB_KEY_r || sym == XKB_KEY_R)))) {
+		load(T_ROOT, P_USER, 1, "root-status"); refresh_page(true);
+	} else if (modal.kind == M_NONE && ctrl && (sym == XKB_KEY_Page_Down || sym == XKB_KEY_Page_Up)) {
 		ui.page = (ui.page + (sym == XKB_KEY_Page_Down ? 1 : PG_COUNT - 1)) % PG_COUNT; ui.focus = -1; refresh_page(false);
 	} else if (modal.kind == M_NONE && (sym == XKB_KEY_Page_Down || sym == XKB_KEY_Page_Up)) {
 		ui.scroll[ui.page] += (sym == XKB_KEY_Page_Down ? 1 : -1) * g.h * .8;
 		if (ui.scroll[ui.page] < 0) ui.scroll[ui.page] = 0;
 	} else if (in_field) {
-		struct field *f = ui.edit; size_t len = strlen(f->buf);
+		struct field *f = ui.edit;
+		field_sync(f);
+		int len = (int)strlen(f->buf);
 		if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter) ui.submit = ui.focus;
-		else if (sym == XKB_KEY_BackSpace) {
-			if (ctrl) f->buf[0] = 0;
-			else { while (len > 0 && ((unsigned char)f->buf[len - 1] & 0xC0) == 0x80) len--; if (len > 0) len--; f->buf[len] = 0; }
-		} else if (sym == XKB_KEY_Delete || (ctrl && (sym == XKB_KEY_u || sym == XKB_KEY_U))) {
-			f->buf[0] = 0;
+		else if (sym == XKB_KEY_Left) {
+			f->cursor = ctrl ? word_left(f->buf, f->cursor) : utf8_prev(f->buf, f->cursor);
+			f->select_all = false;
+		} else if (sym == XKB_KEY_Right) {
+			f->cursor = ctrl ? word_right(f->buf, f->cursor) : utf8_next(f->buf, f->cursor);
+			f->select_all = false;
+		} else if (sym == XKB_KEY_Home) {
+			f->cursor = 0; f->select_all = false;
+		} else if (sym == XKB_KEY_End || (ctrl && (sym == XKB_KEY_e || sym == XKB_KEY_E))) {
+			f->cursor = len; f->select_all = false;
+		} else if (ctrl && (sym == XKB_KEY_a || sym == XKB_KEY_A)) {
+			f->select_all = (len > 0); f->cursor = len;
+		} else if (sym == XKB_KEY_BackSpace) {
+			if (ctrl || f->select_all) { field_set(f, ""); }
+			else if (f->cursor > 0) {
+				int prev = utf8_prev(f->buf, f->cursor);
+				memmove(f->buf + prev, f->buf + f->cursor, (size_t)(len - f->cursor + 1));
+				f->cursor = prev;
+				f->tracked_hash = field_hash(f->buf);
+			}
+		} else if (sym == XKB_KEY_Delete) {
+			if (f->select_all || f->cursor >= len) { field_set(f, ""); }
+			else {
+				int next = utf8_next(f->buf, f->cursor);
+				memmove(f->buf + f->cursor, f->buf + next, (size_t)(len - next + 1));
+				f->tracked_hash = field_hash(f->buf);
+			}
+		} else if (ctrl && (sym == XKB_KEY_u || sym == XKB_KEY_U)) {
+			field_set(f, "");
 		} else if (ctrl && (sym == XKB_KEY_w || sym == XKB_KEY_W)) {
-			erase_last_word(f->buf);
+			if (f->select_all) field_set(f, "");
+			else erase_word_at(f);
 		} else if (utf8 && (unsigned char)utf8[0] >= 0x20 && utf8[0] != 0x7f && !ctrl) {
+			if (f->select_all) { field_set(f, ""); len = 0; }
 			size_t add = strlen(utf8);
-			if (len + add < sizeof(f->buf)) memcpy(f->buf + len, utf8, add + 1);
+			if ((size_t)len + add < sizeof(f->buf)) {
+				memmove(f->buf + f->cursor + add, f->buf + f->cursor, (size_t)(len - f->cursor + 1));
+				memcpy(f->buf + f->cursor, utf8, add);
+				f->cursor += (int)add;
+				f->tracked_hash = field_hash(f->buf);
+			}
 		}
 	} else if (sym == XKB_KEY_Return || sym == XKB_KEY_KP_Enter || sym == XKB_KEY_space) {
 		if (fh) ui.clicked = ui.focus;
@@ -2571,32 +4226,63 @@ static void ptr_enter(void *d, struct wl_pointer *p, uint32_t serial, struct wl_
 	g.px = wl_fixed_to_double(x); g.py = wl_fixed_to_double(y); set_cursor(serial); update_hover();
 }
 static void ptr_leave(void *d, struct wl_pointer *p, uint32_t serial, struct wl_surface *s) {
-	if (ui.pointer_inside || ui.hover_id != -1) request_redraw();
+	if (ui.pointer_inside || ui.hover_id != -1 || ui.hover_widget != -1 || ui.sb_hover) request_redraw();
 	ui.pointer_inside = false;
 	ui.hover_id = -1;
+	ui.hover_widget = -1;
+	ui.sb_hover = false;
+}
+static void scroll_from_pointer_y(double py) {
+	double max_scroll = fmax(0, ui.content_h - g.h);
+	if (max_scroll <= 0) return;
+	double th = fmax(32 * S, g.h * g.h / ui.content_h);
+	double track = fmax(1, g.h - th);
+	double t = (py - th / 2) / track;
+	if (t < 0) t = 0;
+	if (t > 1) t = 1;
+	ui.scroll[ui.page] = t * max_scroll;
 }
 static void ptr_motion(void *d, struct wl_pointer *p, uint32_t time, wl_fixed_t x, wl_fixed_t y) {
 	g.px = wl_fixed_to_double(x); g.py = wl_fixed_to_double(y);
 	update_hover();
-	if (ui.active >= 0) { ui.drag_x = g.px; request_redraw(); }
+	if (ui.scroll_drag) { scroll_from_pointer_y(g.py); request_redraw(); }
+	else if (ui.active >= 0) { ui.drag_x = g.px; request_redraw(); }
 }
 static void ptr_button(void *d, struct wl_pointer *p, uint32_t serial, uint32_t time, uint32_t button, uint32_t state) {
 	if (button != BTN_LEFT) return;
 	if (state == WL_POINTER_BUTTON_STATE_PRESSED) {
 		stop_repeat();
 		if (g.compose) xkb_compose_state_reset(g.compose);
+		if (ui.toast_w > 0 && modal.kind == M_NONE &&
+		    g.px >= ui.toast_x && g.px <= ui.toast_x + ui.toast_w &&
+		    g.py >= ui.toast_y && g.py <= ui.toast_y + ui.toast_h) {
+			ui.toast[0] = 0; ui.toast_until = 0; request_redraw(); return;
+		}
+		if (modal.kind == M_NONE && ui.content_h > g.h && g.px >= g.w - 14 * S && g.px <= g.w) {
+			ui.scroll_drag = true;
+			scroll_from_pointer_y(g.py);
+			request_redraw();
+			return;
+		}
 		struct hit *h = hit_at(g.px, g.py);
 		ui.focus_visible = false;
 		if (!h) { ui.focus = -1; request_redraw(); return; }
 		ui.focus = h->id;
 		if (h->kind == H_SLIDER) { ui.active = h->id; ui.drag_x = g.px; }
-		else if (h->kind != H_FIELD) ui.clicked = h->id;
-	} else if (ui.active >= 0) { ui.released = ui.active; ui.active = -1; }
+		else if (h->kind == H_FIELD && h->field_ref) {
+			h->field_ref->select_all = false;
+			h->field_ref->cursor = (int)strlen(h->field_ref->buf);
+			h->field_ref->cursor_init = true;
+		} else if (h->kind != H_FIELD) ui.clicked = h->id;
+	} else {
+		if (ui.scroll_drag) ui.scroll_drag = false;
+		if (ui.active >= 0) { ui.released = ui.active; ui.active = -1; }
+	}
 	request_redraw();
 }
 static void ptr_axis(void *d, struct wl_pointer *p, uint32_t time, uint32_t axis, wl_fixed_t value) {
 	if (axis != WL_POINTER_AXIS_VERTICAL_SCROLL || modal.kind != M_NONE) return;
-	if (g.px < 210 * S) ui.sidebar_scroll += wl_fixed_to_double(value) * 3;
+	if (g.px < sidebar_w()) ui.sidebar_scroll += wl_fixed_to_double(value) * 3;
 	else ui.scroll[ui.page] += wl_fixed_to_double(value) * 3;
 	if (ui.scroll[ui.page] < 0) ui.scroll[ui.page] = 0;
 	request_redraw();
@@ -2653,25 +4339,44 @@ static const struct wl_registry_listener reg_listener = { reg_global, reg_remove
 
 static int page_from_name(const char *n) {
 	for (int i = 0; i < PG_COUNT; i++) if (!strcasecmp(n, page_keys[i])) return i;
+	if (!strcasecmp(n, "sysctl") || !strcasecmp(n, "grub") || !strcasecmp(n, "boot") || !strcasecmp(n, "hardware")) return PG_KERNEL;
+	if (!strcasecmp(n, "limits") || !strcasecmp(n, "logind") || !strcasecmp(n, "journald") || !strcasecmp(n, "hosts")) return PG_LOWLEVEL;
+	if (!strcasecmp(n, "root") || !strcasecmp(n, "sudo")) return PG_USERS;
 	return -1;
 }
-static bool any_job(void) { for (int i = 0; i < MAXJOBS; i++) if (jobs[i].used) return true; return false; }
+static bool any_job(void) {
+	if (rs.state == ROOT_UNLOCKING || rs.has_active || rs.q_count > 0) return true;
+	for (int i = 0; i < MAXJOBS; i++) if (jobs[i].used) return true;
+	return false;
+}
 static void pump_jobs(int timeout_ms) {
-	struct pollfd fds[MAXJOBS * 2]; struct job *owner[MAXJOBS * 2]; int n = 0;
+	struct pollfd fds[MAXJOBS * 2 + 2]; struct job *owner[MAXJOBS * 2 + 2]; int n = 0;
+	int rs_start = -1;
+	if (rs.out_fd >= 0 || rs.err_fd >= 0) {
+		rs_start = n;
+		if (rs.out_fd >= 0) { fds[n] = (struct pollfd){rs.out_fd, POLLIN, 0}; owner[n++] = NULL; }
+		if (rs.err_fd >= 0) { fds[n] = (struct pollfd){rs.err_fd, POLLIN, 0}; owner[n++] = NULL; }
+	}
 	for (int i = 0; i < MAXJOBS; i++) {
 		if (!jobs[i].used) continue;
 		if (jobs[i].out >= 0) { fds[n] = (struct pollfd){jobs[i].out, POLLIN, 0}; owner[n++] = &jobs[i]; }
 		if (jobs[i].err >= 0) { fds[n] = (struct pollfd){jobs[i].err, POLLIN, 0}; owner[n++] = &jobs[i]; }
 	}
 	if (n && poll(fds, n, timeout_ms) > 0) {
-		for (int i = 0; i < n; i++) if (fds[i].revents && owner[i]->used) job_read(owner[i]);
+		for (int i = 0; i < n; i++) {
+			if (!fds[i].revents) continue;
+			if (owner[i]) { if (owner[i]->used) job_read(owner[i]); }
+			else if (rs_start >= 0) root_session_read();
+		}
 	} else if (!n && any_job() && timeout_ms > 0) {
 		poll(NULL, 0, timeout_ms < 5 ? timeout_ms : 5);
 	}
+	if (rs.state == ROOT_UNLOCKING || rs.state == ROOT_UNLOCKED) root_session_read();
 	for (int i = 0; i < MAXJOBS; i++) if (jobs[i].used) job_read(&jobs[i]);
 }
 
 static void cleanup_settings(void) {
+	root_session_lock(NULL);
 	explicit_bzero(g_password, sizeof(g_password));
 	g_have_password = false;
 	explicit_bzero(modal.a.buf, sizeof(modal.a.buf));
@@ -2697,6 +4402,10 @@ static void cleanup_settings(void) {
 	}
 	fonts_free();
 	pref_metas_free();
+	free(st.grub_raw); st.grub_raw = NULL;
+	free(st.logind_raw); st.logind_raw = NULL;
+	free(st.journald_raw); st.journald_raw = NULL;
+	free(st.lim_raw); st.lim_raw = NULL;
 	for (int i = 0; i < 2; i++) {
 		if (g.bufs[i].cs) cairo_surface_destroy(g.bufs[i].cs);
 		if (g.bufs[i].wb) wl_buffer_destroy(g.bufs[i].wb);
@@ -2775,6 +4484,7 @@ static int render_png(int page, const char *path, int W, int H) {
 		}
 	}
 	ui.page = page;
+	load(T_ROOT, P_USER, 1, "root-status");
 	refresh_page(true);
 	if (page == PG_NETWORK) { st.scanned = false; }
 	double deadline = now_s() + 25;
@@ -2807,6 +4517,8 @@ int main(int argc, char **argv) {
 	signal(SIGPIPE, SIG_IGN);
 	signal(SIGCHLD, SIG_DFL);
 	find_privacy_helper();
+	find_user_helper();
+	if (geteuid() == 0) rs.state = ROOT_DIRECT;
 	char exe[PATH_MAX]; ssize_t exe_n = readlink("/proc/self/exe", exe, sizeof(exe)-1);
 	if (exe_n > 0) {
 		exe[exe_n] = 0; char *parent = g_path_get_dirname(exe);
@@ -2827,8 +4539,12 @@ int main(int argc, char **argv) {
 			return 0;
 		} else if (!strcmp(argv[i], "--section") && i + 1 < argc) {
 			const char *section = argv[++i]; bool found = false;
+			static const char *const ksec[] = {"sysctl", "cpu", "modules", "boot"};
+			static const char *const lsec[] = {"logind", "journald", "limits", "hosts"};
 			for (int j = 0; j < 5; j++) if (!strcmp(section, privacy_section_keys[j])) { ui.privacy_section = j; found = true; }
-			if (!found) { fprintf(stderr, "unknown privacy section %s\n", section); return 2; }
+			for (int j = 0; j < 4; j++) if (!strcmp(section, ksec[j])) { ui.kernel_section = j; found = true; }
+			for (int j = 0; j < 4; j++) if (!strcmp(section, lsec[j])) { ui.lowlevel_section = j; found = true; }
+			if (!found) { fprintf(stderr, "unknown section %s\n", section); return 2; }
 		}
 		else if (!strcmp(argv[i], "--page") && i + 1 < argc) { int p = page_from_name(argv[++i]); if (p >= 0) start_page = p; else { fprintf(stderr, "unknown page %s\n", argv[i]); return 2; } }
 		else if (!strcmp(argv[i], "--render") && i + 2 < argc) {
@@ -2886,18 +4602,21 @@ int main(int argc, char **argv) {
 	struct itimerspec tick = { {2, 0}, {2, 0} };
 	timerfd_settime(tick_fd, 0, &tick, NULL);
 	poll_external_settings();
+	load(T_ROOT, P_USER, 1, "root-status");
 	refresh_page(true);
 
 	while (!g.closed) {
 		while (wl_display_prepare_read(g.display) != 0) wl_display_dispatch_pending(g.display);
 		if (g.dirty) { redraw(); }
 		wl_display_flush(g.display);
-		struct pollfd fds[4 + MAXJOBS * 2]; struct job *owner[4 + MAXJOBS * 2] = {0}; int n = 0;
+		struct pollfd fds[6 + MAXJOBS * 2]; struct job *owner[6 + MAXJOBS * 2] = {0}; int n = 0;
 		fds[n++] = (struct pollfd){wl_display_get_fd(g.display), POLLIN, 0};
 		fds[n++] = (struct pollfd){tick_fd, POLLIN, 0};
 		fds[n++] = (struct pollfd){g.repeat_fd, POLLIN, 0};
-		int sig_idx = -1;
+		int sig_idx = -1, rs_out_idx = -1, rs_err_idx = -1;
 		if (sfd >= 0) { sig_idx = n; fds[n++] = (struct pollfd){sfd, POLLIN, 0}; }
+		if (rs.out_fd >= 0) { rs_out_idx = n; fds[n++] = (struct pollfd){rs.out_fd, POLLIN, 0}; }
+		if (rs.err_fd >= 0) { rs_err_idx = n; fds[n++] = (struct pollfd){rs.err_fd, POLLIN, 0}; }
 		int poll_start = n, poll_ms = -1;
 		for (int i = 0; i < MAXJOBS; i++) {
 			if (!jobs[i].used) continue;
@@ -2911,6 +4630,8 @@ int main(int argc, char **argv) {
 		// reasons to sweep every job. Pointer and Wayland wakeups must not waitpid() repeatedly.
 		bool jobs_dirty = poll_result <= 0 || fds[1].revents ||
 			(sig_idx >= 0 && fds[sig_idx].revents);
+		bool rs_dirty = (rs_out_idx >= 0 && fds[rs_out_idx].revents) ||
+			(rs_err_idx >= 0 && fds[rs_err_idx].revents) || jobs_dirty;
 		if (fds[0].revents & POLLIN) wl_display_read_events(g.display);
 		else wl_display_cancel_read(g.display);
 		if (fds[0].revents & (POLLERR | POLLHUP)) break;
@@ -2918,6 +4639,8 @@ int main(int argc, char **argv) {
 		uint64_t ticks;
 		if (fds[1].revents & POLLIN && read(tick_fd, &ticks, sizeof(ticks)) > 0) {
 			if (poll_external_settings()) request_redraw();
+			if (rs.state == ROOT_UNLOCKED && !rs.has_active && now_s() - rs.last_used >= ROOT_IDLE_LIMIT)
+				root_session_lock("Administrator access locked after 10 min idle");
 			refresh_page(false);
 			if (ui.toast[0] && now_s() >= ui.toast_until) { ui.toast[0] = 0; request_redraw(); }
 		}
@@ -2929,6 +4652,7 @@ int main(int argc, char **argv) {
 				if (si.ssi_signo != SIGCHLD) g.closed = true;
 			}
 		}
+		if (rs_dirty && (rs.state == ROOT_UNLOCKING || rs.state == ROOT_UNLOCKED)) root_session_read();
 		for (int i = poll_start; i < n; i++) if (fds[i].revents && owner[i] && owner[i]->used) jobs_dirty = true;
 		if (jobs_dirty) for (int i = 0; i < MAXJOBS; i++) if (jobs[i].used) job_read(&jobs[i]);
 	}

@@ -169,8 +169,109 @@ static void test_text_input(void) {
 	handle_key(xkb_keymap_key_by_name(g.keymap, "AC11") - 8);
 	handle_key(xkb_keymap_key_by_name(g.keymap, "AD03") - 8);
 	assert(!strcmp(field.buf, "é"));
+	// Cursor movement, mid-string insert/delete, Home/End, Ctrl+Left/Right, Ctrl+A
+	field_set(&field, "alpha beta");
+	key_press(XKB_KEY_Home, NULL, false, false); assert(field.cursor == 0);
+	key_press(XKB_KEY_Right, NULL, true, false); assert(field.cursor == 6); // after "alpha "
+	key_press(XKB_KEY_NoSymbol, "X", false, false);
+	assert(!strcmp(field.buf, "alpha Xbeta") && field.cursor == 7);
+	key_press(XKB_KEY_Delete, NULL, false, false); // mid-string Delete removes char at cursor
+	assert(!strcmp(field.buf, "alpha Xeta") && field.cursor == 7);
+	key_press(XKB_KEY_Left, NULL, true, false); assert(field.cursor == 6);
+	key_press(XKB_KEY_a, NULL, true, false); assert(field.select_all);
+	key_press(XKB_KEY_NoSymbol, "ok", false, false);
+	assert(!strcmp(field.buf, "ok") && !field.select_all && field.cursor == 2);
 	xkb_state_unref(g.xstate); xkb_keymap_unref(g.keymap); xkb_compose_state_unref(g.compose); xkb_context_unref(g.xkb);
 	g.xkb = NULL; g.keymap = NULL; g.xstate = NULL; g.compose = NULL; ui.edit = NULL; ui.nhits = 0; ui.focus = -1;
+}
+
+static void test_root_session_and_lowlevel_pages(void) {
+	// JSON RPC helpers
+	bool ready = false; int id = 0;
+	assert(json_get_bool("{\"ready\": true, \"pid\": 42}", "ready", &ready) && ready);
+	assert(json_get_int("{\"id\": 17, \"ok\": false}", "id", &id) && id == 17);
+	char *decoded = json_get_string_alloc("{\"stdout\":\"line1\\tval\\nline2 \\\"q\\\"\"}", "stdout");
+	assert(decoded && !strcmp(decoded, "line1\tval\nline2 \"q\""));
+	free(decoded);
+
+	// Root state transitions from root-status table
+	rs.state = ROOT_UNKNOWN;
+	table_set(&tables[T_ROOT],
+		"root\tsudo_ok\tyes\nroot\thelper_state\tok\nroot\tin_sudo_group\tyes\n"
+		"root\tadmin_groups\tsudo\nroot\tsudoers_state\tabsent\nroot\tnopasswd_root\tno\n"
+		"root\tnopasswd_free\tno\nroot\tvisudo_ok\tyes\n");
+	root_sync_from_table();
+	assert(rs.state == ROOT_LOCKED);
+	table_set(&tables[T_ROOT],
+		"root\tsudo_ok\tyes\nroot\thelper_state\tok\nroot\tnopasswd_root\tyes\n"
+		"root\tsudoers_verified\thardened\n");
+	root_sync_from_table();
+	assert(rs.state == ROOT_NOPASSWD && !strcmp(rs.sudoers_state, "hardened"));
+	table_set(&tables[T_ROOT], "root\tsudo_ok\tno\nroot\thelper_state\tmissing\n");
+	rs.state = ROOT_UNKNOWN;
+	root_sync_from_table();
+	assert(rs.state == ROOT_UNAVAILABLE);
+	rs.state = ROOT_LOCKED;
+
+	// Global search matching & page aliases
+	assert(page_from_name("kernel") == PG_KERNEL && page_from_name("sysctl") == PG_KERNEL && page_from_name("grub") == PG_KERNEL);
+	assert(page_from_name("lowlevel") == PG_LOWLEVEL && page_from_name("limits") == PG_LOWLEVEL && page_from_name("hosts") == PG_LOWLEVEL);
+	assert(page_from_name("root") == PG_USERS && page_from_name("sudo") == PG_USERS);
+	assert(page_matches_query(PG_KERNEL, "bbr") && page_matches_query(PG_KERNEL, "swappiness"));
+	assert(page_matches_query(PG_LOWLEVEL, "journald") && page_matches_query(PG_LOWLEVEL, "nofile"));
+	assert(page_matches_query(PG_FIREWALL, "lockdown") && page_matches_query(PG_USERS, "sudoers"));
+	assert(!page_matches_query(PG_SOUND, "grub"));
+
+	// Render Kernel, Lowlevel, Firewall (with needs_root banner), Users, and Password modal auto-focus
+	g.w = 1100; g.h = 760; S = 1.0;
+	cairo_surface_t *surface = cairo_image_surface_create(CAIRO_FORMAT_ARGB32, g.w, g.h);
+	cairo_t *cr = cairo_create(surface);
+	table_set(&tables[T_KERNEL],
+		"sysctl\tvm.swappiness\t10\t10\tvm\tSwap tendency\n"
+		"cc_avail\tcubic bbr\n"
+		"cpu\tgovernor\tperformance\ncpu\tgovernors\tperformance powersave\n"
+		"cpu\tturbo\ton\ncpu\tsmt\ton\n"
+		"vuln\tmeltdown\tNot affected\n"
+		"mod\twireguard\t102400\t0\t\n"
+		"boot\tcmdline\tquiet\nboot\tgrub_avail\tyes\nboot\tgrub_timeout\t5\nboot\tgrub_cmdline\tquiet\n");
+	ui.page = PG_KERNEL;
+	for (int sec = 0; sec < 4; sec++) {
+		ui.kernel_section = sec;
+		draw(cr, g.w, g.h);
+		assert(cairo_status(cr) == CAIRO_STATUS_SUCCESS && ui.nhits > PG_COUNT + 4);
+	}
+	table_set(&tables[T_LOWLEVEL],
+		"logind\tHandleLidSwitch\tlock\n"
+		"journald\tStorage\tpersistent\njournald\tdisk_usage\t42M\n"
+		"limit\tnofile\t65536\t65536\t1024\t524288\n"
+		"host\t127.0.0.1\tlocalhost\tyes\nhost\t10.0.0.2\tlab.local\tno\n"
+		"sysconf\ttab_w\t160\n");
+	ui.page = PG_LOWLEVEL;
+	for (int sec = 0; sec < 4; sec++) {
+		ui.lowlevel_section = sec;
+		draw(cr, g.w, g.h);
+		assert(cairo_status(cr) == CAIRO_STATUS_SUCCESS && ui.nhits > PG_COUNT + 4);
+	}
+	// Root-needed banner renders cleanly when a privileged read requires auth
+	tables[T_FW].loaded = true; tables[T_FW].needs_root = true;
+	copy(tables[T_FW].err, sizeof(tables[T_FW].err), "Administrator access required.");
+	ui.page = PG_FIREWALL;
+	draw(cr, g.w, g.h);
+	assert(cairo_status(cr) == CAIRO_STATUS_SUCCESS && ui.nhits > PG_COUNT + 5);
+	tables[T_FW].needs_root = false;
+
+	// Password modal auto-focuses its field and displays inline error message
+	open_password_modal(NULL, "Incorrect password — please try again.");
+	assert(modal.kind == M_PASSWORD && modal.need_focus);
+	draw(cr, g.w, g.h);
+	assert(!modal.need_focus && ui.focus >= ui.modal_first);
+	struct hit *fh = focused_hit();
+	assert(fh && fh->kind == H_FIELD);
+	key_press(XKB_KEY_Escape, NULL, false, false);
+	assert(modal.kind == M_NONE && !modal.err[0]);
+
+	cairo_destroy(cr); cairo_surface_destroy(surface);
+	rs.state = ROOT_UNKNOWN; ui.kernel_section = 0; ui.lowlevel_section = 0;
 }
 
 static void test_launch_errors(void) {
@@ -189,7 +290,7 @@ static void test_launch_errors(void) {
 	// A hung helper or a helper that closes pipes before exiting never freezes the UI and times out cleanly.
 	char saved_prefs[512]; copy(saved_prefs, sizeof(saved_prefs), preferences_helper);
 	copy(preferences_helper, sizeof(preferences_helper), "/bin/sh");
-	char hang_args[2][256] = {"-c", "exec >/dev/null 2>&1; sleep 10"};
+	char hang_args[2][FIELD_CAP] = {"-c", "exec >/dev/null 2>&1; sleep 10"};
 	char overlong_input[13000]; memset(overlong_input, 'a', sizeof(overlong_input) - 1); overlong_input[sizeof(overlong_input) - 1] = 0;
 	ui.toast[0] = 0;
 	assert(job_launch(-1, "Hung helper", P_PREFS, C_NONE, overlong_input, 2, hang_args));
@@ -250,6 +351,7 @@ int main(int argc, char **argv) {
 	assert(wc_prefs_init());
 	test_config(); test_navigation(); test_theme(); test_accessibility_and_display(); test_advanced();
 	test_text_input();
+	test_root_session_and_lowlevel_pages();
 	test_launch_errors();
 	test_tooltips();
 	char *ver_argv[] = {"cube-settings", "--version", NULL};

@@ -14,10 +14,15 @@ import fcntl
 import grp
 import importlib.machinery
 import importlib.util
+import io
+import ipaddress
 import json
 import os
 import pwd
 import re
+import resource
+import select
+import shutil
 import stat
 import subprocess
 import sys
@@ -27,6 +32,8 @@ import time
 from pathlib import Path
 
 CUBE_NET = "/usr/bin/cube-net"
+NET_SWITCH = "/usr/libexec/whitecube/whitecube-net-switch"
+HELPER_PATH = Path("/usr/libexec/whitecube/cube-settings-helper")
 UFW_DEFAULTS = Path("/etc/default/ufw")
 ZONEINFO = Path("/usr/share/zoneinfo")
 XKB_LIST = Path("/usr/share/X11/xkb/rules/evdev.lst")
@@ -35,10 +42,120 @@ POWER = Path("/sys/class/power_supply")
 HOSTNAME = Path("/etc/hostname")
 HOSTS = Path("/etc/hosts")
 BUS_CONF = Path("/etc/whitecube/bus.conf")
+SYS_WHITECUBE_CONF = Path("/etc/whitecube/config")
 LOCALTIME = Path("/etc/localtime")
 TIMEZONE = Path("/etc/timezone")
 KEYBOARD = Path("/etc/default/keyboard")
 SYSTEM_LOCK = Path("/run/lock/whitecube-settings.lock")
+SYSCTL_FILE = Path("/etc/sysctl.d/99-whitecube.conf")
+MODULES_LOAD_FILE = Path("/etc/modules-load.d/whitecube.conf")
+MODPROBE_BLACKLIST_FILE = Path("/etc/modprobe.d/whitecube-blacklist.conf")
+LOGIND_DROPIN = Path("/etc/systemd/logind.conf.d/99-whitecube.conf")
+LOGIND_BASE = Path("/etc/systemd/logind.conf")
+JOURNALD_DROPIN = Path("/etc/systemd/journald.conf.d/99-whitecube.conf")
+JOURNALD_BASE = Path("/etc/systemd/journald.conf")
+LIMITS_FILE = Path("/etc/security/limits.d/99-whitecube.conf")
+GRUB_DEFAULT = Path("/etc/default/grub")
+SUDOERS_FILE = Path("/etc/sudoers.d/whitecube-settings")
+BACKUP_ROOT = Path("/var/backups/whitecube")
+CPUFREQ_ROOT = Path("/sys/devices/system/cpu")
+PROC_SYS = Path("/proc/sys")
+PROC_MODULES = Path("/proc/modules")
+PROC_SWAPS = Path("/proc/swaps")
+PROC_CMDLINE = Path("/proc/cmdline")
+SESSION_IDLE_TIMEOUT = 600
+
+# Curated low-level sysctl tunables: key -> (group, kind, spec, description)
+SYSCTL_SPECS = {
+    "vm.swappiness":                    ("vm",  "int",    (0, 200),             "Swap tendency (0=avoid, 60=default, 100+=aggressive)"),
+    "vm.vfs_cache_pressure":            ("vm",  "int",    (0, 500),             "Inode/dentry cache reclaim pressure (100=default)"),
+    "vm.dirty_ratio":                   ("vm",  "int",    (0, 80),              "Max % RAM for synchronous dirty writeback (0=bytes mode)"),
+    "vm.dirty_background_ratio":        ("vm",  "int",    (0, 50),              "% RAM to start background dirty writeback (0=bytes mode)"),
+    "vm.overcommit_memory":             ("vm",  "choice", ("0", "1", "2"),      "Memory overcommit (0=heuristic, 1=always, 2=strict)"),
+    "net.ipv4.ip_forward":              ("net", "choice", ("0", "1"),           "IPv4 packet forwarding for routing/containers"),
+    "net.ipv4.tcp_syncookies":          ("net", "choice", ("0", "1"),           "TCP SYN flood protection"),
+    "net.ipv6.conf.all.disable_ipv6":   ("net", "choice", ("0", "1"),           "Disable IPv6 across interfaces"),
+    "net.core.default_qdisc":           ("net", "choice", ("fq_codel", "fq", "pfifo_fast", "cake"), "Default packet queueing discipline"),
+    "net.ipv4.tcp_congestion_control":  ("net", "cc",     (),                   "Active TCP congestion control algorithm"),
+    "kernel.dmesg_restrict":            ("sec", "choice", ("0", "1"),           "Restrict kernel log (dmesg) to privileged users"),
+    "kernel.kptr_restrict":             ("sec", "choice", ("0", "1", "2"),      "Hide kernel pointers (0=off, 1=non-root, 2=all)"),
+    "kernel.unprivileged_bpf_disabled": ("sec", "choice", ("0", "1", "2"),      "Restrict unprivileged eBPF (1=disabled, 2=locked)"),
+    "kernel.sysrq":                     ("sec", "int",    (0, 511),             "Magic SysRq bitmask (0=off, 1=all, 176=safe)"),
+    "fs.inotify.max_user_watches":      ("sec", "int",    (8192, 1048576),      "Max inotify file watches per user"),
+    "fs.file-max":                      ("sec", "int",    (65536, 104857600),   "System-wide max open file descriptors"),
+}
+
+SYSCTL_PRESETS = {
+    "balanced": {
+        "vm.swappiness": "60",
+        "vm.vfs_cache_pressure": "100",
+        "vm.dirty_ratio": "20",
+        "vm.dirty_background_ratio": "10",
+        "net.ipv4.tcp_syncookies": "1",
+        "net.core.default_qdisc": "fq_codel",
+        "kernel.dmesg_restrict": "1",
+        "kernel.kptr_restrict": "1",
+        "fs.inotify.max_user_watches": "524288",
+    },
+    "lowlatency": {
+        "vm.swappiness": "10",
+        "vm.vfs_cache_pressure": "50",
+        "vm.dirty_ratio": "10",
+        "vm.dirty_background_ratio": "5",
+        "net.core.default_qdisc": "fq",
+        "fs.inotify.max_user_watches": "524288",
+    },
+    "hardened": {
+        "net.ipv4.tcp_syncookies": "1",
+        "net.ipv4.ip_forward": "0",
+        "kernel.dmesg_restrict": "1",
+        "kernel.kptr_restrict": "2",
+        "kernel.unprivileged_bpf_disabled": "1",
+        "kernel.sysrq": "0",
+    },
+}
+
+SYSCONF_KEYS = frozenset({
+    "tab_w", "tab_h", "grid_step", "bg", "grid", "tabbar", "border", "unfocused",
+    "terminal", "launcher", "browser_cmd", "settings_cmd", "help_cmd",
+    "chat_cmd", "chat_app_id", "scripts_cmd", "scripts_app_id",
+    "xkb_model", "xkb_layout", "xkb_variant", "xkb_options",
+    "repeat_rate", "repeat_delay",
+    "privacy_hide_titles", "privacy_hide_network", "privacy_remember_layout",
+    "privacy_save_titles", "privacy_clipboard", "privacy_clear_clipboard_on_lock",
+    "privacy_lock_minutes",
+    "pointer_speed", "natural_scroll", "left_handed", "tap_to_click", "disable_while_typing",
+    "clock_format", "clock_seconds",
+    "audio", "gpu_power_save", "cosmos",
+})
+
+LOGIND_ACTIONS = ("default", "ignore", "poweroff", "reboot", "halt", "suspend", "hibernate", "hybrid-sleep", "lock")
+LOGIND_IDLE_ACTIONS = ("default", "ignore", "lock", "suspend", "hibernate", "poweroff")
+LOGIND_IDLE_SECS = ("default", "5min", "10min", "15min", "30min", "1h", "2h")
+JOURNALD_STORAGE = ("auto", "persistent", "volatile", "none")
+JOURNALD_MAX_USE = ("", "50M", "100M", "250M", "500M", "1G", "2G", "4G")
+JOURNALD_RUNTIME_MAX = ("", "32M", "64M", "128M", "256M", "512M")
+JOURNALD_RETENTION = ("", "0", "3day", "7day", "14day", "30day", "90day")
+JOURNALD_VACUUM_SIZES = ("50M", "100M", "250M", "500M")
+HARDENED_SUDOERS = (
+    "# Installed by cube-settings: pinned passwordless reads/power/brightness/wifi-connect.\n"
+    "# Every other privileged change requires your password.\n"
+    "Cmnd_Alias CUBE_FREE = /usr/libexec/whitecube/cube-settings-helper services, "
+    "/usr/libexec/whitecube/cube-settings-helper firewall, "
+    "/usr/libexec/whitecube/cube-settings-helper net-scan, \\\n"
+    "\t/usr/libexec/whitecube/cube-settings-helper net-reconnect, "
+    "/usr/libexec/whitecube/cube-settings-helper net-connect "
+    "[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]"
+    "[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f], \\\n"
+    "\t/usr/libexec/whitecube/cube-settings-helper brightness [0-9], "
+    "/usr/libexec/whitecube/cube-settings-helper brightness [0-9][0-9], "
+    "/usr/libexec/whitecube/cube-settings-helper brightness 100, \\\n"
+    "\t/usr/libexec/whitecube/cube-settings-helper power-action suspend, "
+    "/usr/libexec/whitecube/cube-settings-helper power-action reboot, "
+    "/usr/libexec/whitecube/cube-settings-helper power-action poweroff\n"
+    "%sudo ALL=(root) /usr/libexec/whitecube/cube-settings-helper\n"
+    "%sudo ALL=(root) NOPASSWD: CUBE_FREE\n"
+)
 
 # Services the panel may change. Anything else is shown read-only or not at all.
 SERVICES = {
@@ -126,19 +243,23 @@ def require_root():
 
 def caller():
     """The desktop user: SUDO_UID when elevated via sudo, otherwise ourselves.
-    
-    Requires SUDO_UID to be set when running as root (via sudo).
-    Fails if SUDO_UID is missing or invalid when euid=0.
+
+    Requires SUDO_UID to be set when elevated via sudo (ruid != 0, euid == 0) or
+    when invoked with euid == 0 and SUDO_UID unset while not logged in as root.
     """
     if os.geteuid() == 0:
         sudo_uid = os.environ.get("SUDO_UID")
-        if not sudo_uid or not sudo_uid.isdigit():
-            fail("SUDO_UID not set or invalid; this helper must be run via sudo from the desktop user.")
-        uid = int(sudo_uid)
-        try:
-            return pwd.getpwuid(uid)
-        except KeyError:
-            fail(f"SUDO_UID={uid} does not correspond to a valid user.")
+        if sudo_uid:
+            if not sudo_uid.isdigit():
+                fail("SUDO_UID not set or invalid; this helper must be run via sudo from the desktop user.")
+            uid = int(sudo_uid)
+            try:
+                return pwd.getpwuid(uid)
+            except KeyError:
+                fail(f"SUDO_UID={uid} does not correspond to a valid user.")
+        if os.getuid() == 0 and not os.environ.get("SUDO_USER"):
+            return pwd.getpwuid(0)
+        fail("SUDO_UID not set or invalid; this helper must be run via sudo from the desktop user.")
     return pwd.getpwuid(os.getuid())
 
 
@@ -464,6 +585,28 @@ def firewall():
             rules = True
         elif rules and line.strip():
             emit("rule", line.strip())
+    numbered = run("/usr/sbin/ufw", "status", "numbered", timeout=10).stdout
+    for line in numbered.splitlines():
+        match = re.match(r"^\[\s*(\d+)\]\s+(.*)$", line.strip())
+        if match:
+            emit("ufw_num", match.group(1), match.group(2).strip())
+    if os.access(NET_SWITCH, os.X_OK):
+        res = run(NET_SWITCH, "status", "--json", timeout=10)
+        if res.returncode == 0 and res.stdout.strip():
+            try:
+                data = json.loads(res.stdout)
+                emit("lockdown",
+                     "locked" if data.get("locked") else "open",
+                     "yes" if data.get("persistent") else "no",
+                     "no" if data.get("loopback_allowed") is False else "yes",
+                     data.get("summary", ""))
+            except json.JSONDecodeError:
+                emit("lockdown", "unknown", "no", "yes", "Could not parse net-switch status")
+        else:
+            detail = (res.stderr or res.stdout).strip().splitlines()[-1] if (res.stderr or res.stdout).strip() else "unavailable"
+            emit("lockdown", "unknown", "no", "yes", detail)
+    else:
+        emit("lockdown", "unavailable", "no", "yes", "whitecube-net-switch is not installed")
 
 
 def net_scan():
@@ -794,6 +937,8 @@ def bus():
     except OSError:
         file_patterns = []
     emit("bus", "allow-file-patterns", " ".join(file_patterns))
+    bus_state = run("/usr/bin/systemctl", "--user", "is-active", "whitecube-bus.service", timeout=5).stdout.strip()
+    emit("bus", "service", bus_state or "unknown")
 
 
 def bus_set(socket, audit, seccomp, insecure, allow_file, allows, file_patterns):
@@ -849,21 +994,1018 @@ def bus_set(socket, audit, seccomp, insecure, allow_file, allows, file_patterns)
     emit("ok", "bus", socket, audit, seccomp, insecure, allow_file)
 
 
+# ------------------------------------------- root access & persistent session
+
+def sudoers_classify(text):
+    """Classify /etc/sudoers.d/whitecube-settings contents."""
+    if not text or not text.strip():
+        return "empty"
+    has_free = "Cmnd_Alias CUBE_FREE" in text
+    has_pass = f"%sudo ALL=(root) {HELPER_PATH}" in text
+    legacy_markers = (
+        f"{HELPER_PATH} net-add",
+        f"{HELPER_PATH} net-forget *",
+        f"{HELPER_PATH} net-connect *",
+        f"{HELPER_PATH} brightness *",
+        f"{HELPER_PATH} power-action *",
+    )
+    if any(marker in text for marker in legacy_markers):
+        return "legacy"
+    if has_free and has_pass:
+        return "hardened"
+    return "custom"
+
+
+def inspect_sudoers():
+    try:
+        return sudoers_classify(SUDOERS_FILE.read_text(encoding="utf-8", errors="replace"))
+    except FileNotFoundError:
+        return "absent"
+    except PermissionError:
+        return "restricted"
+    except OSError:
+        return "unreadable"
+
+
+def root_status():
+    """User-level diagnostic of root access readiness (never prompts for password)."""
+    uid = os.getuid()
+    euid = os.geteuid()
+    account = pwd.getpwuid(uid)
+    emit("root", "uid", uid)
+    emit("root", "euid", euid)
+    emit("root", "user", account.pw_name)
+    sudo_ok = os.access("/usr/bin/sudo", os.X_OK)
+    emit("root", "sudo_ok", "yes" if sudo_ok else "no")
+    helper_state = "missing"
+    try:
+        info = HELPER_PATH.stat()
+        if stat.S_ISREG(info.st_mode) and os.access(HELPER_PATH, os.X_OK):
+            if info.st_uid == 0 and not (info.st_mode & 0o022):
+                helper_state = "ok"
+            else:
+                helper_state = "insecure"
+    except OSError:
+        helper_state = "missing"
+    emit("root", "helper_state", helper_state)
+    user_groups = {grp.getgrgid(account.pw_gid).gr_name}
+    for group_entry in grp.getgrall():
+        if account.pw_name in group_entry.gr_mem:
+            user_groups.add(group_entry.gr_name)
+    admin_groups = sorted(user_groups & {"sudo", "wheel", "admin", "root"})
+    emit("root", "in_sudo_group", "yes" if (euid == 0 or admin_groups) else "no")
+    emit("root", "admin_groups", " ".join(admin_groups))
+    emit("root", "sudoers_state", inspect_sudoers())
+    nopasswd_root = False
+    nopasswd_free = False
+    helper_stale = False
+    if euid == 0:
+        nopasswd_root = True
+        nopasswd_free = True
+    elif sudo_ok and helper_state == "ok":
+        probe = run("/usr/bin/sudo", "-n", "--", str(HELPER_PATH), "check-root", timeout=5)
+        if probe.returncode == 0:
+            nopasswd_root = True
+            nopasswd_free = True
+            for line in probe.stdout.splitlines():
+                parts = line.split("\t")
+                if len(parts) >= 4 and parts[0] == "ok" and parts[1] == "root":
+                    emit("root", "sudoers_verified", parts[3])
+        elif "usage: cube-settings-helper" in (probe.stderr or ""):
+            nopasswd_root = True
+            nopasswd_free = True
+            helper_stale = True
+        else:
+            free_probe = run("/usr/bin/sudo", "-n", "--", str(HELPER_PATH), "services", timeout=5)
+            nopasswd_free = free_probe.returncode == 0
+    emit("root", "nopasswd_root", "yes" if nopasswd_root else "no")
+    emit("root", "nopasswd_free", "yes" if nopasswd_free else "no")
+    emit("root", "helper_stale", "yes" if helper_stale else "no")
+    emit("root", "net_switch", "yes" if os.access(NET_SWITCH, os.X_OK) else "no")
+    emit("root", "visudo_ok", "yes" if os.access("/usr/sbin/visudo", os.X_OK) else "no")
+    emit("root", "grub_ok", "yes" if (GRUB_DEFAULT.is_file() and os.access("/usr/sbin/update-grub", os.X_OK)) else "no")
+
+
+def check_root():
+    require_root()
+    who = caller()
+    emit("ok", "root", who.pw_uid, inspect_sudoers())
+
+
+def sudoers_install():
+    """Validate and atomically install the hardened /etc/sudoers.d/whitecube-settings."""
+    require_root()
+    if not os.access("/usr/sbin/visudo", os.X_OK):
+        fail("/usr/sbin/visudo is unavailable; cannot validate sudoers rule.")
+    SUDOERS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    with system_config_lock():
+        fd, tmp_name = tempfile.mkstemp(prefix=".whitecube-settings-", dir=SUDOERS_FILE.parent)
+        temporary = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                stream.write(HARDENED_SUDOERS)
+                stream.flush()
+                os.fsync(stream.fileno())
+            if os.geteuid() == 0:
+                os.chown(temporary, 0, 0)
+            os.chmod(temporary, 0o440)
+            check = run("/usr/sbin/visudo", "-c", "-f", str(temporary), timeout=10)
+            if check.returncode != 0:
+                detail = (check.stderr or check.stdout).strip().splitlines()[-1] if (check.stderr or check.stdout).strip() else "syntax error"
+                fail(f"visudo rejected sudoers rule: {detail}")
+            if SUDOERS_FILE.is_file() and not SUDOERS_FILE.is_symlink():
+                backup_dir = BACKUP_ROOT / f"sudoers-{time.strftime('%Y%m%d-%H%M%S')}"
+                backup_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+                shutil.copy2(SUDOERS_FILE, backup_dir / "whitecube-settings")
+            os.replace(temporary, SUDOERS_FILE)
+            sync_directory(SUDOERS_FILE.parent)
+        finally:
+            temporary.unlink(missing_ok=True)
+    audit_log("sudoers-install", "hardened")
+    emit("ok", "sudoers-install", "hardened")
+
+
+# ------------------------------------------- kernel, sysctl, CPU, modules, boot
+
+def _sysctl_proc_path(key):
+    return PROC_SYS.joinpath(*key.split("."))
+
+
+def _read_sysctl_conf(path):
+    values = {}
+    if not path.is_file():
+        return values
+    try:
+        text = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return values
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or line.startswith(";") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        key, val = key.strip(), val.strip()
+        if key:
+            values[key] = val
+    return values
+
+
+def _available_congestion_controls():
+    raw = read(PROC_SYS / "net/ipv4/tcp_available_congestion_control")
+    return [tok for tok in raw.split() if re.fullmatch(r"[a-z0-9_-]{1,32}", tok)]
+
+
+def _validate_sysctl(key, value):
+    if not re.fullmatch(r"(?:vm|net|kernel|fs)\.[a-z0-9_]+(?:\.[a-z0-9_-]+)*", key) or len(key) > 96 or ".." in key:
+        fail("Sysctl key must start with vm., net., kernel., or fs.")
+    if not value or len(value) > 128 or not re.fullmatch(r"[A-Za-z0-9_.:/-]+(?:\s+[A-Za-z0-9_.:/-]+)*", value):
+        fail(f"Invalid value for {key}")
+    target = _sysctl_proc_path(key)
+    if not target.is_file():
+        fail(f"{key} is not exposed by this kernel")
+    if key in SYSCTL_SPECS:
+        _, kind, spec, _ = SYSCTL_SPECS[key]
+        if kind == "int":
+            if not re.fullmatch(r"-?\d+", value):
+                fail(f"{key} must be an integer ({spec[0]}..{spec[1]})")
+            num = int(value)
+            if not (spec[0] <= num <= spec[1]):
+                fail(f"{key} must be between {spec[0]} and {spec[1]}")
+        elif kind == "choice":
+            if value not in spec:
+                fail(f"{key} must be one of: {', '.join(spec)}")
+        elif kind == "cc":
+            avail = _available_congestion_controls()
+            if avail and value not in avail:
+                fail(f"{key} must be one of: {', '.join(avail)}")
+
+
+def _render_sysctl_file(entries):
+    lines = ["# Managed by cube-settings (Kernel & Hardware page)."]
+    for key in sorted(entries):
+        lines.append(f"{key} = {entries[key]}")
+    return "\n".join(lines) + "\n"
+
+
+def _cpufreq_dir():
+    for candidate in (CPUFREQ_ROOT / "cpu0/cpufreq", CPUFREQ_ROOT / "cpufreq/policy0"):
+        if candidate.is_dir():
+            return candidate
+    return None
+
+
+def _parse_grub_default(text):
+    timeout = ""
+    cmdline = ""
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("GRUB_TIMEOUT="):
+            timeout = stripped.split("=", 1)[1].strip().strip("\"'")
+        elif stripped.startswith("GRUB_CMDLINE_LINUX_DEFAULT="):
+            cmdline = stripped.split("=", 1)[1].strip().strip("\"'")
+    return timeout, cmdline
+
+
+def kernel():
+    persisted = _read_sysctl_conf(SYSCTL_FILE)
+    seen = set()
+    for key, (group, _kind, _spec, desc) in SYSCTL_SPECS.items():
+        seen.add(key)
+        p = _sysctl_proc_path(key)
+        live = read(p, "") if p.is_file() else "unavailable"
+        emit("sysctl", key, live, persisted.get(key, ""), group, desc)
+    for key in sorted(persisted):
+        if key in seen:
+            continue
+        p = _sysctl_proc_path(key)
+        live = read(p, "") if p.is_file() else "unavailable"
+        emit("sysctl", key, live, persisted[key], "custom", "Custom Whitecube sysctl override")
+    emit("cc_avail", " ".join(_available_congestion_controls()))
+
+    cpufreq = _cpufreq_dir()
+    if cpufreq:
+        emit("cpu", "governor", read(cpufreq / "scaling_governor", "unavailable"))
+        emit("cpu", "governors", read(cpufreq / "scaling_available_governors", ""))
+        emit("cpu", "epp", read(cpufreq / "energy_performance_preference", "unavailable"))
+        emit("cpu", "epps", read(cpufreq / "energy_performance_available_preferences", ""))
+        emit("cpu", "cur_khz", read(cpufreq / "scaling_cur_freq", ""))
+    else:
+        emit("cpu", "governor", "unavailable")
+        emit("cpu", "governors", "")
+        emit("cpu", "epp", "unavailable")
+        emit("cpu", "epps", "")
+        emit("cpu", "cur_khz", "")
+    no_turbo = CPUFREQ_ROOT / "intel_pstate/no_turbo"
+    boost = CPUFREQ_ROOT / "cpufreq/boost"
+    if no_turbo.is_file():
+        emit("cpu", "turbo", "off" if read(no_turbo) == "1" else "on")
+    elif boost.is_file():
+        emit("cpu", "turbo", "on" if read(boost) == "1" else "off")
+    else:
+        emit("cpu", "turbo", "unavailable")
+    smt = CPUFREQ_ROOT / "smt/control"
+    emit("cpu", "smt", read(smt, "unavailable") if smt.is_file() else "unavailable")
+
+    vuln_dir = CPUFREQ_ROOT / "vulnerabilities"
+    if vuln_dir.is_dir():
+        for entry in sorted(vuln_dir.iterdir()):
+            if entry.is_file():
+                emit("vuln", entry.name, read(entry))
+
+    if PROC_SWAPS.is_file():
+        for line in read(PROC_SWAPS).splitlines()[1:]:
+            parts = line.split()
+            if len(parts) >= 5:
+                size_mb = int(parts[2]) // 1024 if parts[2].isdigit() else 0
+                used_mb = int(parts[3]) // 1024 if parts[3].isdigit() else 0
+                emit("swap", parts[0], parts[1], f"{size_mb} MiB", f"{used_mb} MiB", parts[4])
+
+    if PROC_MODULES.is_file():
+        mods = []
+        for line in read(PROC_MODULES).splitlines():
+            parts = line.split()
+            if len(parts) >= 3:
+                holders = parts[3].rstrip(",") if len(parts) >= 4 and parts[3] != "-" else ""
+                mods.append((parts[0], parts[1], parts[2], holders))
+        mods.sort(key=lambda item: item[0])
+        for name, size, count, holders in mods[:250]:
+            emit("mod", name, size, count, holders)
+
+    if MODULES_LOAD_FILE.is_file():
+        for line in read(MODULES_LOAD_FILE).splitlines():
+            item = line.strip()
+            if item and not item.startswith("#"):
+                emit("modload", item)
+
+    if MODPROBE_BLACKLIST_FILE.is_file():
+        bl = set()
+        for line in read(MODPROBE_BLACKLIST_FILE).splitlines():
+            parts = line.strip().split()
+            if len(parts) >= 2 and parts[0] == "blacklist":
+                bl.add(parts[1])
+        for item in sorted(bl):
+            emit("modblack", item)
+
+    emit("boot", "cmdline", read(PROC_CMDLINE))
+    grub_text = read(GRUB_DEFAULT) if GRUB_DEFAULT.is_file() else ""
+    timeout, cmdline = _parse_grub_default(grub_text)
+    emit("boot", "grub_avail", "yes" if (GRUB_DEFAULT.is_file() and os.access("/usr/sbin/update-grub", os.X_OK)) else "no")
+    emit("boot", "grub_timeout", timeout)
+    emit("boot", "grub_cmdline", cmdline)
+
+
+def sysctl_set(key, value):
+    require_root()
+    _validate_sysctl(key, value)
+    if not os.access("/usr/sbin/sysctl", os.X_OK):
+        fail("/usr/sbin/sysctl is unavailable")
+    SYSCTL_FILE.parent.mkdir(parents=True, exist_ok=True)
+    with system_config_lock():
+        entries = _read_sysctl_conf(SYSCTL_FILE)
+        entries[key] = value
+        replace_system_files(
+            {SYSCTL_FILE: _render_sysctl_file(entries)},
+            lambda: run("/usr/sbin/sysctl", "-w", f"{key}={value}", timeout=10, check=True),
+        )
+    audit_log("sysctl-set", f"{key}={value}")
+    emit("ok", "sysctl-set", key, value)
+
+
+def sysctl_reset(key):
+    require_root()
+    if not re.fullmatch(r"(?:vm|net|kernel|fs)\.[a-z0-9_]+(?:\.[a-z0-9_-]+)*", key) or len(key) > 96:
+        fail("Invalid sysctl key")
+    with system_config_lock():
+        entries = _read_sysctl_conf(SYSCTL_FILE)
+        if key not in entries:
+            emit("ok", "sysctl-reset", key)
+            return
+        del entries[key]
+        if entries:
+            replace_system_files({SYSCTL_FILE: _render_sysctl_file(entries)})
+        elif SYSCTL_FILE.exists():
+            SYSCTL_FILE.unlink()
+            sync_directory(SYSCTL_FILE.parent)
+    audit_log("sysctl-reset", key)
+    emit("ok", "sysctl-reset", key)
+
+
+def sysctl_preset(name):
+    require_root()
+    if name not in SYSCTL_PRESETS:
+        fail("Unknown sysctl preset")
+    if not os.access("/usr/sbin/sysctl", os.X_OK):
+        fail("/usr/sbin/sysctl is unavailable")
+    preset = {}
+    for key, val in SYSCTL_PRESETS[name].items():
+        if _sysctl_proc_path(key).is_file():
+            _validate_sysctl(key, val)
+            preset[key] = val
+    if not preset:
+        fail("No sysctl keys from this preset are supported by this kernel")
+    SYSCTL_FILE.parent.mkdir(parents=True, exist_ok=True)
+
+    def apply_all():
+        for k, v in preset.items():
+            run("/usr/sbin/sysctl", "-w", f"{k}={v}", timeout=10, check=True)
+
+    with system_config_lock():
+        entries = _read_sysctl_conf(SYSCTL_FILE)
+        entries.update(preset)
+        replace_system_files({SYSCTL_FILE: _render_sysctl_file(entries)}, apply_all)
+    audit_log("sysctl-preset", name)
+    emit("ok", "sysctl-preset", name, len(preset))
+
+
+def cpu_set(setting, value):
+    require_root()
+    if setting == "governor":
+        cpufreq = _cpufreq_dir()
+        if not cpufreq:
+            fail("CPU frequency scaling is not available on this kernel")
+        avail = read(cpufreq / "scaling_available_governors").split()
+        if value not in avail:
+            fail(f"Unsupported governor: {value}")
+        targets = sorted(CPUFREQ_ROOT.glob("cpu[0-9]*/cpufreq/scaling_governor"))
+        if not targets:
+            targets = sorted(CPUFREQ_ROOT.glob("cpufreq/policy[0-9]*/scaling_governor"))
+        if not targets:
+            fail("No writable CPU governor sysfs paths found")
+        for target in targets:
+            target.write_text(value + "\n")
+    elif setting == "epp":
+        cpufreq = _cpufreq_dir()
+        if not cpufreq:
+            fail("Energy performance preference is not available on this kernel")
+        avail = read(cpufreq / "energy_performance_available_preferences").split()
+        if value not in avail:
+            fail(f"Unsupported EPP value: {value}")
+        targets = sorted(CPUFREQ_ROOT.glob("cpu[0-9]*/cpufreq/energy_performance_preference"))
+        if not targets:
+            fail("No writable EPP sysfs paths found")
+        for target in targets:
+            target.write_text(value + "\n")
+    elif setting == "turbo":
+        if value not in ("on", "off"):
+            fail("Turbo must be on or off")
+        no_turbo = CPUFREQ_ROOT / "intel_pstate/no_turbo"
+        boost = CPUFREQ_ROOT / "cpufreq/boost"
+        if no_turbo.is_file():
+            no_turbo.write_text("0\n" if value == "on" else "1\n")
+        elif boost.is_file():
+            boost.write_text("1\n" if value == "on" else "0\n")
+        else:
+            fail("CPU turbo control is not exposed by this kernel")
+    elif setting == "smt":
+        if value not in ("on", "off"):
+            fail("SMT must be on or off")
+        smt = CPUFREQ_ROOT / "smt/control"
+        if not smt.is_file():
+            fail("SMT control is not available on this kernel")
+        smt.write_text(value + "\n")
+    else:
+        fail("Unknown CPU setting")
+    audit_log("cpu-set", f"{setting}={value}")
+    emit("ok", "cpu-set", setting, value)
+
+
+def module_action(action, name):
+    require_root()
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", name):
+        fail("Invalid kernel module name")
+    if action == "load":
+        run("/usr/sbin/modprobe", "--", name, timeout=15, check=True)
+    elif action == "unload":
+        run("/usr/sbin/modprobe", "-r", "--", name, timeout=15, check=True)
+    elif action in ("autoload-add", "autoload-remove"):
+        MODULES_LOAD_FILE.parent.mkdir(parents=True, exist_ok=True)
+        with system_config_lock():
+            existing = [line.strip() for line in read(MODULES_LOAD_FILE).splitlines()
+                        if line.strip() and not line.strip().startswith("#")]
+            if action == "autoload-add":
+                if name not in existing:
+                    existing.append(name)
+            else:
+                existing = [item for item in existing if item != name]
+            content = "# Managed by cube-settings.\n" + ("\n".join(sorted(set(existing))) + "\n" if existing else "")
+            replace_system_files({MODULES_LOAD_FILE: content})
+    elif action in ("blacklist-add", "blacklist-remove"):
+        MODPROBE_BLACKLIST_FILE.parent.mkdir(parents=True, exist_ok=True)
+        with system_config_lock():
+            existing = set()
+            for line in read(MODPROBE_BLACKLIST_FILE).splitlines():
+                parts = line.strip().split()
+                if len(parts) >= 2 and parts[0] == "blacklist":
+                    existing.add(parts[1])
+            if action == "blacklist-add":
+                existing.add(name)
+            else:
+                existing.discard(name)
+            lines = ["# Managed by cube-settings."]
+            for mod in sorted(existing):
+                lines.append(f"blacklist {mod}")
+                lines.append(f"install {mod} /bin/true")
+            replace_system_files({MODPROBE_BLACKLIST_FILE: "\n".join(lines) + "\n"})
+    else:
+        fail("Unknown module action")
+    audit_log("module-action", f"{action} {name}")
+    emit("ok", "module-action", action, name)
+
+
+def grub_set(timeout, cmdline):
+    require_root()
+    if not re.fullmatch(r"\d{1,2}", timeout) or not (0 <= int(timeout) <= 60):
+        fail("GRUB timeout must be 0-60 seconds")
+    if len(cmdline) > 1000 or (cmdline and not re.fullmatch(r"[A-Za-z0-9_=.,:/+-]+(?: [A-Za-z0-9_=.,:/+-]+)*", cmdline)):
+        fail("Kernel cmdline contains invalid characters (only letters, digits, space and _=.,:/+- allowed)")
+    if not GRUB_DEFAULT.is_file():
+        fail(f"{GRUB_DEFAULT} does not exist on this system")
+    if not os.access("/usr/sbin/update-grub", os.X_OK):
+        fail("/usr/sbin/update-grub is unavailable")
+    with system_config_lock():
+        lines = GRUB_DEFAULT.read_text(encoding="utf-8").splitlines()
+        out = []
+        seen_timeout = False
+        seen_cmd = False
+        for line in lines:
+            stripped = line.strip()
+            if stripped.startswith("GRUB_TIMEOUT="):
+                out.append(f"GRUB_TIMEOUT={timeout}")
+                seen_timeout = True
+            elif stripped.startswith("GRUB_CMDLINE_LINUX_DEFAULT="):
+                out.append(f'GRUB_CMDLINE_LINUX_DEFAULT="{cmdline}"')
+                seen_cmd = True
+            else:
+                out.append(line)
+        if not seen_timeout:
+            out.append(f"GRUB_TIMEOUT={timeout}")
+        if not seen_cmd:
+            out.append(f'GRUB_CMDLINE_LINUX_DEFAULT="{cmdline}"')
+        replace_system_files(
+            {GRUB_DEFAULT: "\n".join(out) + "\n"},
+            lambda: run("/usr/sbin/update-grub", timeout=60, check=True),
+        )
+    audit_log("grub-set", f"timeout={timeout}")
+    emit("ok", "grub-set", timeout)
+
+
+# --------------------------------- low-level: logind, journald, limits, hosts, sysconf
+
+def _read_ini_section(path, section_name):
+    result = {}
+    if not path.is_file():
+        return result
+    in_sec = False
+    for raw in read(path).splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or line.startswith(";"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            in_sec = (line[1:-1].strip() == section_name)
+            continue
+        if in_sec and "=" in line:
+            k, v = line.split("=", 1)
+            result[k.strip()] = v.strip()
+    return result
+
+
+def _iter_conf_files(base, dropin_file):
+    sources = [base]
+    dropin_dir = dropin_file.parent
+    if dropin_dir.is_dir():
+        try:
+            for item in sorted(dropin_dir.glob("*.conf")):
+                if item != dropin_file:
+                    sources.append(item)
+        except OSError:
+            pass
+    sources.append(dropin_file)
+    return sources
+
+
+def lowlevel():
+    logind_vals = {
+        "HandleLidSwitch": "default",
+        "HandleLidSwitchExternalPower": "default",
+        "HandlePowerKey": "default",
+        "HandleSuspendKey": "default",
+        "IdleAction": "default",
+        "IdleActionSec": "default",
+    }
+    for src in _iter_conf_files(LOGIND_BASE, LOGIND_DROPIN):
+        for k, v in _read_ini_section(src, "Login").items():
+            if k in logind_vals:
+                logind_vals[k] = v
+    for k, v in logind_vals.items():
+        emit("logind", k, v)
+
+    journald_vals = {
+        "Storage": "auto",
+        "SystemMaxUse": "",
+        "RuntimeMaxUse": "",
+        "MaxRetentionSec": "",
+        "Compress": "yes",
+    }
+    for src in _iter_conf_files(JOURNALD_BASE, JOURNALD_DROPIN):
+        for k, v in _read_ini_section(src, "Journal").items():
+            if k in journald_vals:
+                journald_vals[k] = v
+    for k, v in journald_vals.items():
+        emit("journald", k, v)
+    usage = run("/usr/bin/journalctl", "--disk-usage", timeout=5).stdout.strip()
+    emit("journald", "disk_usage", usage or "unavailable")
+
+    configured_limits = {}
+    if LIMITS_FILE.is_file():
+        for raw in read(LIMITS_FILE).splitlines():
+            parts = raw.strip().split()
+            if len(parts) == 4 and parts[0] == "*" and parts[1] in ("soft", "hard"):
+                configured_limits.setdefault(parts[2], {})[parts[1]] = parts[3]
+    for item, res_const in (("nofile", resource.RLIMIT_NOFILE), ("nproc", resource.RLIMIT_NPROC),
+                            ("memlock", resource.RLIMIT_MEMLOCK), ("core", resource.RLIMIT_CORE)):
+        try:
+            csoft, chard = resource.getrlimit(res_const)
+            cs = "unlimited" if csoft == resource.RLIM_INFINITY else str(csoft)
+            ch = "unlimited" if chard == resource.RLIM_INFINITY else str(chard)
+        except (OSError, ValueError):
+            cs, ch = "?", "?"
+        cfg = configured_limits.get(item, {})
+        emit("limit", item, cfg.get("soft", ""), cfg.get("hard", ""), cs, ch)
+
+    if HOSTS.is_file():
+        for raw in read(HOSTS).splitlines():
+            line = raw.split("#", 1)[0].strip()
+            if not line:
+                continue
+            parts = line.split()
+            if len(parts) >= 2:
+                ip = parts[0]
+                protected = "yes" if ip in ("127.0.0.1", "127.0.1.1", "::1") or ip.startswith("ff02::") else "no"
+                emit("host", ip, " ".join(parts[1:]), protected)
+
+    if SYS_WHITECUBE_CONF.is_file():
+        seen_keys = {}
+        for raw in read(SYS_WHITECUBE_CONF).splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            if k:
+                seen_keys[k] = v.strip()
+        for k in sorted(seen_keys):
+            emit("sysconf", k, seen_keys[k])
+
+
+def logind_set(lid, lid_ac, power_key, suspend_key, idle_action, idle_sec):
+    require_root()
+    for name, val in (("HandleLidSwitch", lid), ("HandleLidSwitchExternalPower", lid_ac),
+                      ("HandlePowerKey", power_key), ("HandleSuspendKey", suspend_key)):
+        if val not in LOGIND_ACTIONS:
+            fail(f"Invalid {name} value: {val}")
+    if idle_action not in LOGIND_IDLE_ACTIONS:
+        fail(f"Invalid IdleAction: {idle_action}")
+    if idle_sec not in LOGIND_IDLE_SECS:
+        fail(f"Invalid IdleActionSec: {idle_sec}")
+    LOGIND_DROPIN.parent.mkdir(parents=True, exist_ok=True)
+    lines = ["# Managed by cube-settings.", "[Login]"]
+    mapping = [
+        ("HandleLidSwitch", lid),
+        ("HandleLidSwitchExternalPower", lid_ac),
+        ("HandlePowerKey", power_key),
+        ("HandleSuspendKey", suspend_key),
+        ("IdleAction", idle_action),
+        ("IdleActionSec", idle_sec),
+    ]
+    for k, v in mapping:
+        if v != "default":
+            lines.append(f"{k}={v}")
+
+    def reload_logind():
+        run("/usr/bin/systemctl", "kill", "-s", "HUP", "systemd-logind.service", timeout=10)
+
+    with system_config_lock():
+        replace_system_files({LOGIND_DROPIN: "\n".join(lines) + "\n"}, reload_logind)
+    audit_log("logind-set", f"lid={lid} power={power_key}")
+    emit("ok", "logind-set")
+
+
+def journald_set(storage, max_use, runtime_max, retention, compress):
+    require_root()
+    if storage not in JOURNALD_STORAGE:
+        fail("Invalid journald Storage mode")
+    if max_use not in JOURNALD_MAX_USE:
+        fail("Invalid SystemMaxUse")
+    if runtime_max not in JOURNALD_RUNTIME_MAX:
+        fail("Invalid RuntimeMaxUse")
+    if retention not in JOURNALD_RETENTION:
+        fail("Invalid MaxRetentionSec")
+    if compress not in ("yes", "no"):
+        fail("Compress must be yes or no")
+    JOURNALD_DROPIN.parent.mkdir(parents=True, exist_ok=True)
+    lines = ["# Managed by cube-settings.", "[Journal]", f"Storage={storage}", f"Compress={compress}"]
+    if max_use:
+        lines.append(f"SystemMaxUse={max_use}")
+    if runtime_max:
+        lines.append(f"RuntimeMaxUse={runtime_max}")
+    if retention:
+        lines.append(f"MaxRetentionSec={retention}")
+    with system_config_lock():
+        replace_system_files(
+            {JOURNALD_DROPIN: "\n".join(lines) + "\n"},
+            lambda: run("/usr/bin/systemctl", "restart", "systemd-journald.service", timeout=15, check=True),
+        )
+    audit_log("journald-set", f"storage={storage} max={max_use}")
+    emit("ok", "journald-set")
+
+
+def journal_vacuum(size):
+    require_root()
+    if size not in JOURNALD_VACUUM_SIZES:
+        fail("Invalid vacuum size")
+    run("/usr/bin/journalctl", f"--vacuum-size={size}", timeout=30, check=True)
+    audit_log("journal-vacuum", size)
+    emit("ok", "journal-vacuum", size)
+
+
+def limits_set(nofile, nproc, memlock, core):
+    require_root()
+    if nofile and (not re.fullmatch(r"\d+", nofile) or not (1024 <= int(nofile) <= 1048576)):
+        fail("nofile must be empty or 1024..1048576")
+    if nproc and (not re.fullmatch(r"\d+", nproc) or not (256 <= int(nproc) <= 262144)):
+        fail("nproc must be empty or 256..262144")
+    if memlock and memlock != "unlimited" and (not re.fullmatch(r"\d+", memlock) or not (64 <= int(memlock) <= 16777216)):
+        fail("memlock must be empty, unlimited, or 64..16777216 KiB")
+    if core not in ("", "0", "unlimited"):
+        fail("core must be empty, 0, or unlimited")
+    LIMITS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    lines = ["# Managed by cube-settings. Takes effect at next login."]
+    for item, val in (("nofile", nofile), ("nproc", nproc), ("memlock", memlock), ("core", core)):
+        if val:
+            lines.append(f"* soft {item} {val}")
+            lines.append(f"* hard {item} {val}")
+    with system_config_lock():
+        replace_system_files({LIMITS_FILE: "\n".join(lines) + "\n"})
+    audit_log("limits-set", f"nofile={nofile} nproc={nproc}")
+    emit("ok", "limits-set")
+
+
+def hosts_add(ip_text, names_text):
+    require_root()
+    try:
+        ip = str(ipaddress.ip_address(ip_text.strip()))
+    except ValueError:
+        fail("Invalid IPv4 or IPv6 address")
+    if ip in ("127.0.1.1",):
+        fail("127.0.1.1 is managed by Hostname on the System page")
+    names = [tok for tok in names_text.strip().split() if tok]
+    if not names or len(names) > 8:
+        fail("Provide 1-8 hostnames separated by spaces")
+    for name in names:
+        if not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?", name):
+            fail(f"Invalid hostname: {name}")
+    with system_config_lock():
+        lines = HOSTS.read_text(encoding="utf-8").splitlines() if HOSTS.exists() else []
+        lines.append(f"{ip}\t{' '.join(names)}")
+        replace_system_files({HOSTS: "\n".join(lines) + "\n"})
+    audit_log("hosts-add", f"{ip} {' '.join(names)}")
+    emit("ok", "hosts-add", ip)
+
+
+def hosts_remove(ip_text, first_name):
+    require_root()
+    try:
+        ip = str(ipaddress.ip_address(ip_text.strip()))
+    except ValueError:
+        fail("Invalid IP address")
+    if ip in ("127.0.0.1", "127.0.1.1", "::1") or ip.startswith("ff02::"):
+        fail("Standard loopback and multicast hosts entries are protected")
+    with system_config_lock():
+        lines = HOSTS.read_text(encoding="utf-8").splitlines() if HOSTS.exists() else []
+        out = []
+        removed = False
+        for line in lines:
+            parts = line.split("#", 1)[0].strip().split()
+            if not removed and len(parts) >= 2 and parts[0] == ip and parts[1] == first_name:
+                removed = True
+                continue
+            out.append(line)
+        if not removed:
+            fail("Hosts entry not found")
+        replace_system_files({HOSTS: "\n".join(out) + "\n"})
+    audit_log("hosts-remove", f"{ip} {first_name}")
+    emit("ok", "hosts-remove", ip, first_name)
+
+
+def sysconf_set(key, value):
+    require_root()
+    if key not in SYSCONF_KEYS:
+        fail(f"Unknown system Whitecube config key: {key}")
+    if len(value.encode("utf-8")) > 255 or any(ord(c) < 32 or ord(c) == 127 for c in value):
+        fail("Invalid config value")
+    SYS_WHITECUBE_CONF.parent.mkdir(parents=True, exist_ok=True)
+    with system_config_lock():
+        lines = SYS_WHITECUBE_CONF.read_text(encoding="utf-8").splitlines() if SYS_WHITECUBE_CONF.exists() else []
+        out = []
+        replaced = False
+        for line in lines:
+            stripped = line.strip()
+            if not stripped.startswith("#") and "=" in stripped and stripped.split("=", 1)[0].strip() == key:
+                if not replaced:
+                    out.append(f"{key}={value}")
+                    replaced = True
+            else:
+                out.append(line)
+        if not replaced:
+            out.append(f"{key}={value}")
+        replace_system_files({SYS_WHITECUBE_CONF: "\n".join(out) + "\n"})
+    audit_log("sysconf-set", key)
+    emit("ok", "sysconf-set", key)
+
+
+def sysconf_reset(key):
+    require_root()
+    if key not in SYSCONF_KEYS:
+        fail(f"Unknown system Whitecube config key: {key}")
+    if not SYS_WHITECUBE_CONF.exists():
+        emit("ok", "sysconf-reset", key)
+        return
+    with system_config_lock():
+        lines = SYS_WHITECUBE_CONF.read_text(encoding="utf-8").splitlines()
+        out = [line for line in lines
+               if line.strip().startswith("#") or "=" not in line or line.split("=", 1)[0].strip() != key]
+        replace_system_files({SYS_WHITECUBE_CONF: "\n".join(out) + "\n"})
+    audit_log("sysconf-reset", key)
+    emit("ok", "sysconf-reset", key)
+
+
+# ----------------------------------------- firewall rules, net lockdown, service logs
+
+def firewall_rule(action, spec, proto, source):
+    require_root()
+    if action == "delete":
+        if not re.fullmatch(r"[1-9]\d{0,2}", spec):
+            fail("Rule number must be 1-999")
+        run("/usr/sbin/ufw", "--force", "delete", spec, timeout=20, check=True)
+        audit_log("firewall-rule", f"delete {spec}")
+        emit("ok", "firewall-rule", "delete", spec)
+        return
+    if action not in ("allow", "deny", "limit"):
+        fail("Firewall rule action must be allow, deny, limit, or delete")
+    if proto not in ("tcp", "udp", "any"):
+        fail("Protocol must be tcp, udp, or any")
+    if ":" in spec:
+        parts = spec.split(":", 1)
+        if not all(re.fullmatch(r"\d{1,5}", p) for p in parts):
+            fail("Port range must be start:end (1..65535)")
+        lo, hi = int(parts[0]), int(parts[1])
+        if not (1 <= lo < hi <= 65535):
+            fail("Port range must satisfy 1 <= start < end <= 65535")
+        if proto == "any":
+            fail("Port ranges require tcp or udp protocol")
+        port_arg = f"{lo}:{hi}"
+    else:
+        if not re.fullmatch(r"\d{1,5}", spec) or not (1 <= int(spec) <= 65535):
+            fail("Port must be 1..65535")
+        port_arg = str(int(spec))
+    src_net = None
+    if source.strip():
+        try:
+            src_net = str(ipaddress.ip_network(source.strip(), strict=False))
+        except ValueError:
+            fail("Source must be empty or a valid IP/CIDR")
+    argv = ["/usr/sbin/ufw", action]
+    if src_net:
+        argv += ["from", src_net, "to", "any", "port", port_arg]
+        if proto != "any":
+            argv += ["proto", proto]
+    else:
+        argv.append(f"{port_arg}/{proto}" if proto != "any" else port_arg)
+    run(*argv, timeout=20, check=True)
+    audit_log("firewall-rule", f"{action} {port_arg}/{proto} {src_net or 'any'}")
+    emit("ok", "firewall-rule", action, port_arg)
+
+
+def net_lockdown(action, persist, loopback):
+    require_root()
+    if not os.access(NET_SWITCH, os.X_OK):
+        fail("whitecube-net-switch is not installed")
+    if action == "off":
+        argv = [NET_SWITCH, "off"]
+        if persist == "1":
+            argv.append("--persist")
+        if loopback == "0":
+            argv.append("--no-loopback")
+    elif action == "on":
+        argv = [NET_SWITCH, "on"]
+    else:
+        fail("Lockdown action must be on or off")
+    run(*argv, timeout=25, check=True)
+    audit_log("net-lockdown", f"{action} persist={persist} loopback={loopback}")
+    emit("ok", "net-lockdown", action)
+
+
+def service_log(unit):
+    require_root()
+    if unit not in SERVICES and unit not in PROTECTED:
+        fail(f"{unit} is not managed from the panel")
+    props = ("SubState", "Result", "MainPID", "MemoryCurrent", "ActiveEnterTimestamp")
+    show = run("/usr/bin/systemctl", "show", unit, *[f"-p{p}" for p in props], timeout=10).stdout
+    for line in show.splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            emit("svcdetail", unit, k, v)
+    logs = run("/usr/bin/journalctl", "-u", unit, "-n", "12", "--no-pager", "-o", "short-iso", timeout=10).stdout
+    for line in logs.splitlines():
+        if line.strip():
+            emit("svclog", unit, line)
+
+
+# ------------------------------------------- persistent authenticated session
+
+MUTATING_COMMANDS = frozenset({
+    "net-connect", "net-forget", "net-add", "net-reconnect", "brightness", "power-action",
+    "bus-set", "hostname", "timezone", "service", "firewall-set", "firewall-rule",
+    "net-lockdown", "group", "console-keyboard", "sudoers-install",
+    "sysctl-set", "sysctl-reset", "sysctl-preset", "cpu-set", "module-action", "grub-set",
+    "logind-set", "journald-set", "journal-vacuum", "limits-set",
+    "hosts-add", "hosts-remove", "sysconf-set", "sysconf-reset",
+})
+
+
+def dispatch_command(cmd, args):
+    if cmd not in COMMANDS or cmd == "session":
+        fail(f"Unknown command: {cmd}")
+    function, count = COMMANDS[cmd]
+    call_args = list(args)
+    if cmd == "console-keyboard" and len(call_args) == 1:
+        call_args.append("")
+    if len(call_args) != count:
+        fail(f"{cmd} takes {count} argument(s)")
+    function(*call_args)
+
+
+def session():
+    """Run an authenticated root RPC loop on stdin/stdout (one JSON object per line)."""
+    require_root()
+    who = caller()
+    audit_log("session-start", f"uid={who.pw_uid}")
+    in_fd = sys.stdin.fileno()
+    raw_out = sys.stdout
+    raw_out.write(json.dumps({
+        "ready": True,
+        "pid": os.getpid(),
+        "uid": who.pw_uid,
+        "sudoers": inspect_sudoers(),
+    }) + "\n")
+    raw_out.flush()
+    pending_buf = bytearray()
+    eof = False
+    while True:
+        while b"\n" not in pending_buf and not eof:
+            ready, _, _ = select.select([in_fd], [], [], SESSION_IDLE_TIMEOUT)
+            if not ready:
+                audit_log("session-timeout", f"uid={who.pw_uid}")
+                eof = True
+                break
+            chunk = os.read(in_fd, 4096)
+            if not chunk:
+                eof = True
+                break
+            pending_buf.extend(chunk)
+            if len(pending_buf) > 65536 and b"\n" not in pending_buf:
+                raw_out.write(json.dumps({"id": 0, "ok": False, "stdout": "", "stderr": "Request line too large"}) + "\n")
+                raw_out.flush()
+                eof = True
+                break
+        if b"\n" not in pending_buf:
+            if not pending_buf:
+                break
+            raw_line = bytes(pending_buf)
+            pending_buf.clear()
+        else:
+            nl = pending_buf.index(b"\n")
+            raw_line = bytes(pending_buf[:nl])
+            del pending_buf[:nl + 1]
+        if not raw_line.strip():
+            if eof and not pending_buf:
+                break
+            continue
+        req_id = 0
+        try:
+            line = raw_line.decode("utf-8")
+            req = json.loads(line)
+            if not isinstance(req, dict):
+                raise ValueError("Expected JSON object")
+            req_id = int(req.get("id", 0))
+            cmd = req.get("cmd", "")
+            if cmd == "quit":
+                raw_out.write(json.dumps({"id": req_id, "ok": True, "stdout": "", "stderr": ""}) + "\n")
+                raw_out.flush()
+                break
+            req_args = req.get("args", [])
+            req_stdin = req.get("stdin", "")
+            if not isinstance(cmd, str) or not isinstance(req_args, list) or not all(isinstance(a, str) for a in req_args):
+                raise ValueError("Invalid command payload")
+            if not isinstance(req_stdin, str):
+                raise ValueError("Invalid stdin payload")
+            out_buf = io.StringIO()
+            err_buf = io.StringIO()
+            ok = True
+            old_stdin = sys.stdin
+            sys.stdin = io.StringIO(req_stdin)
+            try:
+                with contextlib.redirect_stdout(out_buf), contextlib.redirect_stderr(err_buf):
+                    dispatch_command(cmd, req_args)
+            except SystemExit as exc:
+                ok = (exc.code in (0, None))
+            except subprocess.TimeoutExpired as exc:
+                ok = False
+                err_buf.write(f"Timed out: {exc.cmd[0]}\n")
+            except (OSError, ValueError, RuntimeError, json.JSONDecodeError) as exc:
+                ok = False
+                err_buf.write(f"{exc}\n")
+            finally:
+                sys.stdin = old_stdin
+            if cmd in MUTATING_COMMANDS:
+                audit_log(f"session:{cmd}", "ok" if ok else "fail")
+            raw_out.write(json.dumps({
+                "id": req_id,
+                "ok": ok,
+                "stdout": out_buf.getvalue(),
+                "stderr": err_buf.getvalue(),
+            }) + "\n")
+            raw_out.flush()
+        except Exception as exc:
+            raw_out.write(json.dumps({"id": req_id, "ok": False, "stdout": "", "stderr": str(exc)}) + "\n")
+            raw_out.flush()
+    audit_log("session-end", f"uid={who.pw_uid}")
+
+
 COMMANDS = {
     # user
     "bus": (bus, 0),
     "net": (net, 0), "power": (power, 0), "sound": (sound, 0), "system": (system, 0), "disks": (disks, 0),
     "users": (users, 0), "updates": (updates, 0), "timezones": (timezones, 0), "layouts": (layouts, 0),
     "variants": (variants, 1), "volume": (set_volume, 1), "mute": (toggle_mute, 0),
-    # root, password-free
+    "root-status": (root_status, 0), "kernel": (kernel, 0), "lowlevel": (lowlevel, 0),
+    # root, password-free (when hardened sudoers installed)
     "services": (services, 0), "firewall": (firewall, 0), "net-scan": (net_scan, 0),
     "net-connect": (lambda i: net_profile("connect", i), 1), "net-forget": (lambda i: net_profile("remove", i), 1),
     "net-add": (net_add, 0), "net-reconnect": (net_reconnect, 0), "brightness": (brightness, 1),
     "power-action": (power_action, 1),
-    # root, password
+    # root, password / unlocked session
+    "check-root": (check_root, 0), "session": (session, 0), "sudoers-install": (sudoers_install, 0),
     "bus-set": (bus_set, 7),
     "hostname": (set_hostname, 1), "timezone": (set_timezone, 1), "service": (service, 2),
-    "firewall-set": (firewall_set, 1), "group": (group, 3), "console-keyboard": (console_keyboard, 2),
+    "service-log": (service_log, 1),
+    "firewall-set": (firewall_set, 1), "firewall-rule": (firewall_rule, 4), "net-lockdown": (net_lockdown, 3),
+    "group": (group, 3), "console-keyboard": (console_keyboard, 2),
+    "sysctl-set": (sysctl_set, 2), "sysctl-reset": (sysctl_reset, 1), "sysctl-preset": (sysctl_preset, 1),
+    "cpu-set": (cpu_set, 2), "module-action": (module_action, 2), "grub-set": (grub_set, 2),
+    "logind-set": (logind_set, 6), "journald-set": (journald_set, 5), "journal-vacuum": (journal_vacuum, 1),
+    "limits-set": (limits_set, 4), "hosts-add": (hosts_add, 2), "hosts-remove": (hosts_remove, 2),
+    "sysconf-set": (sysconf_set, 2), "sysconf-reset": (sysconf_reset, 1),
 }
 
 
@@ -872,7 +2014,7 @@ def main():
         print("usage: cube-settings-helper " + "|".join(sorted(COMMANDS)))
         return
     if len(sys.argv) == 2 and sys.argv[1] in ("-v", "--version"):
-        print("cube-settings-helper 0.19.1")
+        print("cube-settings-helper 0.20.0")
         return
     if len(sys.argv) < 2 or sys.argv[1] not in COMMANDS:
         fail("usage: cube-settings-helper " + "|".join(sorted(COMMANDS)))

@@ -314,5 +314,281 @@ class HelperPowerAndSystem(unittest.TestCase):
         emit.assert_called_once_with('ok', 'bus', '', '1', 'kill', '0', '/etc/whitecube/bus-extra.conf')
 
 
+class HelperRootAndSession(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        for name, sub in [('SUDOERS_FILE', 'sudoers.d/whitecube-settings'),
+                          ('BACKUP_ROOT', 'backups'),
+                          ('SYSTEM_LOCK', 'lock'),
+                          ('HOSTNAME', 'hostname'),
+                          ('HOSTS', 'hosts')]:
+            path = self.root / sub
+            path.parent.mkdir(parents=True, exist_ok=True)
+            patcher = mock.patch.object(helper, name, path)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_sudoers_classification(self):
+        self.assertEqual(helper.sudoers_classify(helper.HARDENED_SUDOERS), 'hardened')
+        legacy = (ROOT / 'data/sudoers/whitecube-settings').read_text()
+        self.assertEqual(helper.sudoers_classify(legacy), 'legacy')
+        self.assertEqual(helper.sudoers_classify(''), 'empty')
+        self.assertEqual(helper.sudoers_classify('%wheel ALL=(root) ALL\n'), 'custom')
+
+    def test_hardened_sudoers_matches_real_visudo(self):
+        import shutil, subprocess
+        if not shutil.which('visudo'):
+            self.skipTest('visudo not installed')
+        tmp = self.root / 'check-sudoers'
+        tmp.write_text(helper.HARDENED_SUDOERS)
+        done = subprocess.run(['visudo', '-c', '-f', str(tmp)], capture_output=True, text=True)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+
+    def test_sudoers_install_validates_backs_up_and_installs_0440(self):
+        helper.SUDOERS_FILE.write_text('# old rule\n')
+        with mock.patch.object(helper, 'require_root'), \
+             mock.patch.object(helper.os, 'access', return_value=True), \
+             mock.patch.object(helper, 'run', return_value=mock.Mock(returncode=0, stdout='', stderr='')) as run_mock, \
+             mock.patch.object(helper, 'audit_log') as audit, \
+             mock.patch.object(helper, 'emit') as emit:
+            helper.sudoers_install()
+        self.assertEqual(helper.SUDOERS_FILE.stat().st_mode & 0o777, 0o440)
+        self.assertEqual(helper.sudoers_classify(helper.SUDOERS_FILE.read_text()), 'hardened')
+        backups = list(helper.BACKUP_ROOT.glob('sudoers-*/whitecube-settings'))
+        self.assertEqual(len(backups), 1)
+        self.assertEqual(backups[0].read_text(), '# old rule\n')
+        self.assertEqual(run_mock.call_args.args[:3], ('/usr/sbin/visudo', '-c', '-f'))
+        audit.assert_called_once_with('sudoers-install', 'hardened')
+        emit.assert_called_once_with('ok', 'sudoers-install', 'hardened')
+
+    def test_sudoers_install_rejects_bad_visudo_without_replacing(self):
+        helper.SUDOERS_FILE.write_text('# keep me\n')
+        with mock.patch.object(helper, 'require_root'), \
+             mock.patch.object(helper.os, 'access', return_value=True), \
+             mock.patch.object(helper, 'run', return_value=mock.Mock(returncode=1, stdout='', stderr='parse error')), \
+             contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                helper.sudoers_install()
+        self.assertEqual(helper.SUDOERS_FILE.read_text(), '# keep me\n')
+
+    def test_session_rpc_handles_commands_errors_and_quit(self):
+        import json
+        r_fd, w_fd = os.pipe()
+        requests = [
+            json.dumps({'id': 1, 'cmd': 'check-root', 'args': []}),
+            json.dumps({'id': 2, 'cmd': 'sysctl-set', 'args': ['bad.key', '1']}),
+            json.dumps({'id': 3, 'cmd': 'session', 'args': []}),
+            json.dumps({'id': 4, 'cmd': 'quit', 'args': []}),
+        ]
+        os.write(w_fd, ('\n'.join(requests) + '\n').encode('utf-8'))
+        os.close(w_fd)
+        user = mock.Mock(pw_uid=1000, pw_name='cube-user', pw_dir='/home/cube-user')
+        out = io.StringIO()
+        try:
+            with os.fdopen(r_fd, 'r', encoding='utf-8') as fake_in, \
+                 mock.patch.object(helper, 'require_root'), \
+                 mock.patch.object(helper, 'caller', return_value=user), \
+                 mock.patch.object(helper, 'audit_log'), \
+                 mock.patch.object(helper.sys, 'stdin', fake_in), \
+                 mock.patch.object(helper.sys, 'stdout', out):
+                helper.session()
+        except Exception:
+            raise
+        lines = [json.loads(l) for l in out.getvalue().splitlines() if l.strip()]
+        self.assertTrue(lines[0]['ready'])
+        self.assertEqual(lines[1]['id'], 1)
+        self.assertTrue(lines[1]['ok'])
+        self.assertIn('ok\troot\t1000', lines[1]['stdout'])
+        self.assertEqual(lines[2]['id'], 2)
+        self.assertFalse(lines[2]['ok'])
+        self.assertIn('vm., net., kernel., or fs.', lines[2]['stderr'])
+        self.assertEqual(lines[3]['id'], 3)
+        self.assertFalse(lines[3]['ok'])
+        self.assertEqual(lines[4]['id'], 4)
+        self.assertTrue(lines[4]['ok'])
+
+
+class HelperLowLevelConfig(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        patches = [
+            ('SYSTEM_LOCK', 'lock'),
+            ('SYSCTL_FILE', 'sysctl.d/99-whitecube.conf'),
+            ('PROC_SYS', 'proc_sys'),
+            ('PROC_MODULES', 'proc_modules'),
+            ('PROC_SWAPS', 'proc_swaps'),
+            ('PROC_CMDLINE', 'proc_cmdline'),
+            ('MODULES_LOAD_FILE', 'modules-load.d/whitecube.conf'),
+            ('MODPROBE_BLACKLIST_FILE', 'modprobe.d/whitecube-blacklist.conf'),
+            ('CPUFREQ_ROOT', 'sys_cpu'),
+            ('GRUB_DEFAULT', 'default/grub'),
+            ('LOGIND_DROPIN', 'systemd/logind.conf.d/99-whitecube.conf'),
+            ('LOGIND_BASE', 'systemd/logind.conf'),
+            ('JOURNALD_DROPIN', 'systemd/journald.conf.d/99-whitecube.conf'),
+            ('JOURNALD_BASE', 'systemd/journald.conf'),
+            ('LIMITS_FILE', 'security/limits.d/99-whitecube.conf'),
+            ('HOSTS', 'hosts'),
+            ('SYS_WHITECUBE_CONF', 'whitecube/config'),
+        ]
+        for name, sub in patches:
+            path = self.root / sub
+            path.parent.mkdir(parents=True, exist_ok=True)
+            patcher = mock.patch.object(helper, name, path)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        (helper.PROC_SYS / 'vm').mkdir(parents=True)
+        (helper.PROC_SYS / 'vm/swappiness').write_text('60\n')
+        (helper.PROC_SYS / 'kernel').mkdir(parents=True)
+        (helper.PROC_SYS / 'kernel/kptr_restrict').write_text('1\n')
+        (helper.PROC_SYS / 'net/ipv4').mkdir(parents=True)
+        (helper.PROC_SYS / 'net/ipv4/tcp_syncookies').write_text('1\n')
+        (helper.PROC_SYS / 'net/ipv4/tcp_congestion_control').write_text('cubic\n')
+        (helper.PROC_SYS / 'net/ipv4/tcp_available_congestion_control').write_text('cubic bbr\n')
+        helper.HOSTS.write_text('127.0.0.1\tlocalhost\n127.0.1.1\tcube\n')
+        helper.SYS_WHITECUBE_CONF.write_text('# defaults\ntab_w=160\nbg=06080d\n')
+        helper.GRUB_DEFAULT.write_text('# grub\nGRUB_TIMEOUT=5\nGRUB_CMDLINE_LINUX_DEFAULT="quiet"\n')
+
+    def test_sysctl_set_persists_applies_and_rolls_back_on_kernel_reject(self):
+        with mock.patch.object(helper, 'require_root'), \
+             mock.patch.object(helper.os, 'access', return_value=True), \
+             mock.patch.object(helper, 'run') as run_mock, \
+             mock.patch.object(helper, 'audit_log'), \
+             mock.patch.object(helper, 'emit'):
+            helper.sysctl_set('vm.swappiness', '15')
+        self.assertIn('vm.swappiness = 15', helper.SYSCTL_FILE.read_text())
+        run_mock.assert_called_once_with('/usr/sbin/sysctl', '-w', 'vm.swappiness=15', timeout=10, check=True)
+        # Failure on sysctl -w rolls back the file
+        with mock.patch.object(helper, 'require_root'), \
+             mock.patch.object(helper.os, 'access', return_value=True), \
+             mock.patch.object(helper, 'run', side_effect=SystemExit(1)), \
+             mock.patch.object(helper, 'audit_log'):
+            with self.assertRaises(SystemExit):
+                helper.sysctl_set('vm.swappiness', '99')
+        self.assertIn('vm.swappiness = 15', helper.SYSCTL_FILE.read_text())
+        # Reset removes the override
+        with mock.patch.object(helper, 'require_root'), mock.patch.object(helper, 'audit_log'), mock.patch.object(helper, 'emit'):
+            helper.sysctl_reset('vm.swappiness')
+        self.assertFalse(helper.SYSCTL_FILE.exists())
+
+    def test_sysctl_validation_rejects_bad_keys_and_out_of_range(self):
+        with mock.patch.object(helper, 'require_root'), contextlib.redirect_stderr(io.StringIO()):
+            for k, v in (('etc.passwd', '1'), ('vm.swappiness', '999'), ('vm.swappiness', 'abc'),
+                         ('kernel.kptr_restrict', '9'), ('net.ipv4.tcp_congestion_control', 'invalid_cc')):
+                with self.assertRaises(SystemExit):
+                    helper.sysctl_set(k, v)
+
+    def test_cpu_set_governor_turbo_and_smt(self):
+        cpu0 = helper.CPUFREQ_ROOT / 'cpu0/cpufreq'
+        cpu0.mkdir(parents=True)
+        (cpu0 / 'scaling_available_governors').write_text('performance powersave\n')
+        (cpu0 / 'scaling_governor').write_text('powersave\n')
+        pstate = helper.CPUFREQ_ROOT / 'intel_pstate'
+        pstate.mkdir(parents=True)
+        (pstate / 'no_turbo').write_text('0\n')
+        smt = helper.CPUFREQ_ROOT / 'smt'
+        smt.mkdir(parents=True)
+        (smt / 'control').write_text('on\n')
+        with mock.patch.object(helper, 'require_root'), mock.patch.object(helper, 'audit_log'), mock.patch.object(helper, 'emit'):
+            helper.cpu_set('governor', 'performance')
+            helper.cpu_set('turbo', 'off')
+            helper.cpu_set('smt', 'off')
+        self.assertEqual((cpu0 / 'scaling_governor').read_text().strip(), 'performance')
+        self.assertEqual((pstate / 'no_turbo').read_text().strip(), '1')
+        self.assertEqual((smt / 'control').read_text().strip(), 'off')
+
+    def test_modules_autoload_and_blacklist_transactions(self):
+        with mock.patch.object(helper, 'require_root'), mock.patch.object(helper, 'audit_log'), mock.patch.object(helper, 'emit'):
+            helper.module_action('autoload-add', 'wireguard')
+            helper.module_action('blacklist-add', 'uvcvideo')
+        self.assertIn('wireguard', helper.MODULES_LOAD_FILE.read_text())
+        bl = helper.MODPROBE_BLACKLIST_FILE.read_text()
+        self.assertIn('blacklist uvcvideo', bl)
+        self.assertIn('install uvcvideo /bin/true', bl)
+        with mock.patch.object(helper, 'require_root'), mock.patch.object(helper, 'audit_log'), mock.patch.object(helper, 'emit'):
+            helper.module_action('blacklist-remove', 'uvcvideo')
+            helper.module_action('autoload-remove', 'wireguard')
+        self.assertNotIn('uvcvideo', helper.MODPROBE_BLACKLIST_FILE.read_text())
+        self.assertNotIn('wireguard', helper.MODULES_LOAD_FILE.read_text())
+
+    def test_grub_set_rejects_shell_injection_and_rolls_back_on_failure(self):
+        with mock.patch.object(helper, 'require_root'), contextlib.redirect_stderr(io.StringIO()):
+            for bad_t, bad_cmd in (('99', 'quiet'), ('5', 'quiet $(id)'), ('5', 'quiet;rm -rf /'), ('5', 'quiet "bad"')):
+                with self.assertRaises(SystemExit):
+                    helper.grub_set(bad_t, bad_cmd)
+        before = helper.GRUB_DEFAULT.read_text()
+        with mock.patch.object(helper, 'require_root'), \
+             mock.patch.object(helper.os, 'access', return_value=True), \
+             mock.patch.object(helper, 'run', side_effect=SystemExit(1)):
+            with self.assertRaises(SystemExit):
+                helper.grub_set('3', 'quiet splash')
+        self.assertEqual(helper.GRUB_DEFAULT.read_text(), before)
+        with mock.patch.object(helper, 'require_root'), \
+             mock.patch.object(helper.os, 'access', return_value=True), \
+             mock.patch.object(helper, 'run') as run_mock, \
+             mock.patch.object(helper, 'audit_log'), \
+             mock.patch.object(helper, 'emit'):
+            helper.grub_set('3', 'quiet splash i915.modeset=1')
+        self.assertIn('GRUB_TIMEOUT=3', helper.GRUB_DEFAULT.read_text())
+        self.assertIn('GRUB_CMDLINE_LINUX_DEFAULT="quiet splash i915.modeset=1"', helper.GRUB_DEFAULT.read_text())
+        run_mock.assert_called_once_with('/usr/sbin/update-grub', timeout=60, check=True)
+
+    def test_logind_journald_limits_hosts_and_sysconf(self):
+        with mock.patch.object(helper, 'require_root'), \
+             mock.patch.object(helper, 'run') as run_mock, \
+             mock.patch.object(helper, 'audit_log'), \
+             mock.patch.object(helper, 'emit'):
+            helper.logind_set('lock', 'ignore', 'suspend', 'default', 'lock', '15min')
+            helper.journald_set('persistent', '250M', '64M', '14day', 'yes')
+            helper.limits_set('65536', '32768', 'unlimited', '0')
+            helper.hosts_add('10.0.0.5', 'devbox dev.local')
+            helper.sysconf_set('tab_w', '200')
+        self.assertIn('HandleLidSwitch=lock', helper.LOGIND_DROPIN.read_text())
+        self.assertIn('SystemMaxUse=250M', helper.JOURNALD_DROPIN.read_text())
+        self.assertIn('* hard nofile 65536', helper.LIMITS_FILE.read_text())
+        self.assertIn('10.0.0.5\tdevbox dev.local', helper.HOSTS.read_text())
+        self.assertIn('tab_w=200', helper.SYS_WHITECUBE_CONF.read_text())
+        self.assertIn('# defaults', helper.SYS_WHITECUBE_CONF.read_text())
+        self.assertTrue(run_mock.called)
+        # Protected loopback host cannot be removed
+        with mock.patch.object(helper, 'require_root'), contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                helper.hosts_remove('127.0.0.1', 'localhost')
+        with mock.patch.object(helper, 'require_root'), mock.patch.object(helper, 'audit_log'), mock.patch.object(helper, 'emit'):
+            helper.hosts_remove('10.0.0.5', 'devbox')
+            helper.sysconf_reset('tab_w')
+        self.assertNotIn('10.0.0.5', helper.HOSTS.read_text())
+        self.assertNotIn('tab_w=', helper.SYS_WHITECUBE_CONF.read_text())
+
+    def test_firewall_rule_and_net_lockdown_validation(self):
+        with mock.patch.object(helper, 'require_root'), \
+             mock.patch.object(helper, 'run') as run_mock, \
+             mock.patch.object(helper, 'audit_log'), \
+             mock.patch.object(helper, 'emit'):
+            helper.firewall_rule('allow', '22', 'tcp', '192.168.1.0/24')
+            helper.firewall_rule('delete', '2', 'any', '')
+        self.assertEqual(run_mock.call_args_list[0].args,
+                         ('/usr/sbin/ufw', 'allow', 'from', '192.168.1.0/24', 'to', 'any', 'port', '22', 'proto', 'tcp'))
+        self.assertEqual(run_mock.call_args_list[1].args, ('/usr/sbin/ufw', '--force', 'delete', '2'))
+        with mock.patch.object(helper, 'require_root'), contextlib.redirect_stderr(io.StringIO()):
+            for args in (('allow', '99999', 'tcp', ''), ('allow', '80:80', 'tcp', ''),
+                         ('allow', '80:90', 'any', ''), ('allow', '22', 'tcp', 'not-an-ip'),
+                         ('delete', '0', 'any', '')):
+                with self.assertRaises(SystemExit):
+                    helper.firewall_rule(*args)
+        with mock.patch.object(helper, 'require_root'), \
+             mock.patch.object(helper.os, 'access', return_value=True), \
+             mock.patch.object(helper, 'run') as sw_run, \
+             mock.patch.object(helper, 'audit_log'), \
+             mock.patch.object(helper, 'emit'):
+            helper.net_lockdown('off', '1', '0')
+            helper.net_lockdown('on', '0', '1')
+        self.assertEqual(sw_run.call_args_list[0].args, (helper.NET_SWITCH, 'off', '--persist', '--no-loopback'))
+        self.assertEqual(sw_run.call_args_list[1].args, (helper.NET_SWITCH, 'on'))
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

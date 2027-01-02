@@ -19,7 +19,7 @@ class SessionError(Exception):
     pass
 
 
-WHITECUBE_VERSION = '0.19.1'
+WHITECUBE_VERSION = '0.20.0'
 
 
 def private_directory(path, create=False):
